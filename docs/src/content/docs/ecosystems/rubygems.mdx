@@ -117,7 +117,11 @@ indexes are served as upstream wrote them.
 - One Bundler home installing twice: the second asked `/versions` with its `ETag` (304) and took
   2.3 s. `/versions` by range from its last byte: 206 with the whole file's `Repr-Digest`; its
   `ETag` the file's MD5.
-- Revalidation by range (`tests/e2e/rubygems.sh append`): RECORD
+- Revalidation by range (`tests/e2e/rubygems.sh append`, 2026-12-05, `full_index_ttl = "10s"`):
+  `/versions` fetched whole (24,123,133 bytes from upstream); once RubyGems.org's had grown by
+  56 bytes, the revalidation took 57 bytes from upstream (the copy's last byte and the new line),
+  its access line `appended`, and served 24,123,189 bytes that start with the old copy and match
+  their own `Repr-Digest`.
 - `gem sources --add` and `gem install rack` through the cache, the gem equal to RubyGems.org's;
   `gem push` refused with the cache's message, push and yank 405, a missing gem 404.
 - A 3-day `[min_age]`: aws-sdk-core 3.273.0 (released within the three days) left out of its
