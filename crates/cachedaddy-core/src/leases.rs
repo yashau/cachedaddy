@@ -5,7 +5,7 @@
 use std::hash::{BuildHasher as _, RandomState};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use cachedaddy_api::{Acquired, Coordinator, Digest, Lease, LeaseKey, Result};
 use tokio::task::JoinHandle;
@@ -86,12 +86,7 @@ impl Holding {
     /// Whether the lease is surely still held for at least `margin`: not lost, and with more than
     /// that left of it by this replica's estimate.
     pub(crate) fn holds_for(&self, margin: Duration) -> bool {
-        !self.lost.load(Ordering::SeqCst)
-            && self
-                .latest()
-                .expires_at
-                .duration_since(SystemTime::now())
-                .is_ok_and(|left| left > margin)
+        !self.lost.load(Ordering::SeqCst) && left(&self.latest()) > margin
     }
 
     /// Releases it now and waits for the answer.
@@ -123,6 +118,11 @@ impl Drop for Holding {
     }
 }
 
+/// What is left of a lease by this process's monotonic clock (see [`Lease::expires_at`]).
+pub(crate) fn left(lease: &Lease) -> Duration {
+    Instant::from_std(lease.expires_at).saturating_duration_since(Instant::now())
+}
+
 async fn renew(
     coordinator: Arc<dyn Coordinator>,
     latest: Arc<Mutex<Lease>>,
@@ -133,11 +133,7 @@ async fn renew(
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let left = lease
-            .expires_at
-            .duration_since(SystemTime::now())
-            .unwrap_or_default();
-        tokio::time::sleep((left / 3).max(RENEW_FLOOR)).await;
+        tokio::time::sleep((left(&lease) / 3).max(RENEW_FLOOR)).await;
         match coordinator.renew(lease).await {
             Ok(Some(renewed)) => *latest.lock().unwrap_or_else(PoisonError::into_inner) = renewed,
             Ok(None) => {

@@ -1,12 +1,12 @@
 //! Read marks: which reads take a lease, and when.
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use cachedaddy_api::{Coordinator, Digest};
+use cachedaddy_api::{Acquired, BoxFuture, Coordinator, Digest, Lease, LeaseKey};
 
-use super::ReadMarks;
+use super::{Holding, ReadMarks};
 use crate::coordinator::InProcessCoordinator;
 
 fn digest(n: u8) -> Digest {
@@ -113,4 +113,118 @@ async fn an_idle_watcher_ends_after_a_reads_delay() {
         2,
         "and starts again"
     );
+}
+
+/// A coordinator whose own clock (deciding lapse, as a database's does) is tokio's, which these
+/// tests pause and advance; its renewals fail (the backend out of reach) the first `failing`
+/// times, and a lease renewed after it lapsed is lost, as if another replica had taken it over.
+#[derive(Debug)]
+struct Flaky {
+    lease: Duration,
+    failing: Mutex<u32>,
+    /// The live lease's expiry on the coordinator's clock.
+    expires: Mutex<Option<tokio::time::Instant>>,
+    /// When each renewal was asked for.
+    asked: Mutex<Vec<tokio::time::Instant>>,
+}
+
+impl Flaky {
+    fn new(failing: u32) -> Arc<Self> {
+        Arc::new(Self {
+            lease: Duration::from_secs(30),
+            failing: Mutex::new(failing),
+            expires: Mutex::new(None),
+            asked: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// A lease as a coordinator answers it: the time left, from when the answer arrives.
+    fn answer(&self, key: LeaseKey) -> Lease {
+        let expires = tokio::time::Instant::now() + self.lease;
+        *self.expires.lock().unwrap() = Some(expires);
+        Lease {
+            key,
+            token: 1,
+            expires_at: expires.into_std(),
+        }
+    }
+}
+
+impl Coordinator for Flaky {
+    fn acquire(&self, key: LeaseKey) -> BoxFuture<'_, cachedaddy_api::Result<Acquired>> {
+        let lease = self.answer(key);
+        Box::pin(async move { Ok(Acquired::Granted(lease)) })
+    }
+
+    fn renew(&self, lease: Lease) -> BoxFuture<'_, cachedaddy_api::Result<Option<Lease>>> {
+        let now = tokio::time::Instant::now();
+        self.asked.lock().unwrap().push(now);
+        let failed = {
+            let mut failing = self.failing.lock().unwrap();
+            let failed = *failing > 0;
+            *failing = failing.saturating_sub(1);
+            failed
+        };
+        let answer = if failed {
+            Err(cachedaddy_api::Error::Unavailable(
+                "out of reach".to_owned(),
+            ))
+        } else if self.expires.lock().unwrap().is_none_or(|at| at <= now) {
+            Ok(None)
+        } else {
+            Ok(Some(self.answer(lease.key)))
+        };
+        Box::pin(async move { answer })
+    }
+
+    fn release(&self, _: Lease) -> BoxFuture<'_, cachedaddy_api::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn reading(&self, _: Digest) -> BoxFuture<'_, cachedaddy_api::Result<bool>> {
+        Box::pin(async { Ok(false) })
+    }
+}
+
+/// A held lease whose renewals fail for a while is still renewed before it lapses, and once it
+/// has lapsed on the coordinator's clock its holder no longer counts on it. The tokio clock is
+/// paused and advanced here while the wall clock stands still: to a holder that measured its
+/// lease on the wall clock, that is the wall clock stepped back by every second advanced, and it
+/// would wait out a whole lease between failed renewals (renewing after the lease lapsed and was
+/// taken over) and go on believing it holds a lease that has lapsed.
+#[tokio::test(start_paused = true)]
+async fn a_wall_clock_stepped_back_neither_delays_renewal_nor_extends_a_lease() {
+    let flaky = Flaky::new(2);
+    let coordinator: Arc<dyn Coordinator> = Arc::clone(&flaky) as _;
+    let started = tokio::time::Instant::now();
+    let key = LeaseKey::Read {
+        digest: digest(1),
+        reader: 1,
+    };
+    let held = Holding::try_acquire(&coordinator, key)
+        .await
+        .unwrap()
+        .expect("granted");
+    tokio::time::sleep(Duration::from_secs(40)).await;
+    let asked: Vec<Duration> = flaky
+        .asked
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|at| at.duration_since(started))
+        .collect();
+    assert!(
+        asked.len() >= 3 && asked[2] < Duration::from_secs(30),
+        "renewed before the lease lapsed, after two failures: asked at {asked:?}"
+    );
+    assert!(held.holds_for(Duration::from_secs(5)), "still held");
+
+    // Every renewal fails from now on: past the lease, its holder no longer counts on it.
+    *flaky.failing.lock().unwrap() = u32::MAX;
+    tokio::time::sleep(Duration::from_secs(31)).await;
+    assert!(
+        !held.holds_for(Duration::ZERO),
+        "a lease past its time is not counted on"
+    );
+    held.release().await;
 }
