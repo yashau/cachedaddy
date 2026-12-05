@@ -53,8 +53,9 @@ identical.
   `tests/lab`, generic and parameterised, with pinned versions and secrets made at run time.
   Scratch files stay out of the repository and out of a RAM-backed `/tmp`.
 - **Miri** is not in the local gate: `mise run test:miri` runs the pure unit tests. CI runs it on
-  every pull request that touches library code, the manifests or the toolchain pins (a required
-  part of `ci`, as four parallel shards: `mise run test:miri <shard>` runs one), and daily on main. A test that cannot run under Miri gets
+  every pull request and push to main that touches library code, the manifests or the toolchain
+  pins (a required part of `ci`, as four parallel shards: `mise run test:miri <shard>` runs one),
+  and `gh workflow run miri.yml --ref <branch>` runs it by hand. A test that cannot run under Miri gets
   `#[cfg_attr(miri, ignore = "why")]`.
 - **Fuzzing:** every parser of untrusted input has a target in `fuzz/` (a protocol plugin as
   `fuzz_targets/proto_<name>.rs`). `mise run fuzz:run <target> [seconds]` runs one; locally, run a

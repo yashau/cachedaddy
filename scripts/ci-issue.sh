@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Keeps one GitHub issue per scheduled workflow in step with its runs on main: a failed run opens
 # the issue titled $2 (or comments on it while it is open), a passing run closes it. Run by the
-# `report` job of miri.yml and fuzz.yml, which alone holds `issues: write`.
+# `report` job of fuzz.yml, which alone holds `issues: write`.
 #
 #   scripts/ci-issue.sh failure|success "<title>"
 #
