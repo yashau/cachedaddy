@@ -10,7 +10,7 @@ use std::time::Duration;
 use cachedaddy_api::HumanDuration;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{ClassName, GithubApi, Rule, Upstream, Written};
+use crate::config::{ClassName, GithubApi, QueryMode, Rule, Upstream, Written};
 use crate::pattern::Pattern;
 
 /// A preset's name, the cache's `preset` key.
@@ -51,6 +51,15 @@ pub enum Preset {
     /// gzipped ones), served as upstream sent them; revalidated with the `ETag`. No query, no
     /// legacy path (the docs, *Go vulnerability database*).
     GoVulndb,
+    /// Julia's package servers, `pkg.julialang.org` (`JULIA_PKG_SERVER`): `/registries` (the
+    /// server's current tree hash of each registry) and its `.conservative` and `.eager` forms
+    /// mutable for a minute; `/registry/<uuid>/<tree hash>`, `/package/<uuid>/<tree hash>` and
+    /// `/artifact/<tree hash>` immutable, as the protocol says. No query. The upstream answers
+    /// from a regional `*.pkg.julialang.org`, which sends each tarball on to
+    /// `storage.julialang.net`: the preset's redirect hosts ([`Preset::redirect_hosts`]). A
+    /// tarball is fetched without `zstd` in `Accept-Encoding`, so it is the gzip one every Pkg
+    /// reads (the docs, *Julia*).
+    Julia,
 }
 
 fn patterns(texts: &[&str]) -> Vec<Pattern> {
@@ -185,6 +194,44 @@ impl Preset {
                 ..Written::default()
             }
             .upstream(&["https://vuln.go.dev"]),
+            Self::Julia => Written {
+                paths: Some(patterns(&[
+                    "/registries",
+                    "/registries.conservative",
+                    "/registries.eager",
+                    "/registry/*/{sha}",
+                    "/package/*/{sha}",
+                    "/artifact/{sha}",
+                ])),
+                rules: Some(vec![
+                    rule("/registry/*/{sha}", ClassName::Immutable, None),
+                    rule("/package/*/{sha}", ClassName::Immutable, None),
+                    rule("/artifact/{sha}", ClassName::Immutable, None),
+                ]),
+                class: Some(ClassName::Mutable),
+                ttl: Some(HumanDuration(Duration::from_mins(1))),
+                query: Some(QueryMode::Refuse),
+                group: Some(1),
+                ..Written::default()
+            }
+            .upstream(&["https://pkg.julialang.org"]),
+        }
+    }
+
+    /// Hosts a redirect from the cache's upstream may lead to, besides the upstream's own and
+    /// the cache's `fetch.redirect_hosts`: where the preset's upstream is known to send its
+    /// answers. pkg.julialang.org answers every request with a 301 to the regional server
+    /// nearest the cache (`<region>.pkg.julialang.org`), which answers a tarball with a 302 to
+    /// `storage.julialang.net`.
+    pub(crate) const fn redirect_hosts(self) -> &'static [&'static str] {
+        match self {
+            Self::Julia => &["*.pkg.julialang.org", "storage.julialang.net"],
+            Self::Codeload
+            | Self::MiseVersions
+            | Self::GithubReleases
+            | Self::GithubApi
+            | Self::HomebrewApi
+            | Self::GoVulndb => &[],
         }
     }
 }

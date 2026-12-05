@@ -1,7 +1,8 @@
 //! The generic HTTP pull-through protocol of cachedaddy (`type = "http"`, R13): any upstream,
 //! an allowlist of path patterns (404 outside it), a class per pattern, and named presets for
 //! well-known upstreams (codeload, mise's version lists, GitHub release downloads, the GitHub
-//! API's release listings).
+//! API's release listings, Homebrew's JSON API, the Go vulnerability database, Julia's package
+//! servers).
 //!
 //! It maps a request to a [`Plan`]: the key is the request's normal path (plus its query, if the
 //! cache keys queries), the upstreams are each base URL with that path appended, the class comes
@@ -50,13 +51,25 @@ impl cachedaddy_api::Factory for Factory {
 #[derive(Debug)]
 pub struct Http {
     config: HttpConfig,
+    /// The preset's redirect hosts ([`Preset::redirect_hosts`]).
+    redirect_hosts: Vec<String>,
 }
 
 impl Http {
     /// A cache with these settings.
     #[must_use]
-    pub const fn new(config: HttpConfig) -> Self {
-        Self { config }
+    pub fn new(config: HttpConfig) -> Self {
+        let redirect_hosts = config
+            .preset
+            .map(Preset::redirect_hosts)
+            .unwrap_or_default()
+            .iter()
+            .map(|host| (*host).to_owned())
+            .collect();
+        Self {
+            config,
+            redirect_hosts,
+        }
     }
 
     /// The class of a normal path: the first matching rule's, else the cache's.
@@ -272,6 +285,11 @@ impl cachedaddy_api::Protocol for Http {
                      access"
                 ),
             })
+    }
+
+    /// The preset's: where its well-known upstream sends its answers.
+    fn redirect_hosts(&self, _upstream: &UpstreamRequest) -> &[String] {
+        &self.redirect_hosts
     }
 
     fn stored_fields(&self) -> &'static [&'static str] {

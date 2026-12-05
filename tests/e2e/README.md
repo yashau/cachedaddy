@@ -791,6 +791,34 @@ then restores the preset's freshness. `parallel` runs 16 govulncheck at once on 
 under the client lock `E2E_CLIENT_LOCK` (`/tmp/cachedaddy-client.lock`), and expects each file
 fetched upstream once.
 
+## Julia's package servers
+
+[julia.sh](julia.sh) runs on its own unit (`cachedaddy-julia`, plain HTTP on port 18255, admin on
+`127.0.0.1:28255`, data in `/var/lib/cachedaddy-julia`): the `julia` preset of `http` at `/julia`.
+`client` installs Julia (`E2E_JULIA_VERSION`, 1.13.4 by default) on the client from its release
+tarball, its SHA-256 checked. Each run is `Pkg.add` of `E2E_JULIA_PACKAGES` (`CodecXz JSON3`
+by default: packages with dependencies and an artifact) in an empty depot, without precompiling,
+and lists the depot's registry, the manifest's package versions and tree hashes, and the
+artifacts installed. The variables `E2E_JULIA_*` at its top change the port, the upstream, the
+version, the packages and the parallel run. About 200 MB from the internet, Julia included:
+
+```sh
+./julia.sh setup client direct fresh cold warm paths registry parallel stop
+```
+
+`direct` runs against pkg.julialang.org itself; `cold` and `warm` run with `JULIA_PKG_SERVER` at
+the cache and compare their depots with direct (a different registry may resolve other versions,
+which the step reports; with the same registry the manifest and artifacts must match). Pkg checks
+the tree hash of everything it unpacks. The warm run must fetch no tarball upstream (`/registries`
+may be asked again once its minute is over). `paths` checks with curl that `/registries` lists the
+registry, that every tarball the cold run read is, asked with `Accept-Encoding: zstd, gzip`, the
+gzip form upstream serves byte for byte, and that a `HEAD`, a missing tree (404), a path outside
+the protocol (404, never asked upstream) and a query (400) are answered. `registry` restarts the
+unit with the list fresh for 5 seconds (its store kept), runs `Pkg.Registry.update()` in the warm
+depot and expects `/registries` asked again and the depot holding the registry the cache names,
+then restores the preset's freshness. `parallel` runs 8 `Pkg.add` at once on an empty store, each
+in its own depot, under the client lock, and expects each resource fetched upstream once.
+
 ## The NuGet feed cache
 
 [nuget.sh](nuget.sh) runs on its own unit (`cachedaddy-nuget`, plain HTTP on port 18152, admin on
