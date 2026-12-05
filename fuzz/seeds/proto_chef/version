@@ -1,0 +1,7 @@
+GET /api/v1/cookbooks/apt/versions/7_5_22
+--
+
+--
+content-type: application/json; charset=utf-8
+
+{"license":"Apache-2.0","tarball_file_size":24561,"version":"7.5.22","cookbook":"https://supermarket.chef.io/api/v1/cookbooks/apt","file":"https://supermarket.chef.io/api/v1/cookbooks/apt/versions/7.5.22/download","supports":{"debian":"\u003e= 0.0.0"}}

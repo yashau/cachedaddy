@@ -1,0 +1,7 @@
+GET /universe
+--
+
+--
+content-type: application/json; charset=utf-8
+
+{"apt":{"7.5.22":{"location_type":"opscode","location_path":"https://supermarket.chef.io:443/api/v1","download_url":"https://supermarket.chef.io:443/api/v1/cookbooks/apt/versions/7.5.22/download","dependencies":{}}},"nginx":{"1.0.0":{"location_type":"opscode","location_path":"https://supermarket.chef.io:443/api/v1","download_url":"https://supermarket.chef.io:443/api/v1/cookbooks/nginx/versions/1.0.0/download","dependencies":{"apt":">= 2.2"}}}}
