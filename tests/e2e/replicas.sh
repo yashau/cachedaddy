@@ -208,6 +208,7 @@ EOF
 for step in "$@"; do
   case "$step" in
     origin)
+      sync_repo "$E2E_CLIENT" # the origin is the repository's Python (lib.sh)
       on_client "$ORIGIN_DIR" "$CLIENT_ADDR" "$ORIGIN_PORT" "$N" "$SIZE_MB" "$SLOW_RATE" "$WHEEL_MB" <<'EOF'
 set -eu
 mkdir -p "$HOME/$1/www"; cd "$HOME/$1"
@@ -221,7 +222,7 @@ wheel=bigpkg-1.0-py3-none-any.whl
 # Written beside and renamed, so a run that fails half way (a full disk) leaves no partial wheel
 # for the next run to take as made.
 if [ ! -f "www/$wheel" ]; then
-  python3 - "www/$wheel.part" "$7" <<'PY'
+  mise -C "$HOME/.cache/cachedaddy-e2e/repo" run --raw -q e2e:py -- - "www/$wheel.part" "$7" <<'PY'
 import base64, hashlib, os, sys, zipfile
 path, mb = sys.argv[1], int(sys.argv[2])
 files = {
@@ -274,7 +275,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 http.server.ThreadingHTTPServer((sys.argv[1], int(sys.argv[2])), Handler).serve_forever()
 PY
 pkill -f "origin.py $2 $3" || true
-nohup python3 origin.py "$2" "$3" "$HOME/$1/www" "$6" > origin.log 2>&1 < /dev/null &
+nohup mise -C "$HOME/.cache/cachedaddy-e2e/repo" run --raw -q e2e:py -- origin.py "$2" "$3" "$HOME/$1/www" "$6" > origin.log 2>&1 < /dev/null &
 sleep 1; curl -fsS -o /dev/null "http://$2:$3/crash.bin"
 EOF
       on_server "$ENV_FILE" "$CA" "$CONF" <<'EOF'

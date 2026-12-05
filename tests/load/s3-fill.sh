@@ -13,7 +13,8 @@
 #   S3FILL_FILES (default 4), S3FILL_MB (default 1024), S3FILL_PART_SIZE (default 16MiB),
 #   S3FILL_TLS (default 0),
 #   S3FILL_PORT (default 28330; the origin, RustFS and the admin listener take the next three)
-# Needs: rustfs and curl (mise), python3 (the origin), openssl (the files), perf for a profile.
+# Needs: rustfs and curl (mise), the repository's mise.toml (uv, for the origin: the e2e:http-server
+# task), openssl (the files), perf for a profile.
 # Prints one line per fill and a summary; the run directory keeps the logs and the profile.
 set -euo pipefail
 
@@ -29,8 +30,10 @@ origin_port=$((port + 1)) s3_port=$((port + 2)) admin_port=$((port + 3))
 host=origin.s3-fill.example.test
 bucket=s3-fill
 
-pids=()
+pids=() origin=
 cleanup() {
+  # The origin is a session of its own (mise, uv and Python): its process group.
+  if [ -n "$origin" ]; then kill -- -"$origin" 2>/dev/null || true; fi
   for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
   for pid in "${pids[@]}"; do wait "$pid" 2>/dev/null || true; done
   # Only what this run made: the bucket's data, the spool, the metadata and the files.
@@ -51,9 +54,9 @@ for i in $(seq 1 "$files"); do
   head -c $((mb << 20)) /dev/zero |
     openssl enc -aes-128-ctr -nosalt -pass "pass:$i-$(date +%s%N)" -pbkdf2 >"$run/www/f$i.bin"
 done
-python3 -m http.server --bind 127.0.0.1 --directory "$run/www" "$origin_port" \
-  >"$run/origin.log" 2>&1 &
-pids+=($!)
+MISE_TASK_RUN_AUTO_INSTALL=false setsid mise -C "$(dirname "$0")/../.." run --raw -q e2e:http-server -- \
+  --bind 127.0.0.1 --directory "$run/www" "$origin_port" >"$run/origin.log" 2>&1 &
+origin=$!
 
 scheme=http s3_host=127.0.0.1 tls_curl=() tls_env=() ca_line=""
 if [ "${S3FILL_TLS:-0}" = 1 ]; then

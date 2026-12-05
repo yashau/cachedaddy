@@ -26,7 +26,8 @@
 #           LOAD_STATE
 # Usage: actions-uploads.sh setup run check stop
 #
-# Needs sudo on the server, python3 on the client, python3 and openssl here. Variables: lib.sh's
+# Needs sudo on the server, mise on the client and here (lib.sh: the driver, the issuer, the
+# verdict), and openssl here. Variables: lib.sh's
 # (E2E_SERVER, E2E_CLIENT, E2E_SERVER_ADDR, the run directory), E2E_BINARY (the cachedaddy binary
 # on the server, relative to the SSH user's home), E2E_UNIT, LOAD_STATE and the LOAD_UPLOADS_*
 # below. The run directory (lib.sh) gets meta.json, config.toml, checks.txt, results.txt, the
@@ -67,7 +68,7 @@ CLIENT_DIR=$E2E_UNIT
 setup() {
   install -d -m 0700 "$STATE"
   # Repositories 1 to 6 for the small workers, one each from 7 for the big ones.
-  python3 -I "$LOAD_DIR/actions-uploads/mint.py" "$STATE" $((6 + BIG)) 4
+  local_task load:actions-uploads-mint "$STATE" $((6 + BIG)) 4
   on_server "$PORT" <<<'if ss -ltn | grep -q ":$1 "; then echo "port $1 is taken" >&2; exit 1; fi'
   on_server "$E2E_UNIT" "$BINARY" "$PORT" "$LOAD_UPLOADS_ADMIN" "$HOST" "$PER_REPOSITORY" "$MAX_SIZE" \
     "$ALLOW" "$(base64 -w0 "$STATE/jwks.json")" "$SHARE" <<'EOF'
@@ -137,12 +138,14 @@ exit 1
 EOF
   on_server "$E2E_UNIT" <<<'cat "/etc/$1/config.toml"' >"$LOAD_RUN/config.toml"
   on_client "$CLIENT_DIR" <<<'mkdir -p -m 0700 "$HOME/$1"'
-  scp -q -o BatchMode=yes "$LOAD_DIR/actions-uploads/client.py" "$LOAD_DIR/actions-uploads/drive.py" \
-    "$STATE/tokens.json" "$E2E_CLIENT:$CLIENT_DIR/"
+  # The driver runs from the repository's copy on the client (lib.sh), in this directory.
+  scp -q -o BatchMode=yes "$STATE/tokens.json" "$E2E_CLIENT:$CLIENT_DIR/"
+  sync_repo "$E2E_CLIENT"
   log "setup: $E2E_UNIT on :$PORT ($HOST), $PER_REPOSITORY per repository, $MAX_SIZE in all"
 }
 
 run() {
+  sync_repo "$E2E_CLIENT"
   on_client "$CLIENT_DIR" "$E2E_SERVER_ADDR:$PORT" "$HOST" "$LOAD_CLIENT_LOCK" "$SMALL" "$BIG" \
     "$DURATION" "$LABEL" "$SMALL_MIB" "$BIG_MIB" <<'EOF'
 set -eu
@@ -151,7 +154,7 @@ cd "$HOME/$dir"
 lock=()
 if [ -n "$lock_file" ]; then lock=(flock "$lock_file"); fi
 LOAD_ADDR=$addr LOAD_HOST=$host SMALL_MIB=$small_mib BIG_MIB=$big_mib \
-  "${lock[@]}" python3 drive.py "$small" "$big" "$seconds" "$label"
+  "${lock[@]}" mise -C "$HOME/.cache/cachedaddy-e2e/repo" run --raw -q load:actions-uploads-drive -- "$small" "$big" "$seconds" "$label"
 EOF
 }
 
@@ -164,7 +167,7 @@ check_() {
   on_server "$E2E_UNIT" <<<'sudo journalctl _SYSTEMD_INVOCATION_ID="$(systemctl show -p InvocationID --value "$1")" --no-pager -o cat' \
     >"$LOAD_RUN/journal.jsonl"
   local verdict rc=0
-  verdict=$(python3 -I - "$LOAD_RUN" "$LABEL" "$MAX_SIZE" "$SMALL" "$BIG" "$SMALL_MIB" "$BIG_MIB" \
+  verdict=$(local_task e2e:py -I - "$LOAD_RUN" "$LABEL" "$MAX_SIZE" "$SMALL" "$BIG" "$SMALL_MIB" "$BIG_MIB" \
     "$FREE_LOW" <<'EOF'
 import collections, csv, json, sys
 out, label, max_size = sys.argv[1], sys.argv[2], sys.argv[3]

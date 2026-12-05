@@ -27,7 +27,7 @@
 #              (source="headers"), beside the protocol's budget of 60 an hour (source="budget").
 #              Costs one or two of the server address's 60 anonymous requests an hour.
 #   stop       stops the fake upstream and the unit, and uninstalls it.
-# Needs sudo, python3, curl and jq on the server. The client is not used.
+# Needs sudo, mise (lib.sh: the fake upstream), curl and jq on the server. The client is not used.
 # Usage: ratelimit.sh setup budget spent forbidden github stop
 # Remote snippets are single-quoted on purpose: they expand on the server.
 # shellcheck disable=SC2016
@@ -138,14 +138,14 @@ for step in "$@"; do
   echo "== $step"
   case $step in
   setup)
-    scp -q "$E2E_DIR/ratelimit-upstream.py" "$E2E_SERVER:ratelimit-upstream.py"
+    sync_repo "$E2E_SERVER" # the fake upstream is the repository's Python (lib.sh)
     on_server "$E2E_BINARY" "$E2E_UNIT" "$DIR" "$FAKE_PORT" <<'EOF'
 set -eu
 binary=$HOME/$1 unit=$2 dir=$HOME/$3 fake=$4
 user=$unit
-mkdir -p "$dir" && mv "$HOME/ratelimit-upstream.py" "$dir/"
+mkdir -p "$dir"
 pkill -f "ratelimit-upstream.py $fake" || true
-setsid python3 "$dir/ratelimit-upstream.py" "$fake" >"$dir/upstream.log" 2>&1 </dev/null &
+setsid mise -C "$HOME/.cache/cachedaddy-e2e/repo" run --raw -q e2e:ratelimit-upstream -- "$fake" >"$dir/upstream.log" 2>&1 </dev/null &
 id "$user" >/dev/null 2>&1 ||
   sudo useradd --system --home-dir "/var/lib/$unit" --no-create-home --shell /usr/sbin/nologin "$user"
 sudo install -d -m 0755 "/usr/local/lib/$unit"

@@ -83,16 +83,17 @@ origin() {
   nbig=$(wc -w <<<"$BIG_SIZES")
   log "origin: $nbig big packuments ($BIG_SIZES MB), $SMALL small, ${LATENCY} ms, churn every ${CHURN} s"
   on_client "$CLIENT_DIR" <<<'mkdir -p "$HOME/$1"'
-  scp -q "$LOAD_DIR/npm-bigdocs/upstream.py" "$LOAD_DIR/npm-bigdocs/load.py" "$E2E_CLIENT:$CLIENT_DIR/"
+  sync_repo "$E2E_CLIENT" # the upstream and the load are the repository's Python (lib.sh)
   on_client "$CLIENT_DIR" "$ORIGIN_PORT" "http://$CLIENT_ADDR:$ORIGIN_PORT" "$LATENCY" "$CHURN" \
     "$SMALL" "$BIG_SIZES" "$ORIGIN_CPUS" <<'EOF'
 set -eu
 dir=$HOME/$1
-if [ -f "$dir/origin.pid" ] && kill "$(cat "$dir/origin.pid")" 2>/dev/null; then sleep 1; fi
+# The upstream in a session of its own: the pid is its process group's, which stops all of it.
+if [ -f "$dir/origin.pid" ] && kill -- -"$(cat "$dir/origin.pid")" 2>/dev/null; then sleep 1; fi
 pin=""
 if [ -n "$8" ]; then pin="taskset -c $8"; fi
 # shellcheck disable=SC2086 # the sizes are words, and so is pin
-nohup $pin python3 -I "$dir/upstream.py" --port "$2" --base "$3" --latency-ms "$4" --churn "$5" \
+nohup setsid $pin mise -C "$HOME/.cache/cachedaddy-e2e/repo" run --raw -q load:npm-bigdocs-upstream -- --port "$2" --base "$3" --latency-ms "$4" --churn "$5" \
   --small "$6" --big-sizes $7 >"$dir/origin.log" 2>&1 &
 echo $! >"$dir/origin.pid"
 for _ in $(seq 1 600); do
@@ -242,7 +243,7 @@ if [ -n "$big_host" ]; then
     pids="$pids $!"
   done
 fi
-small=$($(pin "$small_cpus") python3 -I "$dir/load.py" --host "$addr" --port "$port" --name "$name" --rate "$rate" \
+small=$($(pin "$small_cpus") mise -C "$HOME/.cache/cachedaddy-e2e/repo" run --raw -q load:npm-bigdocs-load -- --host "$addr" --port "$port" --name "$name" --rate "$rate" \
   --duration "$duration" --packages "$small")
 t0=$SECONDS
 # shellcheck disable=SC2086 # a list of process ids
@@ -321,8 +322,8 @@ clean() {
   on_server "$E2E_UNIT" <<<'sudo rm -f "/var/tmp/$1-perf.data"'
   on_client "$CLIENT_DIR" <<'EOF'
 dir=$HOME/$1
-if [ -f "$dir/origin.pid" ]; then kill "$(cat "$dir/origin.pid")" 2>/dev/null || true; fi
-for f in upstream.py load.py origin.log origin.pid; do rm -f "$dir/$f"; done
+if [ -f "$dir/origin.pid" ]; then kill -- -"$(cat "$dir/origin.pid")" 2>/dev/null || true; fi
+for f in origin.log origin.pid; do rm -f "$dir/$f"; done
 rm -f "$dir"/big.*.txt
 rmdir "$dir" 2>/dev/null || true
 EOF

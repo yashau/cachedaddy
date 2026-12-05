@@ -97,7 +97,8 @@ by it). Nothing secret is in this repository; delete
 | inferno | 0.12.7 | [versions.sh](versions.sh), built with its lockfile |
 | PostgreSQL | 18.7.0 | [backends/mise.toml](backends/mise.toml) and its lock (= CI's) |
 | RustFS | 1.0.6 | [backends/mise.toml](backends/mise.toml) and its lock (= CI's) |
-| Node.js, Python, pnpm, uv, ORAS, crane | 26.13.1, 3.15.1, 12.25.0, 0.13.11, 1.4.0, 0.22.0 | [client/mise.toml](client/mise.toml) and its lock |
+| Node.js, Python, pnpm, uv, ORAS, crane | 26.13.1, 3.15.2, 12.25.0, 0.13.13, 1.4.0, 0.22.0 | [client/mise.toml](client/mise.toml) and its lock |
+| The scripts' own Python, and the uv that runs it | as the repository's [tests/e2e/.python-version](../e2e/.python-version) and [mise.toml](../../mise.toml) | uv's checksums and `mise.lock`, fetched on a host's first run ([tests/e2e/README.md](../e2e/README.md#python-helpers)) |
 | Pebble | 2.10.3 | [acme/mise.toml](acme/mise.toml) and its lock (= CI's `test:acme`) |
 | k3s | v1.34.13+k3s1 | [versions.sh](versions.sh), the installer by SHA-256 (it checks the binary against the release's checksums) |
 | nginx, perf, podman, Docker, Maven, curl, OpenSSL, BIND 9, unbound, tayga | Ubuntu 26.04's archive | the run's `meta.json` records them (the roles print BIND's and unbound's) |

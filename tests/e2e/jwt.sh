@@ -4,7 +4,8 @@
 # static clients `cachedaddy` and `other-app`, the static user ci@example.org) mints ID tokens,
 # and the caches under test take them from real clients.
 #   setup      installs the binary as unit E2E_JWT_UNIT (its own user, configuration and data
-#              directory), trusts Dex's CA on the server, names the cache host on the client.
+#              directory), trusts Dex's CA on the server, names the cache host on the client and
+#              installs rust there (E2E_JWT_RUST, by mise).
 #              Caches http, pypi, npm and crates need the `sso` scheme (issuer Dex, audience
 #              `cachedaddy`, principal_claim `email`, email_verified required); the http cache
 #              also admits the server's own address anonymously.
@@ -37,6 +38,7 @@ ISSUER=${E2E_JWT_ISSUER:-https://${DEX#*@}:5556/dex}
 CERT=${E2E_JWT_CERT:-/etc/cachedaddy/cert.pem}
 KEY=${E2E_JWT_KEY:-/etc/cachedaddy/key.pem}
 DIR=${E2E_JWT_CLIENT_DIR:-e2e-jwt} # on the client, under its home
+RUST=${E2E_JWT_RUST:-1.100.0} # cargo's, installed by setup in DIR/tools
 BASE="https://$HOST:$PORT"
 
 # An ID token from Dex for client `cachedaddy` (or the one given), by the password grant.
@@ -63,10 +65,10 @@ run_client() {
   on_client "$1" "$2" "$DIR" "$BASE" "$HOST:$PORT" >"$E2E_OUT/jwt-$1-$3.log" 2>&1 <<'EOF'
 set -u
 eco=$1 token=$2 base=$4 authority=$5
-m=$HOME/.local/share/mise/installs
-newest() { find "$m/$1" -mindepth 1 -maxdepth 1 -name '[0-9]*.*.*' | sort -V | tail -1; }
-export RUSTUP_HOME=$HOME/.rustup RUSTUP_TOOLCHAIN=$(basename "$(newest rust)")
-PATH=$(newest uv)/uv-x86_64-unknown-linux-gnu:$(newest rust):$(newest node)/bin:$PATH
+# Rust from tools/ (setup) and the client's own node, python and uv, on PATH directly: HOME
+# changes below, and mise's shims would look for their configuration there.
+eval "$(cd "$HOME/$3/tools" && mise env -s bash)" || exit 1
+export RUSTUP_HOME=$HOME/.rustup
 work=$HOME/$3/$eco
 if [ -e "$work" ]; then rm -r -- "$work"; fi
 mkdir -p "$work" && cd "$work" || exit 1
@@ -204,9 +206,14 @@ EOF
     check $? "jwt: unit installed (log: $E2E_OUT/jwt-setup.log)"
     wait_ready
     check $? "jwt: unit ready"
-    on_client "$E2E_SERVER_ADDR" "$HOST" <<'EOF'
+    on_client "$E2E_SERVER_ADDR" "$HOST" "$DIR" "$RUST" <<'EOF'
+set -eu
 grep -q " $2 # cachedaddy-jwt-e2e" /etc/hosts || echo "$1 $2 # cachedaddy-jwt-e2e" | sudo tee -a /etc/hosts >/dev/null
+mkdir -p "$HOME/$3/tools" && cd "$HOME/$3/tools"
+printf '[tools]\nrust = { version = "%s", profile = "minimal" }\n' "$4" >mise.toml
+mise trust -q mise.toml && mise install -q && mise exec -- cargo --version
 EOF
+    check $? "jwt: the client has cargo $RUST"
     ;;
   challenge)
     good=$(token)

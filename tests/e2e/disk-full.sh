@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The whole cache on a disk that fills up under load, and gets room again, with no restart.
 #   setup  on the server: a unit E2E_DISKFULL_UNIT running E2E_BINARY (already there, a release
-#          build) with one generic HTTP cache in front of a local origin (python3's http.server on
+#          build) with one generic HTTP cache in front of a local origin (Python's http.server on
 #          127.0.0.1, serving files written for the purpose on the ordinary disk). What the cache
 #          keeps (blobs and redb metadata) is on one ext4 image of E2E_DISKFULL_SIZE, loop-mounted,
 #          small enough to fill; the spool too with E2E_DISKFULL_SPOOL=image (by default it is on
@@ -21,7 +21,8 @@
 #          went out of service, came back; /readyz is ready at the end; the process never changed
 #          (no restart).
 #   stop   stops the unit, unmounts and deletes the image and removes everything the setup made.
-# Needs sudo, python3, curl and mkfs.ext4 on the server. Usage: disk-full.sh <step>...
+# Needs sudo, mise (lib.sh: the origin and the load), curl and mkfs.ext4 on the server.
+# Usage: disk-full.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the server.
 # shellcheck disable=SC2016
 # shellcheck source=lib.sh
@@ -46,6 +47,7 @@ HOLD=${E2E_DISKFULL_HOLD:-30}
 AFTER=${E2E_DISKFULL_AFTER:-30}
 GRACE=${E2E_DISKFULL_GRACE:-5}
 out=$E2E_OUT/disk-full.txt
+sync_repo "$E2E_SERVER" # the origin and the load are the repository's Python (lib.sh)
 
 for step in "$@"; do
   echo "== $step" | tee -a "$out"
@@ -100,8 +102,8 @@ path = "$lib/$( [ "$blobs" = image ] && echo disk/blobs || echo blobs )"
 type = "redb"
 path = "$lib/disk/meta/metadata.redb"
 TOML
-sudo systemd-run --quiet --unit="$unit-upstream" -p User="$me" \
-  python3 -m http.server --bind "${upstream%:*}" --directory "$lib/files" "${upstream##*:}"
+sudo systemd-run --quiet --unit="$unit-upstream" -p User="$me" -E HOME="$HOME" "$(command -v mise)" -C "$HOME/.cache/cachedaddy-e2e/repo" \
+  run --raw -q e2e:http-server -- --bind "${upstream%:*}" --directory "$lib/files" "${upstream##*:}"
 sudo systemd-run --quiet --unit="$unit" -p User="$me" "$binary" serve --config "/etc/$unit/config.toml"
 for _ in $(seq 50); do curl -fsS "http://$admin/readyz" >/dev/null 2>&1 && { echo "  ready"; exit 0; }; sleep 0.2; done
 sudo journalctl -u "$unit" --no-pager | tail -20
@@ -180,7 +182,7 @@ PY
   done >"$work/readyz.txt" ) &
 ready_pid=$!
 t0=$(date +%s.%N)
-python3 "$work/load.py" "$port" "$host" "$warm" "$files" "$workers" "$((before + hold + after))" "$rate" "$work/answers.txt" &
+mise -C "$HOME/.cache/cachedaddy-e2e/repo" run --raw -q e2e:py -- "$work/load.py" "$port" "$host" "$warm" "$files" "$workers" "$((before + hold + after))" "$rate" "$work/answers.txt" &
 load=$!
 sleep "$before"
 # Fill the disk: every byte, so the next write that needs a block fails.
@@ -197,7 +199,7 @@ wait "$ready_pid" || true
 full=$(awk "BEGIN{print $t_full - $t0}")
 freed=$(awk "BEGIN{print $t_free - $t0}")
 # Each phase's answers: before, full, the grace after freeing, after.
-summary=$(python3 - "$work/answers.txt" "$full" "$freed" "$grace" <<'PY'
+summary=$(mise -C "$HOME/.cache/cachedaddy-e2e/repo" run --raw -q e2e:py -- - "$work/answers.txt" "$full" "$freed" "$grace" <<'PY'
 import collections, sys
 path, full, freed, grace = sys.argv[1], float(sys.argv[2]), float(sys.argv[3]), float(sys.argv[4])
 phases = collections.OrderedDict((p, collections.Counter()) for p in ("before", "full", "grace", "after"))
@@ -235,7 +237,7 @@ echo "  warm set again: $statuses, hits +$((hits_after - hits_before))"
 [ "$(echo $statuses)" = "$warm 200" ] && [ "$((hits_after - hits_before))" = "$warm" ] ||
   { echo "  FAIL: the stored files are not all hits"; fail=1; }
 # /readyz: not ready at some point while full, ready at the end.
-python3 - "$work/readyz.txt" "$t0" "$t_full" "$t_free" <<'PY' | sed 's/^/  readyz /'
+mise -C "$HOME/.cache/cachedaddy-e2e/repo" run --raw -q e2e:py -- - "$work/readyz.txt" "$t0" "$t_full" "$t_free" <<'PY' | sed 's/^/  readyz /'
 import sys
 path, t0, full, freed = sys.argv[1], *map(float, sys.argv[2:])
 rows = [l.split() for l in open(path)]

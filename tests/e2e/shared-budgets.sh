@@ -20,8 +20,9 @@
 #   stopped PostgreSQL stopped: misses are answered 503 without asking the upstream (no entry can
 #           be looked up); PostgreSQL started again
 #   clean   stops the units, PostgreSQL and the fake, and deletes their data and configuration
-# The client holds E2E_CLIENT_LOCK while it sends. Needs sudo, curl, jq, python3 and PostgreSQL's
-# server binaries (E2E_SB_PGBIN) on the server; curl and flock on the client.
+# The client holds E2E_CLIENT_LOCK while it sends. Needs sudo, curl, jq, mise (lib.sh: the fake
+# upstream) and PostgreSQL's server binaries (E2E_SB_PGBIN) on the server; curl and flock on the
+# client.
 # Usage: shared-budgets.sh setup share lease failing stopped clean
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
 # shellcheck disable=SC2016
@@ -170,7 +171,7 @@ for step in "$@"; do
     on_server "$DIR" <<'EOF'
 mkdir -p "$HOME/$1"
 EOF
-    scp -q "$E2E_DIR/ratelimit-upstream.py" "$E2E_SERVER:$DIR/"
+    sync_repo "$E2E_SERVER" # the fake upstream is the repository's Python (lib.sh)
     on_server "$UNIT" "$DATA" "$CONF" "$PGBIN" "$FAKE_PORT" "$DIR" <<'EOF'
 set -eu
 unit=$1 data=$2 conf=$3 bin=$4 fake=$5 dir=$6
@@ -185,7 +186,8 @@ fi
 (umask 077; printf 'PGPASSWORD=%s\n' "$(cat "$data/pg.password")" > "$conf/pg.env")
 sudo systemctl stop "$unit-fake" 2>/dev/null || true
 sudo systemctl reset-failed "$unit-fake" 2>/dev/null || true
-sudo systemd-run --quiet --unit="$unit-fake" -p User="$me" python3 "$HOME/$dir/ratelimit-upstream.py" "$fake"
+sudo systemd-run --quiet --unit="$unit-fake" -p User="$me" -E HOME="$HOME" "$(command -v mise)" -C "$HOME/.cache/cachedaddy-e2e/repo" \
+  run --raw -q e2e:ratelimit-upstream -- "$fake"
 EOF
     pg_start
     replica 1 "$PORT1" "$ADMIN1" && replica 2 "$PORT2" "$ADMIN2"

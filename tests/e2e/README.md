@@ -26,16 +26,43 @@ has its own default ports, so scripts run side by side with no variable set: the
 `lint:e2e-ports` ([scripts/e2e-ports.sh](../../scripts/e2e-ports.sh)) fails when two scripts of
 different units default to one port, with no exceptions. A new script takes a free port.
 
-The orchestrating machine needs bash, ssh (key access, no prompts), scp, jq and coreutils. Both
-hosts need passwordless sudo, curl, jq, bc and nftables; the server also openssl, python3,
-sysstat (`pidstat`) and iperf3; the client sysstat (`mpstat`), iperf3, mise and node (for `npx`).
-On Ubuntu: `apt-get install -y curl jq bc nftables sysstat iperf3 openssl python3`.
+The orchestrating machine needs bash, ssh (key access, no prompts), scp, git, zstd, jq, mise and
+coreutils. Both hosts need passwordless sudo, mise, curl, jq, bc, nftables, zstd and rsync; the
+server also openssl, sysstat (`pidstat`) and iperf3; the client sysstat (`mpstat`), iperf3 and
+node (for `npx`). On Ubuntu: `apt-get install -y curl jq bc nftables zstd rsync sysstat iperf3
+openssl`, and mise from its release ([tests/lab](../lab/README.md) installs all of it). No host
+needs a Python of its own.
 
-The Python helper servers some scripts start (`auth-logger.py`, `ipv6-origin.py`,
-`throttle-proxy.py`) have unit tests of their own, in process on loopback with nothing else
-needed, in the gate as `mise run test:e2e-helpers`: uv (pinned in `mise.toml`) runs
-[helpers_test.py](helpers_test.py) on the Python [.python-version](.python-version) pins,
-standard library only. By hand, in this directory: `uv run --no-project python -B helpers_test.py`.
+## Python helpers
+
+The scripts' own Python (the helper servers such as [auth-logger.py](auth-logger.py),
+[ipv6-origin.py](ipv6-origin.py) and [throttle-proxy.py](throttle-proxy.py), the load drivers,
+the analyses, and `python -m http.server` origins) runs as mise tasks of this repository
+(`e2e:*` and `load:*` in [mise.toml](../../mise.toml)), each through [tests/py](../py): uv
+(pinned in `mise.toml`) runs the Python [.python-version](.python-version) pins, standard
+library only, never a host's `python3`. A script keeps a copy of this checkout's `mise.toml`,
+`mise.lock` and `tests/` (the files git tracks, as they are in the working tree) on each host it
+starts a helper on, in `~/.cache/cachedaddy-e2e/repo`, brought up to date once a run
+(`sync_repo` in [lib.sh](lib.sh)), and calls the task there:
+
+```sh
+mise -C ~/.cache/cachedaddy-e2e/repo run --raw -q e2e:throttle-proxy -- <arguments>
+```
+
+The task runs in the directory it was called from, with standard input and output passed
+through and the helper's exit status. The first run on a host downloads uv and the pinned Python
+(about 40 MB, checked against the checksums in `mise.lock` and in uv); the copy's
+`mise.local.toml` stops mise installing the repository's other tools (Rust and the rest) there.
+Analyses on the orchestrating machine run the same tasks from the checkout (`local_task` in
+[lib.sh](lib.sh)). A helper started in the background is stopped by its process group (`setsid`,
+then `kill -- -<pid>`) or its systemd unit, since stopping `mise` alone leaves its children
+running. Python that a tested client needs (pip, conan, the Hugging Face client, ansible-core)
+comes from the client's own pinned Python ([tests/lab](../lab/README.md)) in venvs the scripts
+make, or from the pins of the script testing it.
+
+The helper servers have unit tests of their own, in process on loopback with nothing else
+needed, in the gate as `mise run test:e2e-helpers` ([helpers_test.py](helpers_test.py)). By hand,
+in this directory: `uv run --no-project python -B helpers_test.py`.
 
 ## Configuration
 
@@ -596,7 +623,8 @@ Hub's rate-limit headers for the address (a `HEAD`, which is not counted).
 `origin` at `/origin` in front of a git server the script runs on the client (git's
 `http-backend` behind a small Python CGI server, port `E2E_GIT_ORIGIN_PORT`, default 18271, which
 the server reaches at `E2E_CLIENT_ADDR`, default the host part of `E2E_CLIENT`), with short TTLs so a push can be watched arriving. It needs
-`E2E_SERVER`, `E2E_CLIENT`, the binary, and git, python3, curl and bc on the client;
+`E2E_SERVER`, `E2E_CLIENT`, the binary, and git, curl and bc on the client (the CGI server is
+a [Python helper](#python-helpers));
 `E2E_GIT_*` at its top change the port, the repositories and the parallel run. About 1.2 GB
 from the internet (git/git, about 320 MB, cloned directly and through the cache):
 
@@ -910,9 +938,9 @@ on `127.0.0.1:28256`, data in `/var/lib/cachedaddy-galaxy`): one galaxy cache wi
 galaxy.ansible.com (`E2E_GALAXY_UPSTREAM`) under `/galaxy`, every default, and a second below
 `/held` with a minimum release age (`E2E_GALAXY_HELD_DAYS`, 10) and a denylist entry
 (`E2E_GALAXY_DENY`, `community.general:10.0.0`). It needs `E2E_SERVER`,
-`E2E_CLIENT` and the binary (`E2E_BINARY`); the client installs python3-venv from its
-distribution and ansible-core (`E2E_GALAXY_ANSIBLE`, pinned) from PyPI in a venv. `E2E_GALAXY_*` at
-its top change the collection set, the parallel count and the client lock. About 15 MB from the
+`E2E_CLIENT` and the binary (`E2E_BINARY`); the client installs ansible-core
+(`E2E_GALAXY_ANSIBLE`, pinned) from PyPI in a venv of its pinned Python (mise's, as
+[tests/lab](../lab/README.md) installs it). `E2E_GALAXY_*` at its top change the collection set, the parallel count and the client lock. About 15 MB from the
 internet (the artefacts are about 2 MB a set):
 
 ```sh
@@ -1152,7 +1180,11 @@ token from `cachedaddy new-token`, `alice` with a password hashed by `cachedaddy
 and, behind them through a logging proxy ([auth-logger.py](auth-logger.py), a unit of its own
 that records every request's fields), anonymous caches of the same protocols on a loopback
 listener in front of the real upstreams. So the logger sees exactly what the caches under test
-send upstream. A few tens of MB from the internet:
+send upstream. `setup` also installs on the client the clients the script pins (go, rust, Gradle
+and cosign by mise, `E2E_AUTH_*` at its top; PHP from the distribution and Composer's release,
+checked by SHA-256), so it needs no other script run first. The listener takes classical key
+exchange too (`key_exchange = "pq-first"`), since git and podman offer no post-quantum group.
+A few tens of MB from the internet, plus the clients the first time:
 
 ```sh
 ./auth.sh setup challenge http pypi npm oci apt maven gradle go crates composer git tuf limit upstream metrics stop
@@ -1178,7 +1210,7 @@ files in `~/dex-jwt` there): memory storage, the password grant, HTTPS with a CA
 sharing the secret in `client-secret`, and the static user `ci@example.org` with the password in
 `ci-password`. Caches http, pypi, npm and crates take the scheme (audience `cachedaddy`,
 principal `email`, `email_verified` required); the http cache also admits the server's own
-address anonymously:
+address anonymously. `setup` installs rust on the client by mise (`E2E_JWT_RUST`) for cargo:
 
 ```sh
 E2E_JWT_DEX=admin@idp.example.test ./jwt.sh setup challenge clients issuer logs metrics stop
@@ -1309,9 +1341,11 @@ on `127.0.0.1:28157`, data in `/var/lib/cachedaddy-policy`) with an npm, a PyPI,
 and an OCI cache whose upstreams are [throttle-proxy.py](throttle-proxy.py) on the client: a
 forwarding proxy to the real registries (npm, PyPI's index, crates.io, the Go proxy on one port,
 ghcr.io on another) that the test tells to answer 429 with `Retry-After`, or to wait before each
-answer. It needs `E2E_SERVER`, `E2E_CLIENT` and the binary, plus python3, npm, pip, podman and mise
-(rust, go) on the client; `E2E_POLICY_*` at its top change the port, the TTLs, the
-`revalidate_timeout`, the `Retry-After`, the delay and the packages. A few MB from the internet:
+answer (a [Python helper](#python-helpers)). It needs `E2E_SERVER`, `E2E_CLIENT` and the
+binary, plus podman and mise with node and python on the client (tests/lab's); `setup` installs
+go and rust there by mise. `E2E_POLICY_*` at its top change the port, the TTLs, the
+`revalidate_timeout`, the `Retry-After`, the delay, the packages and the go and rust versions. A
+few MB from the internet, plus go and rust the first time:
 
 ```sh
 ./policy.sh setup warm hold slow stop
@@ -1330,7 +1364,8 @@ the proxies wait before answering: past the TTLs, the warm installs must be answ
 server: a `fake` cache in front of [ratelimit-upstream.py](ratelimit-upstream.py) on the server's
 loopback (port 18211), which answers with the rate-limit fields of GitHub, GitLab, the IETF draft
 or Docker Hub saying how many requests are left, and an anonymous `github-api` cache. It needs
-`E2E_SERVER` and the binary, plus python3, curl and jq on the server; `E2E_RATELIMIT_*` at its top
+`E2E_SERVER` and the binary, plus curl and jq on the server (the upstream is a
+[Python helper](#python-helpers)); `E2E_RATELIMIT_*` at its top
 change the ports, the budget and the repository read. One or two requests to api.github.com:
 
 ```sh

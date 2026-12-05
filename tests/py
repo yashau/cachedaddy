@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# The repository's Python for the test harnesses: the version tests/e2e/.python-version pins, a
+# build uv manages (uv is pinned in mise.toml; it downloads that build once, checked against the
+# checksum it carries for it), run with Python's own arguments in the directory the caller ran
+# `mise run` from. What the e2e:* and load:* tasks in mise.toml run; never the host's python3.
+# Standard library only: no project, no packages, no uv configuration from the directory.
+set -euo pipefail
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+cd "${MISE_ORIGINAL_CWD:-.}"
+exec uv run --quiet --no-project --no-config --managed-python \
+  --python "$(cat "$root/tests/e2e/.python-version")" -- python "$@"

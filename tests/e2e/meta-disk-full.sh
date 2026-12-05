@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The redb metadata store on a disk that fills up, and gets room again, with no restart.
 #   setup  on the server: a unit E2E_META_UNIT running E2E_BINARY (already there, a release
-#          build) with one generic HTTP cache in front of a local upstream (python3's http.server
+#          build) with one generic HTTP cache in front of a local upstream (Python's http.server
 #          on 127.0.0.1, serving files written for the purpose), its blobs on the ordinary disk
 #          and its metadata on a tmpfs of E2E_META_SIZE, small enough to fill.
 #   run    fetches files (stored), fills the metadata's disk to the last byte, fetches more:
@@ -10,7 +10,8 @@
 #          files stored before the disk filled are still hits, that the store logged going out
 #          of service (WARN) and coming back (INFO), and that the unit's process never changed.
 #   stop   stops the unit, unmounts the tmpfs and removes everything the setup installed.
-# Needs sudo on the server, python3 and curl there. Usage: meta-disk-full.sh <step>...
+# Needs sudo on the server, mise (lib.sh: the upstream) and curl there.
+# Usage: meta-disk-full.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the server.
 # shellcheck disable=SC2016
 # shellcheck source=lib.sh
@@ -24,6 +25,7 @@ UPSTREAM=${E2E_META_UPSTREAM:-127.0.0.1:18196}
 SIZE=${E2E_META_SIZE:-16m}
 HOST=${E2E_META_HOST:-files.cache.example.test}
 out=$E2E_OUT/meta-disk-full.txt
+sync_repo "$E2E_SERVER" # the upstream is the repository's Python (lib.sh)
 
 for step in "$@"; do
   echo "== $step" | tee -a "$out"
@@ -69,8 +71,8 @@ type = "redb"
 path = "/var/lib/$unit/meta/metadata.redb"
 cache_size = "1MiB"
 TOML
-sudo systemd-run --quiet --unit="$unit-upstream" -p User="$me" \
-  python3 -m http.server --bind "${upstream%:*}" --directory "/var/lib/$unit/files" "${upstream##*:}"
+sudo systemd-run --quiet --unit="$unit-upstream" -p User="$me" -E HOME="$HOME" "$(command -v mise)" -C "$HOME/.cache/cachedaddy-e2e/repo" \
+  run --raw -q e2e:http-server -- --bind "${upstream%:*}" --directory "/var/lib/$unit/files" "${upstream##*:}"
 sudo systemd-run --quiet --unit="$unit" -p User="$me" "$binary" serve --config "/etc/$unit/config.toml"
 for _ in $(seq 50); do curl -fsS "http://$admin/readyz" >/dev/null 2>&1 && { echo "  ready"; exit 0; }; sleep 0.2; done
 sudo journalctl -u "$unit" --no-pager | tail -20
@@ -123,14 +125,7 @@ case "$hits$old" in *503*|*500*|*000*) echo "  FAIL: errors on hits after recove
 journal=$(sudo journalctl -u "$unit" --since "$since" -o cat --no-pager)
 # The files stored before the disk filled, fetched last: each a hit.
 results=$(sudo journalctl -u "$unit" --since "$old_since" -o cat --no-pager | grep '^{' |
-  python3 -c '
-import collections, json, sys
-c = collections.Counter()
-for line in sys.stdin:
-    o = json.loads(line)
-    if o.get("target") == "cachedaddy::access":
-        c[o["fields"].get("result")] += 1
-print(" ".join("%s %s" % kv for kv in sorted(c.items())))')
+  jq -rs 'map(select(.target == "cachedaddy::access") | .fields.result) | group_by(.) | map("\(.[0]) \(length)") | join(" ")')
 echo "stored before, results: $results"
 [ "$results" = "hit 40" ] || { echo "  FAIL: the files stored before are not all hits"; fail=1; }
 warned=$(echo "$journal" | grep -c 'a write to the metadata store failed' || true)

@@ -11,7 +11,9 @@
 # ever appear there (R22).
 #   setup      installs the binary as unit E2E_AUTH_UNIT with its own user, configuration, data
 #              directory and the logger; a token for `ci` (`cachedaddy new-token`) and a hash for
-#              `alice` (`cachedaddy hash-password`); names the hosts on the client.
+#              `alice` (`cachedaddy hash-password`); names the hosts on the client and installs
+#              the clients this script pins there (go, rust, gradle and cosign by mise, PHP from
+#              the distribution, composer.phar checked by SHA-256).
 #   challenge  each cache answers a request without credentials 401 with its Basic challenge, a
 #              wrong token 401, and the token (Bearer, Basic, bare) 200.
 #   <eco>      for http pypi npm oci apt maven gradle go crates composer git tuf: the
@@ -23,9 +25,9 @@
 #   metrics    cachedaddy_auth_total by result and principal.
 #   stop       stops and disables the unit and the logger, deletes their files and the unit's
 #              user, the client's host names and scratch directory.
-# Needs sudo on both hosts; the client has the e2e test CA trusted (00-setup.sh), mise (go,
-# rust, uv, gradle, cosign, crane), podman, pip, npm, maven, git, php (composer.phar in
-# E2E_AUTH_COMPOSER). Usage: auth.sh <step>...
+# Needs sudo on both hosts; the client has the e2e test CA trusted (00-setup.sh), mise with
+# node, python, uv and crane (tests/lab's client), podman, npm, maven, git and a JDK.
+# Usage: auth.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
 # shellcheck disable=SC2016
 E2E_UNIT=${E2E_AUTH_UNIT:-cachedaddy-auth}
@@ -45,7 +47,13 @@ OCI_HOST=${E2E_AUTH_OCI_HOST:-oci-auth.$E2E_DOMAIN}
 CERT=${E2E_AUTH_CERT:-/etc/cachedaddy/cert.pem}
 KEY=${E2E_AUTH_KEY:-/etc/cachedaddy/key.pem}
 DIR=${E2E_AUTH_CLIENT_DIR:-e2e-auth} # on the client, under its home
-COMPOSER=${E2E_AUTH_COMPOSER:-e2e-composer/composer.phar} # on the client, under its home
+# The clients setup installs on the client, in DIR/tools: mise's versions, and Composer's release.
+GO=${E2E_AUTH_GO:-1.27.3}
+RUST=${E2E_AUTH_RUST:-1.100.0}
+GRADLE=${E2E_AUTH_GRADLE:-9.8.2}
+COSIGN=${E2E_AUTH_COSIGN:-3.1.4}
+COMPOSER_VERSION=${E2E_AUTH_COMPOSER_VERSION:-2.11.3}
+COMPOSER_SHA256=${E2E_AUTH_COMPOSER_SHA256:-04f8b003da4e3a2459056591fbfebd02b4dc3e5adeb158616b90cf55a65113ec}
 DATA=/var/lib/$E2E_UNIT
 SECRETS=$E2E_OUT/auth-secrets # the test token and password, on the orchestrating machine
 BASE="https://$HOST:$PORT"
@@ -62,19 +70,16 @@ run_client() {
   password) password=$(password) ;;
   wrong) token=wrong-token-0123456789abcdef ;;
   esac
-  on_client "$eco" "$mode" "$token" "$password" "$DIR" "$BASE" "$HOST:$PORT" "$OCI_HOST:$PORT" "$COMPOSER" \
+  on_client "$eco" "$mode" "$token" "$password" "$DIR" "$BASE" "$HOST:$PORT" "$OCI_HOST:$PORT" \
     >"$E2E_OUT/auth-$eco-$mode.log" 2>&1 <<'EOF'
 set -u
-eco=$1 mode=$2 token=$3 password=$4 dir=$HOME/$5 base=$6 authority=$7 oci=$8 composer=$HOME/$9
-host=${authority%:*}
-# Each client's newest mise install, on PATH directly: HOME changes below, and mise's shims
-# would look for their configuration there.
-m=$HOME/.local/share/mise/installs
-newest() { find "$m/$1" -mindepth 1 -maxdepth 1 -name '[0-9]*.*.*' | sort -V | tail -1; }
-export RUSTUP_HOME=$HOME/.rustup RUSTUP_TOOLCHAIN=$(basename "$(newest rust)")
-PATH=$(newest go)/bin:$(newest uv)/uv-x86_64-unknown-linux-gnu:$(newest rust):$(newest node)/bin:$PATH
-PATH=$(find "$(newest gradle)" -maxdepth 2 -name bin):$(newest aqua-sigstore-cosign):$(newest aqua-google-go-containerregistry):$PATH
-cd "$HOME/$5" || exit 1
+eco=$1 mode=$2 token=$3 password=$4 dir=$HOME/$5 base=$6 authority=$7 oci=$8
+host=${authority%:*} composer=$dir/tools/composer.phar
+# The clients setup pinned in tools/ and the client's own (node, python, uv, crane), on PATH
+# directly: HOME changes below, and mise's shims would look for their configuration there.
+eval "$(cd "$dir/tools" && mise env -s bash)" || exit 1
+export RUSTUP_HOME=$HOME/.rustup
+cd "$dir" || exit 1
 work=$dir/$eco-$mode
 # Go keeps its module cache read-only.
 if [ -e "$work" ]; then chmod -R u+w "$work" && rm -r -- "$work"; fi
@@ -191,22 +196,22 @@ for step in "$@"; do
   echo "== $step"
   case $step in
   setup)
-    scp -q "$E2E_DIR/auth-logger.py" "$E2E_SERVER:auth-logger.py"
+    sync_repo "$E2E_SERVER" # the logger is the repository's Python (lib.sh)
     on_server "$E2E_BINARY" "$E2E_UNIT" "$PORT" "$LOGGER_PORT" "$INNER_PORT" "$E2E_ADMIN" "$HOST" "$OCI_HOST" "$CERT" "$KEY" \
       >"$SECRETS.new" 2>"$E2E_OUT/auth-setup.log" <<'EOF'
 set -eu
 binary=$HOME/$1 unit=$2 port=$3 logger=$4 inner=$5 admin=$6 host=$7 oci=$8 cert=$9 key=${10}
-user=$unit data=/var/lib/$unit
+user=$unit data=/var/lib/$unit me=$(id -un)
 id "$user" >/dev/null 2>&1 ||
   sudo useradd --system --home-dir "$data" --no-create-home --shell /usr/sbin/nologin "$user"
 sudo install -d -m 0755 "/usr/local/lib/$unit"
 sudo install -m 0755 "$binary" "/usr/local/lib/$unit/cachedaddy"
 sudo install -d -m 0750 -o root -g "$user" "/etc/$unit"
 sudo install -d -m 0750 -o "$user" -g "$user" "$data"
+# The logger runs as this (SSH) user, through this user's mise, and writes its log here.
+sudo install -d -m 0750 -o "$me" -g "$me" "$data-logger"
 sudo install -m 0640 -o root -g "$user" "$cert" "/etc/$unit/cert.pem"
 sudo install -m 0640 -o root -g "$user" "$key" "/etc/$unit/key.pem"
-sudo install -m 0644 "$HOME/auth-logger.py" "/usr/local/lib/$unit/auth-logger.py"
-rm "$HOME/auth-logger.py"
 tokens=$("/usr/local/lib/$unit/cachedaddy" new-token)
 token=$(echo "$tokens" | sed -n 1p) digest=$(echo "$tokens" | sed -n 2p)
 password=$(head -c 18 /dev/urandom | base64 | tr -d '/+=')
@@ -228,7 +233,9 @@ path = "$data/spool"
 
 [[listener]]
 address = "0.0.0.0:$port"
-tls = { cert = "/etc/$unit/cert.pem", key = "/etc/$unit/key.pem" }
+# pq-first, not the default pq-only: git (GnuTLS) and podman offer no X25519MLKEM768, and this
+# test is about credentials (pq-tls.sh tests the key exchange).
+tls = { cert = "/etc/$unit/cert.pem", key = "/etc/$unit/key.pem", key_exchange = "pq-first" }
 # High for the client steps, whose wrong runs retry; `limit` reloads with the default.
 auth_failures = { max = 1000, per = "1m" }
 
@@ -441,8 +448,9 @@ sudo tee "/etc/systemd/system/$unit-logger.service" >/dev/null <<UNIT
 [Unit]
 Description=cachedaddy auth e2e: upstream request logger
 [Service]
-User=$user
-ExecStart=/usr/bin/python3 /usr/local/lib/$unit/auth-logger.py $logger $inner $data/upstream.jsonl
+User=$me
+Environment=HOME=$HOME
+ExecStart=$(command -v mise) -C $HOME/.cache/cachedaddy-e2e/repo run --raw -q e2e:auth-logger -- $logger $inner $data-logger/upstream.jsonl
 UNIT
 sudo tee "/etc/systemd/system/$unit.service" >/dev/null <<UNIT
 [Unit]
@@ -468,6 +476,29 @@ grep -q " $2 $3 # cachedaddy-auth" /etc/hosts || echo "$1 $2 $3 # cachedaddy-aut
 mkdir -p "$HOME/$4"
 EOF
     check $? "auth: the client names the caches"
+    on_client "$DIR" "$GO" "$RUST" "$GRADLE" "$COSIGN" "$COMPOSER_VERSION" "$COMPOSER_SHA256" \
+      >"$E2E_OUT/auth-client.log" 2>&1 <<'EOF'
+set -euo pipefail
+tools=$HOME/$1/tools go=$2 rust=$3 gradle=$4 cosign=$5 version=$6 sha=$7
+mkdir -p "$tools" && cd "$tools"
+# The minimal profile: rustc, cargo and the standard library, no docs.
+printf '[tools]\ngo = "%s"\nrust = { version = "%s", profile = "minimal" }\ngradle = "%s"\n"aqua:sigstore/cosign" = "%s"\n' \
+  "$go" "$rust" "$gradle" "$cosign" >mise.toml
+mise trust -q mise.toml
+mise install -q
+# PHP's CLI with the extensions Composer uses (curl for parallel downloads, zip to unpack).
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q php-cli php-curl php-zip php-mbstring php-xml unzip >/dev/null
+if ! echo "$sha  composer.phar" | sha256sum -c --status >/dev/null 2>&1; then
+  curl -fsSL -o composer.phar "https://getcomposer.org/download/$version/composer.phar"
+  echo "$sha  composer.phar" | sha256sum -c --quiet
+fi
+mise exec -- go version
+mise exec -- cargo --version
+mise exec -- gradle --version | grep '^Gradle'
+mise exec -- cosign version 2>&1 | grep '^GitVersion'
+php composer.phar --version 2>/dev/null
+EOF
+    check $? "auth: the client has its pinned clients (log: $E2E_OUT/auth-client.log)"
     ;;
   challenge)
     on_client "$BASE" "https://$OCI_HOST:$PORT" "$(token)" >"$E2E_OUT/auth-challenge.log" 2>&1 <<'EOF'
@@ -516,7 +547,7 @@ EOF
   upstream)
     on_server "$DATA" "$(token)" "$(password)" >"$E2E_OUT/auth-upstream.log" 2>&1 <<'EOF'
 data=$1 token=$2 password=$3
-log=$data/upstream.jsonl
+log=$data-logger/upstream.jsonl
 sudo test -s "$log" || { echo "no upstream requests logged"; exit 1; }
 echo "requests the caches under test sent upstream, by cache:"
 sudo jq -r '.path | split("/")[1]' "$log" | sort | uniq -c
@@ -542,10 +573,10 @@ unit=$1 data=$2
 sudo systemctl disable --now "$unit" "$unit-logger" 2>/dev/null
 for f in "/etc/systemd/system/$unit.service" "/etc/systemd/system/$unit-logger.service" \
   "/etc/$unit/config.toml" "/etc/$unit/cert.pem" "/etc/$unit/key.pem" \
-  "/usr/local/lib/$unit/cachedaddy" "/usr/local/lib/$unit/auth-logger.py"; do sudo rm -f -- "$f"; done
+  "/usr/local/lib/$unit/cachedaddy"; do sudo rm -f -- "$f"; done
 sudo rmdir "/etc/$unit" "/usr/local/lib/$unit" 2>/dev/null
 sudo systemctl daemon-reload
-if sudo test -e "$data"; then sudo rm -r -- "$data"; fi
+for d in "$data" "$data-logger"; do if sudo test -e "$d"; then sudo rm -r -- "$d"; fi; done
 EOF
     check $? "auth: the unit and its data are gone"
     on_client "$HOST" "$DIR" <<'EOF'

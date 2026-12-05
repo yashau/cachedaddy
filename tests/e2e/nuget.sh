@@ -32,7 +32,7 @@
 #             out of its version list, its .nupkg 403, a pin of it fails. Then the unit is
 #             configured as before.
 #   stop      stops the unit and uninstalls it: data, configuration, binary, user.
-# Needs sudo on the server; curl, jq and python3 on the client. Usage: nuget.sh <step>...
+# Needs sudo on the server; curl and jq on the client. Usage: nuget.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
 # shellcheck disable=SC2016
 E2E_UNIT=${E2E_NUGET_UNIT:-cachedaddy-nuget}

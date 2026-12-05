@@ -9,7 +9,7 @@
 #   accounting  an nftables counter on both hosts of the bytes received from outside the
 #               private ranges (the upstream traffic of a run); `accounting-show` prints it.
 #   stop        stops cachedaddy (and its socket), leaving its data in place.
-# Needs sudo on both hosts; openssl and python3 on the server. Usage: 00-setup.sh <step>...
+# Needs sudo on both hosts; openssl on the server. Usage: 00-setup.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
 # shellcheck disable=SC2016
 # shellcheck source=lib.sh

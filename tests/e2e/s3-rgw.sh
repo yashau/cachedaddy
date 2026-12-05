@@ -86,7 +86,7 @@ s3req() {
 }
 # Prints a listing page's entries, then `NEXT <marker...>` or `END`.
 s3page() { # objects|uploads
-  python3 -I -c '
+  local_task e2e:py -I -c '
 import sys, xml.etree.ElementTree as E
 n = {"s": "http://s3.amazonaws.com/doc/2006-03-01/"}
 r = E.fromstring(sys.stdin.read())
@@ -352,6 +352,7 @@ EOF
     check $? "s3-rgw: $E2E_UNIT installed"
     ssh -o BatchMode=yes "$E2E_CLIENT" mkdir -p "$DIR"
     scp -q -o BatchMode=yes "$NPM_PACKAGE_JSON" "$E2E_CLIENT:$DIR/package.json"
+    sync_repo "$E2E_CLIENT" # the origin is the repository's Python (lib.sh)
     on_client "$DIR" "$NODE" "$CRANE" "$E2E_SERVER_ADDR" "$NPM_HOST $OCI_HOST $ORIGIN_HOST" \
       "$CLIENT_ADDR" "$ORIGIN_PORT" "$BIG_MIB" <<'EOF'
 set -eu
@@ -369,7 +370,7 @@ for f in big:$big cut:$big; do
 done
 pkill -f "http.server $port" || true
 cd www
-nohup python3 -m http.server "$port" --bind "$addr" >../origin.log 2>&1 </dev/null &
+nohup mise -C "$HOME/.cache/cachedaddy-e2e/repo" run --raw -q e2e:http-server -- "$port" --bind "$addr" >../origin.log 2>&1 </dev/null &
 sleep 1
 curl -fsS -o /dev/null -r 0-0 "http://$addr:$port/big.bin"
 EOF

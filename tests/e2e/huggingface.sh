@@ -397,6 +397,7 @@ EOF
     ;;
 
   latency)
+    sync_repo "$E2E_SERVER" "$E2E_CLIENT" # the upstream and the probe are the repository's Python (lib.sh)
     on_server "$LOCAL_PORT" "$BIG" "$LOCAL_COMMIT" <<'EOF'
 set -eu
 port=$1 size=$2 commit=$3
@@ -406,7 +407,8 @@ mkdir -p "$dir"
 # The same bytes under other names: each a cold object of its own.
 for i in 2 3 4; do ln -f "$dir/big1.bin" "$dir/big$i.bin"; done
 pkill -f "http.server $port --bind 127.0.0.1" || true
-(setsid nohup python3 -m http.server "$port" --bind 127.0.0.1 -d /var/tmp/e2e-hf-local >/dev/null 2>&1 &)
+(setsid nohup mise -C "$HOME/.cache/cachedaddy-e2e/repo" run --raw -q e2e:http-server -- "$port" --bind 127.0.0.1 \
+  -d /var/tmp/e2e-hf-local >/dev/null 2>&1 &)
 for _ in $(seq 1 50); do curl -fsI "http://127.0.0.1:$port/o/m/resolve/$commit/big1.bin" >/dev/null 2>&1 && exit 0; sleep 0.1; done
 exit 1
 EOF
@@ -447,7 +449,7 @@ at = lambda q: times[min(len(times) - 1, int(q * len(times)))] * 1000
 print(f"n={len(times)} errors={errors[0]} p50={at(0.5):.2f} ms p99={at(0.99):.2f} ms max={times[-1] * 1000:.2f} ms")
 PY
 # shellcheck disable=SC2086
-probe() { printf '  %-26s' "$1:"; python3 -I "$base/probe.py" "$cache" "$seconds" "$rate" $small; }
+probe() { printf '  %-26s' "$1:"; mise -C "$HOME/.cache/cachedaddy-e2e/repo" run --raw -q e2e:py -- -I "$base/probe.py" "$cache" "$seconds" "$rate" $small; }
 for path in $small; do curl -fsS -o /dev/null "$cache$path" || exit 1; done
 probe "alone"
 curl -fsS -o /dev/null -w '  (the cold fill took %{time_total} s)\n' "$big/big1.bin" >"$base/cold.txt" &

@@ -30,7 +30,9 @@ LOAD_CLIENT_LOCK=${LOAD_CLIENT_LOCK:-}
 # shellcheck source=../e2e/lib.sh
 . "$LOAD_DIR/../e2e/lib.sh"
 
-# Prints a host's facts as one JSON object (run on the host).
+# Prints a host's facts as one JSON object (run on the host). `python` is the one the scripts'
+# helpers run on (the e2e:py task of the host's copy of this repository, tests/e2e/README.md,
+# *Python helpers*): its version and executable, not the host's python3.
 # shellcheck disable=SC2016 # expands on the host
 HOST_FACTS='
 . /etc/os-release
@@ -38,7 +40,7 @@ flags=$(grep -m1 "^flags" /proc/cpuinfo | tr " " "\n" | grep -xE "aes|pclmulqdq|
 v() { "$@" 2>&1 | head -1 | tr -d "\"\\\\" || true; }
 printf "{\"hostname\":\"%s\",\"os\":\"%s\",\"kernel\":\"%s\",\"cpu\":\"%s\",\"cpus\":%s,\"cpu_flags\":\"%s\",\"mem_kib\":%s,\"tools\":{\"curl\":\"%s\",\"nginx\":\"%s\",\"python\":\"%s\",\"node\":\"%s\",\"openssl\":\"%s\"}}\n" \
   "$(hostname)" "$PRETTY_NAME" "$(uname -r)" "$(sed -n "s/^model name\t: //p" /proc/cpuinfo | head -1)" "$(nproc)" "${flags% }" \
-  "$(awk "/^MemTotal:/ {print \$2}" /proc/meminfo)" "$(v curl --version)" "$(v nginx -v)" "$(v python3 --version)" \
+  "$(awk "/^MemTotal:/ {print \$2}" /proc/meminfo)" "$(v curl --version)" "$(v nginx -v)" "$(v mise -C "$HOME/.cache/cachedaddy-e2e/repo" run --raw -q e2e:py -- -c "import platform, sys; print(platform.python_version(), sys.executable)")" \
   "$(PATH=$HOME/.local/share/mise/shims:$PATH v node --version)" "$(v openssl version)"
 '
 
@@ -47,6 +49,7 @@ printf "{\"hostname\":\"%s\",\"os\":\"%s\",\"kernel\":\"%s\",\"cpu\":\"%s\",\"cp
 # Arguments: the script's arguments.
 record_run() {
   local server client binary
+  sync_repo "$E2E_SERVER" "$E2E_CLIENT" || return 1 # the helpers' Python, for HOST_FACTS
   server=$(on_server <<<"$HOST_FACTS")
   client=$(on_client <<<"$HOST_FACTS")
   binary=$(on_server "${E2E_BINARY:-cachedaddy/target/release/cachedaddy}" <<<'

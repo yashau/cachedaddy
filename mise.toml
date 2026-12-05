@@ -652,6 +652,71 @@ run = [
   "uv run --managed-python --no-project --offline -- python -B helpers_test.py",
 ]
 
+# The Python the end-to-end and load scripts run on the test hosts and the orchestrating machine
+# (tests/e2e/README.md, *Python helpers*): each task runs tests/py, the Python
+# tests/e2e/.python-version pins by uv, in the directory `mise run` was started in, with the
+# arguments given after `--`. The scripts call them from the copy of this repository they keep on
+# each host: `mise -C ~/.cache/cachedaddy-e2e/repo run --raw -q <task> -- <arguments>`.
+[tasks."e2e:py"]
+description = "The tests' pinned Python, with Python's own arguments (a file, -c, -m, or - for standard input)"
+run = "tests/py"
+
+[tasks."e2e:http-server"]
+description = "A static file server: python -m http.server with its arguments (port, --bind, --directory)"
+run = "tests/py -m http.server"
+
+[tasks."e2e:auth-logger"]
+description = "auth.sh's logging proxy: <listen port> <target port> <log file>"
+run = "tests/py {{config_root}}/tests/e2e/auth-logger.py"
+
+[tasks."e2e:ipv6-origin"]
+description = "ipv6.sh's origin: <address> <port>"
+run = "tests/py {{config_root}}/tests/e2e/ipv6-origin.py"
+
+[tasks."e2e:throttle-proxy"]
+description = "policy.sh's throttling upstream: <port> <prefix>=<upstream>..."
+run = "tests/py {{config_root}}/tests/e2e/throttle-proxy.py"
+
+[tasks."e2e:ratelimit-upstream"]
+description = "ratelimit.sh's and shared-budgets.sh's rate-limited upstream: <port>"
+run = "tests/py {{config_root}}/tests/e2e/ratelimit-upstream.py"
+
+[tasks."load:ci-load-mint"]
+description = "ci-load.sh's test token issuer (tests/load/ci-load/mint.py)"
+run = "tests/py -I {{config_root}}/tests/load/ci-load/mint.py"
+
+[tasks."load:ci-load-driver"]
+description = "ci-load.sh's load driver on a client (tests/load/ci-load/driver.py)"
+run = "tests/py {{config_root}}/tests/load/ci-load/driver.py"
+
+[tasks."load:ci-load-analyse"]
+description = "ci-load.sh's verdict from a run directory (tests/load/ci-load/analyse.py)"
+run = "tests/py -I {{config_root}}/tests/load/ci-load/analyse.py"
+
+[tasks."load:actions-uploads-mint"]
+description = "actions-uploads.sh's test token issuer (tests/load/actions-uploads/mint.py)"
+run = "tests/py -I {{config_root}}/tests/load/actions-uploads/mint.py"
+
+[tasks."load:actions-uploads-drive"]
+description = "actions-uploads.sh's load driver on a client (tests/load/actions-uploads/drive.py)"
+run = "tests/py {{config_root}}/tests/load/actions-uploads/drive.py"
+
+[tasks."load:disk-churn-origin"]
+description = "disk-churn.sh's origin (tests/load/disk-churn/origin.py)"
+run = "tests/py {{config_root}}/tests/load/disk-churn/origin.py"
+
+[tasks."load:disk-churn-drive"]
+description = "disk-churn.sh's load driver on a client (tests/load/disk-churn/drive.py)"
+run = "tests/py {{config_root}}/tests/load/disk-churn/drive.py"
+
+[tasks."load:npm-bigdocs-upstream"]
+description = "npm-bigdocs.sh's upstream (tests/load/npm-bigdocs/upstream.py)"
+run = "tests/py -I {{config_root}}/tests/load/npm-bigdocs/upstream.py"
+
+[tasks."load:npm-bigdocs-load"]
+description = "npm-bigdocs.sh's load (tests/load/npm-bigdocs/load.py)"
+run = "tests/py -I {{config_root}}/tests/load/npm-bigdocs/load.py"
+
 [tasks."release:next"]
 description = "Print the next release tag for this month (CalVer vYYYY.M.N) and the commands that would push it; pushes nothing"
 # From the tags on origin (RELEASING.md). Only the owner tags; this only prints.
