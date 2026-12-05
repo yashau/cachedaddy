@@ -145,12 +145,12 @@ Each request writes one access line, target `cachedaddy::access`, when its respo
 | `key` | The entry's key, for a cached answer. |
 | `fetched_at_ms` | When the entry served was fetched, in milliseconds since the epoch; absent for one streamed from its own fetch. |
 | `stale_fetched_at_ms` | When the stale entry a fetch revalidated was fetched; absent for a first fetch. |
-| `min_age` | What a minimum release age did: `filtered` or `withheld`. |
+| `min_age` | What a minimum release age did: `filtered` or `withheld`, or `denied` when a denylist refused the version. |
 | `min_age_held` | How many versions it held back. |
 | `principal` | Who the cache's auth schemes allowed; absent otherwise. |
 | `client` | The client's address, after trusted forwarded headers. |
 | `trace_id` | The incoming W3C `traceparent`'s trace id when valid, else a fresh one. |
 
-`result` is the handler's outcome: `hit`, `miss`, `revalidated`, `stale`, `coalesced`, `negative`, `pass`, `synthesised`, `filtered`, `withheld` or `error`. For a request the router answers itself it is `no_route`, `not_allowed`, `forbidden`, `unauthorized`, `limited`, `rejected`, `unavailable`, `docs` or `error`. It is `client_gone` when the client left before the response head (a line with no `status`), and `unknown` from a handler that does not say.
+`result` is the handler's outcome: `hit`, `miss`, `revalidated`, `stale`, `coalesced`, `negative`, `pass`, `uncached` (a miss passed through uncached for want of room), `synthesised`, `filtered`, `withheld`, `denied` (refused by a denylist), `write` (a client write) or `error`. For a request the router answers itself it is `no_route`, `redirect` (`redirect_to_https`), `not_allowed`, `forbidden`, `unauthorized`, `limited`, `rejected`, `unavailable`, `docs` or `error`. It is `client_gone` when the client left before the response head (a line with no `status`), and `unknown` from a handler that does not say.
 
 Which access lines are logged follows `[log] level` and `[log] access`; which an exporter ships follows its `access` key (see [observability keys](/reference/configuration/observability)).
