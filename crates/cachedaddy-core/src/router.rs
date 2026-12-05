@@ -3,7 +3,6 @@
 //! request, when its response body ends.
 
 mod addr;
-mod cache_status;
 mod record;
 mod redirect;
 mod trace;
@@ -347,9 +346,7 @@ async fn serve(
     }
     .await;
     let mut response = dress(route, rest, response);
-    if routes.cache_status() {
-        cache_status::mark(&mut response);
-    }
+    crate::cache_status::mark(&mut response, routes.cache_status());
     response
 }
 

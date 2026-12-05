@@ -10,6 +10,7 @@
 mod admin;
 mod auth;
 mod body;
+mod cache_status;
 mod coordinator;
 pub mod deny;
 pub mod docs;

@@ -81,6 +81,9 @@ pub struct Note {
     /// How the request went upstream, for the response's `Cache-Status`; `None` when it was
     /// served from storage or the cache answered it itself.
     pub(crate) forward: Option<Forward>,
+    /// Its head already carries `Cache-Status: cachedaddy; hit`: it is an entry's shared head
+    /// ([`crate::cache_status`]).
+    pub(crate) hit_field: bool,
     /// The stats group a write counts under, known only once its job token or signed URL is
     /// verified (the Actions cache's repository); a plan's group is the router's already.
     pub(crate) group: Option<String>,

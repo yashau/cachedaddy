@@ -834,6 +834,7 @@ impl Inner {
             headers.remove(header::CONTENT_LENGTH);
             headers.remove(header::ACCEPT_RANGES);
             *response.headers_mut() = headers;
+            response.body_mut().note_mut().hit_field = true;
             return Ok(Some(response));
         }
 
@@ -884,6 +885,8 @@ impl Inner {
         let mut response = Response::new(body);
         *response.status_mut() = status;
         *response.headers_mut() = headers;
+        // The entry's head carries a hit's `Cache-Status` (`crate::cache_status`).
+        response.body_mut().note_mut().hit_field = true;
         Ok(Some(response))
     }
 
