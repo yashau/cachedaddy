@@ -668,6 +668,36 @@ tarball byte for byte with Hex.pm's, checks `x-hex-freshness` and a 304, a Hex b
 with Hex.pm's API and expects the young ones' tarballs refused through `/hex-held`, an old one's
 served, and `mix deps.get` of the lock to fail.
 
+## The CRAN cache
+
+[cran.sh](cran.sh) runs on its own unit (`cachedaddy-cran`, plain HTTP on port 18201, admin on
+`127.0.0.1:28201`, data in `/var/lib/cachedaddy-cran`; the same defaults as hex.sh, so set
+`E2E_CRAN_PORT` and `E2E_CRAN_ADMIN` to run both at once): a `cran` cache with CRAN
+(`E2E_CRAN_UPSTREAM`, cloud.r-project.org) at `/cran` and Bioconductor
+(`E2E_CRAN_BIOC_UPSTREAM`) at `/bioc`, every default. `client` installs R from the client's
+distribution (`E2E_CRAN_APT`: `r-base-core` and `r-base-dev`, under the client lock). The set is
+`E2E_CRAN_PACKAGES` (jsonlite, R6, glue, digest, yaml, withr, cli, rlang, magrittr) and what they
+need. Its logs and checks go to `$TMPDIR/cachedaddy-e2e-cran` unless `E2E_OUT` is set. About
+40 MB from the internet besides R:
+
+```sh
+./cran.sh setup client direct fresh install parallel binaries archive extras stop
+```
+
+Every R run is `Rscript --vanilla` under the client lock, with its own library and download
+directory, and through the cache `http_proxy` and `https_proxy` point at a closed port (the cache's
+host in `no_proxy`), so R reaches nothing but the cache. `direct` downloads the set's source
+packages straight from CRAN; `install` runs `download.packages` and `install.packages` through the
+cache (compiled and loaded), cold then warm, compares every tarball's sha256 with the direct run's,
+and expects the warm run to fetch nothing upstream. `parallel` runs 16 R processes downloading the
+set at once on an empty store and expects each object fetched upstream once. `binaries` does the
+same as `direct` and through the cache for Windows and macOS (arm64) binaries, and compares them.
+`archive` gives `download.packages` an index naming an archived version (`E2E_CRAN_ARCHIVED`, R6
+2.5.0) as a stale index would, so R asks for it at its old path, where CRAN answers 404: the
+cache fetches it from the archive, R installs it, it equals CRAN's archived file, and its archived
+path is then a hit. `extras` compares indexes and a Bioconductor package byte for byte with
+upstream's, and checks the 404s and the 405 that never reach upstream.
+
 ## The Swift package registry cache
 
 [swift.sh](swift.sh) runs on its own unit (`cachedaddy-swift`, plain HTTP on port 18202, admin on

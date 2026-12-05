@@ -95,6 +95,23 @@ hour at most, and a moved package is found in the archive whatever the index's a
 defaults to a day. MD5 verification is not offered: it would need the core to hash with MD5, for a
 digest the repository publishes only in its indexes.
 
+**On the test VMs** (`tests/e2e/cran.sh`, 2026-12-05; R 4.5.2 from Ubuntu 26.04; jsonlite, R6,
+glue, digest, yaml, withr, cli, rlang and magrittr: 9 source packages, 3.3 MB):
+- Direct from cloud.r-project.org, `download.packages` took 2.5 s. Through the cache (R's
+  proxies a closed port), cold `download.packages` and `install.packages` 18.0 s (compiling) with
+  10 upstream requests (4.6 MB: `PACKAGES.rds` and 9 tarballs), warm 17.8 s with none; every
+  tarball's sha256 equal to the direct run's, every package compiled and loaded.
+- Sixteen cold `download.packages` at once: 2.9 s, 160 requests, 15 coalesced, 10 upstream
+  fetches for 10 distinct objects, every run's tarballs equal to the direct run's.
+- Windows and macOS (arm64) binaries of the set, through the cache: byte for byte the direct ones.
+- An index naming R6 2.5.0 (archived; CRAN answers 404 at `src/contrib/R6_2.5.0.tar.gz`):
+  `download.packages` through the cache got it in two upstream requests (the 404, then the
+  archive), R installed it, it equals CRAN's archived file, and its archived path was then a hit.
+- `PACKAGES.rds`, `PACKAGES.gz` and a Windows `PACKAGES.rds` byte for byte equal to CRAN's;
+  Bioconductor 3.22's index and `BiocGenerics_0.56.0.tar.gz` through `/bioc` equal to
+  Bioconductor's; `web/`, a directory listing and a `PUT` answered 404, 404 and 405 without asking
+  upstream.
+
 **Checked** on 2026-12-05: *R Installation and Administration*, "Setting up a package repository"
 (`src/contrib` and `bin/<os>/…/contrib/<x.y>`, `.zip` and `.tgz` binaries, `PACKAGES`,
 `PACKAGES.gz` and `PACKAGES.rds`); `tools::write_PACKAGES` (writes all three);
