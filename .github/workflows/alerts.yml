@@ -3,7 +3,7 @@ name: Alerts
 # Assigns every open, unassigned code scanning alert on main to one person: the repository
 # variable ALERTS_ASSIGNEE, or else the repository's owner. GitHub assigns no alert by itself, and
 # no alert event (code_scanning_alert, dependabot_alert) can start a workflow, so this runs when
-# a code scanning analysis (the workflow named "CodeQL") finishes, on each
+# a code scanning analysis of main (codeql.yml, the workflow named "CodeQL") finishes, on each
 # push to main to catch up anything an earlier run missed, and by hand. Not part of the gate.
 #
 # Dependabot alerts are not assigned here: each comes with a security-update pull request, which

@@ -78,7 +78,7 @@ job-token validator. The Actions tokens come from a test issuer [ci-load/mint.py
 makes for the run (a new RSA key in `LOAD_STATE`, deleted by `clean`); the server pins its key set
 in a file, so no token or key is ever committed or reused.
 
-The mix per worker ([ci-load/driver.py](ci-load/driver.py)): `npm ci` of a 320-package lockfile
+The mix per worker ([ci-load/driver.py](ci-load/driver.py)): `npm ci` of a 268-package lockfile
 (twice as often as the rest), `pnpm install` of five packages, `pip download` of six wheels with
 their dependencies, the CPU PyTorch wheel, three image pulls (every layer), two apt jobs of four
 packages, four release archives, and an Actions save and restore of 200 MiB (one in five also

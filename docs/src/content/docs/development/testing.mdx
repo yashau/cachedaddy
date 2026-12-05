@@ -158,23 +158,28 @@ sidebar:
   toolchain and the runner image's own stable moves with each image. Miri has no schedule: its
   nightly is date-pinned in `mise.toml`, so an unchanged main has nothing new to find, and a new
   nightly arrives only through a pin change, which runs Miri in its pull request. `miri.yml` runs
-  every shard by hand on any branch (`gh workflow run miri.yml --ref <branch>`). No workflow
-  runs on a schedule, so a failure always shows on the pull request or push that caused it, or to
-  whoever started a run by hand. On a push to main `housekeeping.yml` (not part of the gate, and
-  the only workflow holding `actions: write`) deletes superseded caches. **Security scanning**
-  is GitHub's own, set in the repository's settings: CodeQL's default setup scans the code on
-  pull requests to main, on pushes to main and weekly, and Dependabot raises alerts for
-  dependencies with known vulnerabilities and opens pull requests that fix them.
+  every shard by hand on any branch (`gh workflow run miri.yml --ref <branch>`). No gate
+  workflow runs on a schedule, so a failure always shows on the pull request or push that caused
+  it, or to whoever started a run by hand. **Code scanning** (`codeql.yml`, CodeQL's advanced
+  setup, apart from the gate and not required by `ci`) analyses the Rust code, the Python helpers
+  in `tests/` and the workflows without a build, on every pull request and push to main and once
+  a week, the one schedule kept: CodeQL's queries change with its action, so an unchanged main can
+  gain alerts. Test-only code (integration tests, test modules in files of their own, the fuzz
+  targets) is left out by `.github/codeql/codeql-config.yml`; an alert in a test module inside a
+  source file is dismissed as used in tests. Alerts are under the repository's Security tab.
+  GitHub assigns no alert by itself, so `alerts.yml` assigns every open code scanning alert that
+  has no assignee to the repository variable `ALERTS_ASSIGNEE`, or else the repository's owner
+  (`scripts/assign-alerts.sh`, tested by `test:assign-alerts`), when a `codeql.yml` run on main
+  finishes and on each push to main. **Dependabot**, set in the repository's settings, raises
+  alerts for dependencies with known vulnerabilities and opens pull requests that fix them.
   `.github/dependabot.yml` adds weekly version updates for the Cargo workspace, the Actions and
   the docs site's npm packages (minor and patch releases in one pull request per ecosystem, each
   major alone, a release considered only once it is seven days old), and gives every Dependabot
-  pull request, version or security, its assignee and grouping. The Rust toolchain and the tools
-  `mise.toml` pins are moved by hand: the toolchain is pinned in two files that move together.
-  GitHub assigns no alert by itself, so `alerts.yml` assigns every open code scanning alert that
-  has no assignee to the repository variable `ALERTS_ASSIGNEE`, or else the repository's owner
-  (`scripts/assign-alerts.sh`, tested by `test:assign-alerts`), when a CodeQL analysis of main
-  finishes and on each push to main. A Dependabot alert is followed through its security-update
-  pull request, which `dependabot.yml` assigns, rather than assigned itself. **Releases** (`release.yml`, `RELEASING.md`): a CalVer tag `vYYYY.M.N` pushed by the
+  pull request, version or security, its assignee and grouping. A Dependabot alert is followed
+  through its security-update pull request, which `dependabot.yml` assigns, rather than assigned
+  itself. The Rust toolchain and the tools `mise.toml` pins are moved by hand: the toolchain is
+  pinned in two files that move together. On a push to main `housekeeping.yml` (not part of the
+  gate, and the only workflow holding `actions: write`) deletes superseded caches. **Releases** (`release.yml`, `RELEASING.md`): a CalVer tag `vYYYY.M.N` pushed by the
   owner is checked (`scripts/release-version.sh`), the gate runs on it (ci.yml, called), the
   binaries for x86_64 and aarch64 Linux and the image are built with the version stamped from the
   tag, and a draft GitHub Release is made with checksums, an SBOM and attestations; by hand, the
