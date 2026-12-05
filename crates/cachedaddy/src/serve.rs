@@ -85,7 +85,15 @@ pub fn routes(
             labels: cachedaddy_core::Labels::default(),
         });
     }
-    Ok(RouteTable::new(routes)?.with_docs(config.docs))
+    let secure = config
+        .listener
+        .iter()
+        .filter(|listener| listener.tls.is_some())
+        .map(|listener| listener.address)
+        .collect();
+    Ok(RouteTable::new(routes)?
+        .with_docs(config.docs)
+        .with_secure(secure))
 }
 
 /// The configured addresses of the listeners a cache's `listeners` names, which is how the core

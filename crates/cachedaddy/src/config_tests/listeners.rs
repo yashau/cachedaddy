@@ -208,4 +208,6 @@ fn routes_answer_only_on_the_listeners_a_cache_names() {
     assert!(table.route(http, "npm.example.org", "/").is_none());
     assert!(table.route(local, "npm.example.org", "/").is_none());
     assert!(table.route(https, "npm.example.org", "/").is_some());
+    // The TLS listeners, where a plain listener's `redirect_to_https` sends a client.
+    assert_eq!(table.secure(), [https]);
 }

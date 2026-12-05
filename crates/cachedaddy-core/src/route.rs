@@ -163,6 +163,9 @@ pub struct RouteTable {
     by_host: ConfigMap<String, Vec<Arc<Route>>>,
     caches: usize,
     docs: Docs,
+    /// The configured addresses of the TLS listeners, in the configuration's order: where a
+    /// plain listener's `redirect_to_https` sends a client.
+    secure: Vec<SocketAddr>,
 }
 
 impl RouteTable {
@@ -198,6 +201,7 @@ impl RouteTable {
             by_host,
             caches,
             docs: Docs::default(),
+            secure: Vec::new(),
         })
     }
 
@@ -206,6 +210,19 @@ impl RouteTable {
     pub fn with_docs(mut self, docs: Docs) -> Self {
         self.docs = docs;
         self
+    }
+
+    /// The table with `secure` as the configured addresses of the TLS listeners.
+    #[must_use]
+    pub fn with_secure(mut self, secure: Vec<SocketAddr>) -> Self {
+        self.secure = secure;
+        self
+    }
+
+    /// The configured addresses of the TLS listeners.
+    #[must_use]
+    pub fn secure(&self) -> &[SocketAddr] {
+        &self.secure
     }
 
     /// Which documents the client listeners serve.

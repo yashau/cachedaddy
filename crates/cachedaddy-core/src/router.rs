@@ -4,6 +4,7 @@
 
 mod addr;
 mod record;
+mod redirect;
 mod trace;
 
 use std::net::IpAddr;
@@ -267,6 +268,12 @@ async fn serve(
     // A cache not on this listener is not there: the same 404 as an unknown host or path, so
     // nothing tells a client it exists elsewhere.
     let Some((route, rest)) = routes.route(listener, host, path) else {
+        if let Some(location) =
+            redirect::location(routes, &settings, scheme, host, method, &parts.uri)
+            && let Some(response) = redirect::redirect(&location)
+        {
+            return response;
+        }
         return plain(
             StatusCode::NOT_FOUND,
             "no_route",

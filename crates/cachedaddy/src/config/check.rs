@@ -365,6 +365,35 @@ fn check_sockets(admin: &Admin, listeners: &[Labelled<Listener>], p: &mut Proble
     }
 }
 
+/// Checks `redirect_to_https` and `https_port`: a redirect from a plain-HTTP listener to a TLS
+/// one, and a port only with it.
+fn check_redirects(listeners: &[Labelled<Listener>], p: &mut Problems) {
+    let secure = listeners.iter().any(|(_, listener)| listener.tls.is_some());
+    for (label, listener) in listeners {
+        if listener.redirect_to_https {
+            if listener.tls.is_some() {
+                p.push(
+                    &format!("{label}.redirect_to_https"),
+                    "a TLS listener has nothing to redirect: set it on a plain-HTTP listener",
+                );
+            } else if !secure {
+                p.push(
+                    &format!("{label}.redirect_to_https"),
+                    "no listener has `tls` to redirect to",
+                );
+            }
+        }
+        match listener.https_port {
+            Some(_) if !listener.redirect_to_https => p.push(
+                &format!("{label}.https_port"),
+                "is only read with redirect_to_https = true",
+            ),
+            Some(0) => p.push(&format!("{label}.https_port"), "must be from 1 to 65535"),
+            _ => {}
+        }
+    }
+}
+
 /// Checks across sections, once each has parsed.
 pub(super) fn check(
     log: &Log,
@@ -378,6 +407,7 @@ pub(super) fn check(
         p.push("log.level", error);
     }
     check_sockets(admin, listeners, p);
+    check_redirects(listeners, p);
     for (label, listener) in listeners {
         if listener.max_connections == 0 {
             p.push(&format!("{label}.max_connections"), "must be at least 1");

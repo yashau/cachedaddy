@@ -288,3 +288,54 @@ fn load_names_the_file() {
         "the configuration /nonexistent/cachedaddy.toml is invalid:\n  log.level: bad"
     );
 }
+
+#[test]
+fn a_redirect_to_https_goes_from_a_plain_listener_to_a_tls_one() {
+    let plain_only = problems(
+        &format!(
+            "{MINIMAL}\n{}",
+            r#"
+            [[listener]]
+            name = "http"
+            address = "0.0.0.0:80"
+            redirect_to_https = true
+            https_port = 0
+            "#
+        ),
+        &[],
+    );
+    assert_eq!(
+        plain_only,
+        [
+            "listener.http.redirect_to_https: no listener has `tls` to redirect to",
+            "listener.http.https_port: must be from 1 to 65535",
+        ],
+        "{plain_only:#?}"
+    );
+    let found = problems(
+        &format!(
+            "{MINIMAL}\n{}",
+            r#"
+            [[listener]]
+            name = "https"
+            address = "0.0.0.0:443"
+            tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
+            redirect_to_https = true
+            [[listener]]
+            name = "http"
+            address = "0.0.0.0:80"
+            https_port = 8443
+            "#
+        ),
+        &[],
+    );
+    assert_eq!(
+        found,
+        [
+            "listener.https.redirect_to_https: a TLS listener has nothing to redirect: set it on \
+             a plain-HTTP listener",
+            "listener.http.https_port: is only read with redirect_to_https = true",
+        ],
+        "{found:#?}"
+    );
+}
