@@ -27,6 +27,7 @@ use crate::fetch::tests::Harness;
 use crate::fetch::{Fetcher, Options};
 use crate::{InProcessCoordinator, Metrics, settings};
 
+mod capacity;
 mod full_disk;
 mod in_use;
 mod metadata_full;

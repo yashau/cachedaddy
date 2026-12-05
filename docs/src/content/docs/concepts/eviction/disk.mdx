@@ -129,6 +129,19 @@ clients are always answered:
   the body uncached. A fill in parts stops its parts and asks for the rest in one range, relayed the
   same way. An upload under way gets a 503. Each is logged at WARN and counted in
   `cachedaddy.writes_abandoned`, not as a full disk.
+- **A capacity counts as room.** With `[eviction] capacity` set, the room within it (the capacity
+  less every stored blob's bytes, orphans included, as the sweep counts it) is watched the same
+  way, with its own mark and floor: `free_space_low` and `free_space_min` taken of the capacity.
+  Below that mark the evictor is woken and its sweep frees orphans for it; when the sweep cannot
+  hold the mark, or the store is within the floor of its capacity, admission closes, and it reopens
+  once both the disk and the capacity have their room back. While it is closed for the capacity, no
+  new blob is stored whatever room the disk has: a write that needs one (a document the cache
+  rewrites, an upload) is refused, counted in `cachedaddy.writes_refused` with `stage` `blob`, and
+  runs the full-disk round, as a refusal on a disk does. Writes under way go on: past a capacity
+  nothing fails, so stopping them would only lose their work. A store that reports no room (S3
+  with a quota) has only this: without a capacity, nothing measures its room and admission never
+  closes for it. The watch reads what is stored from the metadata store four times a second, a
+  read of one counter on redb and of a few rows on PostgreSQL, and only when a capacity is set.
 - **The metadata store's own room** is the store's to keep ([*A full disk under the redb metadata
   store*](/concepts/eviction/purge)). When it refuses to record a fetch, the fetch's clients have
   been served already and it is not stored, as above; that is counted in `cachedaddy.disk_full`
