@@ -168,6 +168,33 @@ A deployment with only one of the two caches gives mise its rule alone:
 for `github-releases`, `MISE_URL_REPLACEMENTS='{"https://api.github.com/":"https://<cache>/"}'` for
 `github-api`.
 
+**The CodeQL bundle.** CodeQL's action (`github/codeql-action/init`) downloads its bundle, some
+hundreds of megabytes, as a GitHub release asset:
+`https://github.com/github/codeql-action/releases/download/codeql-bundle-v<CLI version>/codeql-bundle-linux64.tar.zst`.
+Its `tools` input takes "the URL of a CodeQL Bundle tarball GitHub release asset" (the action's
+`init/action.yml`), so a workflow can name the same asset through a `github-releases` cache:
+
+```yaml
+- uses: github/codeql-action/init@<pinned SHA>
+  with:
+    languages: rust
+    tools: https://github.cache.example.org/github/codeql-action/releases/download/codeql-bundle-v2.27.6/codeql-bundle-linux64.tar.zst
+```
+
+The bundle is a tagged asset, so it is cached immutable and verified against the digest its
+release's JSON names, like any other. This helps self-hosted runners only: GitHub-hosted runners
+already carry the bundle in their tool cache (their init log says "Found CodeQL tools version …
+in the toolcache"), so a cache gains them nothing. Expect the first job to fill the cache and
+every later job, on any runner, to be served a hit with no upstream request; a job asking while
+the fill is in flight joins it (`Cache-Status` `collapsed`) rather than fetching again. The
+standard queries are inside the bundle, so a run fetches no query packs from `ghcr.io` unless
+the workflow asks for extra packs.
+
+The catch: the URL pins the bundle's version, where the action otherwise uses the version it
+recommends. When the action's pinned SHA moves (a Dependabot update, say), move the `tools`
+version with it: the new action's init log prints "Using CodeQL CLI version X" for the version
+it uses by default, and `codeql-bundle-vX` is that version's tag.
+
 **Choices.** POST and PUT are 405 (the read-only surface, R43): the method is what is refused,
 not the request's form, and it is the status the OCI cache answers pushes with. The query is kept in the key by default, since keying is never wrong
 and stripping can be. An empty query (`?` alone) is no query. `paths` is required rather than
