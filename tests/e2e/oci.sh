@@ -21,6 +21,13 @@
 #   push        pushes are refused: podman push and a raw POST get 405 UNSUPPORTED.
 #   parallel    on an empty store, E2E_OCI_PARALLEL cold `crane pull`s of one image at once:
 #               one upstream fetch per object.
+#   referrers   on an empty store, `oras discover` of each E2E_OCI_REFERRERS subject through the
+#               cache, cold then warm, against the same run straight from its registry: the same
+#               referrers. A registry with the referrers API (Docker Hub) is asked it; one
+#               without (ghcr.io answers 404) is passed on as a 404, and oras falls back to the
+#               tag schema's `sha256-<hex>` tag through the cache. The warm run asks upstream
+#               nothing. Then an `artifactType` filter: oras's, and one matching nothing, which
+#               Docker Hub ignores and the cache applies (`OCI-Filters-Applied`).
 #   ratelimit   Docker Hub's rate-limit headers for this address (a HEAD, which is not counted).
 #   fresh       restarts the unit on an empty store.
 #   stop        stops the unit and uninstalls it: data, configuration, binary, user.
@@ -50,6 +57,10 @@ ghcr.io/oras-project/oras:v1.2.0'}
 EXTRA=${E2E_OCI_EXTRA:-'quay.io/prometheus/busybox:latest
 registry.k8s.io/pause:3.10
 gcr.io/distroless/static-debian12:latest'}
+# Subjects with referrers, pinned by digest, each with the artifact type one of them has: one on
+# a registry with the referrers API, one on a registry without it (the tag schema).
+REFERRERS=${E2E_OCI_REFERRERS:-'docker.io/bitnami/nginx@sha256:21f1487a4a7839f932fee97f004555926402653557ffeda6947fb8bc8440f32f application/vnd.cncf.notary.signature
+ghcr.io/sigstore/cosign/cosign@sha256:c0a27beac000421ab241a3e6e5a26e2abf4a1b33b984303f32712903a120b9d5 application/vnd.dev.sigstore.bundle.v0.3+json'}
 PARALLEL_IMAGE=${E2E_OCI_PARALLEL_IMAGE:-docker.io/library/python:3.13-slim}
 PARALLEL=${E2E_OCI_PARALLEL:-16}
 DATA=/var/lib/$E2E_UNIT
@@ -436,6 +447,102 @@ EOF
     echo "  distinct blobs $blobs, blob misses $missed, blob fetches from the CDN $cdn"
     [ "$missed" = "$blobs" ] && [ "$cdn" = "$blobs" ]
     check $? "oci: one upstream fetch per blob under $PARALLEL parallel pulls"
+    ;;
+
+  referrers)
+    fresh_store
+    # `oras discover` of each subject, as `subject artifactType digest` lines (sorted), straight
+    # from the registry (`direct`) or through the cache, optionally filtered by type.
+    discover() { # direct|<cache> [filter]
+      on_client "$DIR" "$1" "$REFERRERS" "${2:-}" <<'EOF'
+set -euo pipefail
+base=$HOME/$1 via=$2 subjects=$3 filter=$4
+cd "$base"
+while read -r ref kind; do
+  [ -n "$ref" ] || continue
+  target=$ref flags=()
+  if [ "$via" != direct ]; then target=$via/$ref flags=(--plain-http); fi
+  if [ "$filter" = filter ]; then flags+=(--artifact-type "$kind"); fi
+  mise exec -- oras discover "${flags[@]}" --format json "$target" |
+    jq -r --arg ref "$ref" '.. | objects | select(has("artifactType") and has("digest"))
+      | "\($ref) \(.artifactType) \(.digest)"'
+done <<<"$subjects" | sort
+EOF
+    }
+    discover direct >"$E2E_OUT/oci-referrers-direct.txt"
+    check $? "oci: referrers read straight from the registries"
+    sed 's/^/  direct /' "$E2E_OUT/oci-referrers-direct.txt"
+    ok=0
+    while read -r ref kind; do
+      grep -q "^$ref $kind " "$E2E_OUT/oci-referrers-direct.txt" || ok=1
+    done <<<"$REFERRERS"
+    check "$ok" "oci: every subject has a referrer of its type"
+    for run in cold warm; do
+      since=$(server_now)
+      metrics >"$E2E_OUT/oci-before.txt"
+      start=$(date +%s.%N)
+      discover "$CACHE" >"$E2E_OUT/oci-referrers-$run.txt"
+      check $? "oci: $run oras discover through the cache"
+      printf '  %s: %.2f s
+' "$run" "$(echo "$(date +%s.%N) - $start" | bc)"
+      metrics >"$E2E_OUT/oci-after.txt"
+      diff "$E2E_OUT/oci-referrers-direct.txt" "$E2E_OUT/oci-referrers-$run.txt"
+      check $? "oci: $run referrers through the cache are the registries' own"
+      lines=$(access_since "$since" | jq -c 'select(.cache == "oci")')
+      echo "  requests (method status result path):"
+      jq -r '"\(.method) \(.status) \(.result) \(.path)"' <<<"$lines" | sort | uniq -c | sed 's/^ */    /'
+      upstream_by_host "$E2E_OUT/oci-before.txt" "$E2E_OUT/oci-after.txt" >"$E2E_OUT/oci-upstream-referrers-$run.txt"
+      echo "  upstream requests (host method status count):"
+      sed 's/^/    /' "$E2E_OUT/oci-upstream-referrers-$run.txt"
+      # Docker Hub's subject: the API answered 200. ghcr.io's: the API a 404, then the tag.
+      api=$(jq -r 'select(.path | test("^/v2/docker.io/.*/referrers/sha256:")) | .status' <<<"$lines" | sort -u)
+      missing=$(jq -r 'select(.path | test("^/v2/ghcr.io/.*/referrers/sha256:")) | .status' <<<"$lines" | sort -u)
+      # The subject's own tag (its referrers' tags, asked in turn, do not exist: 404).
+      subject=$(grep "^ghcr.io/" <<<"$REFERRERS" | head -1 | cut -d" " -f1)
+      tag=$(jq -r --arg tag "${subject##*:}" 'select(.path | test("^/v2/ghcr.io/.*/manifests/sha256-" + $tag + "$")) | .status' <<<"$lines" | sort -u)
+      echo "  docker.io referrers API: $api; ghcr.io referrers API: $missing, its tag schema: $tag"
+      [ "$api" = 200 ] && [ "$missing" = 404 ] && [ "$tag" = 200 ]
+      check $? "oci: $run the API where the registry has it, the tag schema where it answers 404"
+      if [ "$run" = warm ]; then
+        [ ! -s "$E2E_OUT/oci-upstream-referrers-$run.txt" ]
+        check $? "oci: the warm discover asked upstream nothing"
+      fi
+    done
+    discover "$CACHE" filter >"$E2E_OUT/oci-referrers-filtered.txt"
+    check $? "oci: oras discover --artifact-type through the cache"
+    ok=0
+    while read -r ref kind; do
+      want=$(grep -c "^$ref $kind " "$E2E_OUT/oci-referrers-direct.txt")
+      got=$(grep -c "^$ref " "$E2E_OUT/oci-referrers-filtered.txt")
+      echo "  $ref: $got of type $kind (direct $want)"
+      [ "$got" = "$want" ] && ! grep "^$ref " "$E2E_OUT/oci-referrers-filtered.txt" | grep -qv " $kind " || ok=1
+    done <<<"$REFERRERS"
+    check "$ok" "oci: filtered by artifact type"
+    # A filter nothing matches, on the registry with the API (Docker Hub ignores it).
+    first=$(head -1 <<<"$REFERRERS" | cut -d' ' -f1)
+    on_client "$CACHE" "$first" <<'EOF' >"$E2E_OUT/oci-referrers-none.txt"
+set -euo pipefail
+cache=$1 ref=$2
+registry=${ref%%/*} rest=${ref#*/} name=${rest%@*} digest=${ref##*@}
+curl -fsS -D headers.txt "http://$cache/v2/$registry/$name/referrers/$digest?artifactType=application%2Fx.none" |
+  jq -c '[.manifests | length]'
+tr -d '\r' <headers.txt | grep -i -E '^(content-type|oci-filters-applied):'
+rm -- headers.txt
+EOF
+    check $? "oci: a filter matching nothing answered"
+    sed 's/^/  /' "$E2E_OUT/oci-referrers-none.txt"
+    grep -q '^\[0\]$' "$E2E_OUT/oci-referrers-none.txt" &&
+      grep -qi '^oci-filters-applied: artifactType$' "$E2E_OUT/oci-referrers-none.txt" &&
+      grep -qi '^content-type: application/vnd.oci.image.index.v1+json$' "$E2E_OUT/oci-referrers-none.txt"
+    check $? "oci: the cache applied the filter the registry ignored, and says so"
+    # The stats history counts them in the `referrers` type row.
+    requests=$(on_server "$E2E_ADMIN" <<'EOF'
+curl -fsS "http://$1/stats?period=hour&cache=oci&type=referrers" | jq '[.points[].requests] | add'
+EOF
+)
+    echo "  /stats type=referrers requests this hour: $requests"
+    [ "${requests:-0}" -gt 0 ]
+    check $? "oci: the referrers requests count in the stats' referrers row"
     ;;
 
   ratelimit)

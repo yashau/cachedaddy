@@ -80,6 +80,9 @@ async fn a_registry_without_the_api_is_a_404_and_its_tag_schema_is_served() {
             "a 404, so the client falls back to the tag schema: {}",
             missing.text()
         );
+        // The registry's own code, not `NAME_UNKNOWN`, which a client reads as a repository
+        // that may not exist yet rather than a registry without the API.
+        assert_eq!(missing.code(), "MANIFEST_UNKNOWN");
     }
     assert_eq!(
         cache.upstream.count(&Method::GET, &target),
