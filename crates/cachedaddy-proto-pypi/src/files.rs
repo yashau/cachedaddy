@@ -48,7 +48,7 @@ pub(crate) fn link(
     fragment: Option<&str>,
 ) -> Option<String> {
     check_path(&url.path).ok()?;
-    if url.query.as_deref().is_some_and(|query| !visible(query)) {
+    if url.query.as_deref().is_some_and(|query| !query_text(query)) {
         return None;
     }
     let digest = |d: Option<Digest>| d.map_or_else(|| NONE.to_owned(), |d| d.to_string());
@@ -124,7 +124,7 @@ pub(crate) fn parse(
         return Err(Error::NotFound);
     }
     let query = query.filter(|query| !query.is_empty());
-    if query.is_some_and(|query| !visible(query)) {
+    if query.is_some_and(|query| !query_text(query)) {
         return Err(Error::Invalid(
             "the query has a character a URL may not hold".to_owned(),
         ));
@@ -163,10 +163,11 @@ pub(crate) fn parse(
 
 /// Refuses a path the cache will not send upstream as given, since an upstream may read it as
 /// another path: a `.` or `..` segment, plain or encoded; an encoded `/`, `\` or NUL; a raw `\`;
-/// a `%` without two hex digits; anything but visible ASCII.
+/// a `%` without two hex digits; anything but visible ASCII, or what a URL's path may not hold
+/// unescaped (`<`, `>`, `` ` ``, `?`, `#`), so the upstream URL made of it always parses.
 fn check_path(path: &str) -> Result<()> {
     let invalid = |why: &str| Err(Error::Invalid(format!("the file path {why}")));
-    if !visible(path) {
+    if !visible(path) || path.contains(['<', '>', '`', '?', '#']) {
         return invalid("has a character a URL may not hold");
     }
     if path.contains('\\') {
@@ -196,6 +197,11 @@ fn check_path(path: &str) -> Result<()> {
 /// Visible ASCII: what a URL may hold unescaped.
 fn visible(text: &str) -> bool {
     text.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// What a URL's query may hold unescaped: visible ASCII but `"`, `#`, `<` and `>`.
+fn query_text(text: &str) -> bool {
+    visible(text) && !text.contains(['"', '#', '<', '>'])
 }
 
 /// The project a distribution's filename names, normalised, for the stats group: a wheel's or an

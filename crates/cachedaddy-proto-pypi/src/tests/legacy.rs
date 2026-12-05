@@ -216,3 +216,57 @@ fn a_plus_in_a_local_version_matches_however_it_is_quoted() {
         "{body}"
     );
 }
+
+#[test]
+fn a_file_url_that_would_not_parse_is_never_planned() {
+    // The `proto_pypi` fuzz target's crash: a page linking a `/files/` URL whose path holds a
+    // `<`, which a URL's path may not hold unescaped, was planned as that upstream URL.
+    let pypi = cache(BOTH);
+    let mut headers = Headers::new();
+    headers.append("content-type", "application/vnd.pypi.simple.v1+json");
+    let page = format!(
+        "{{\"meta\":{{\"api-version\":\"1.1\"}},\"name\":\"torch\",\"files\":[{{\"filename\":\"torch-2.15.0+cpu-cp314-cp314-manylinux_2_28_x86_64.whl\",\"url\":\"{BASE}/files/https/files.pythonhosted.org/{A}/-/w<jtmhl/cpu/torch-2.15.0%2Bcpu-cp314-cp314-manylinux_2_28_x86_64.whl\",\"hashes\":{{\"sha256\":\"{A}\"}}}}]}}"
+    );
+    let asked = request(
+        Method::Get,
+        "/simple/torch-2.15.0%2Bcpu-cp314-cp314-manylinux_2_28_x86_64.whl",
+        None,
+    );
+    let planned = pypi.resolve(
+        &asked,
+        Document {
+            headers,
+            body: Bytes::from(page),
+        },
+    );
+    assert!(matches!(planned, Err(Error::Invalid(_))), "{planned:?}");
+
+    // Each character a URL's path refuses, in a `/files/` URL asked for directly and in an
+    // upstream link: the request is refused, and the link is left pointing upstream, so no
+    // old file URL finds it either.
+    for c in ['<', '>', '`'] {
+        let link = format!("/files/https/files.pythonhosted.org/{A}/-/a{c}b/six-1.0.tar.gz");
+        assert!(
+            matches!(plan(&pypi, &link, None), Err(Error::Invalid(_))),
+            "{link}"
+        );
+        let upstream = format!("https://files.pythonhosted.org/a{c}b/six-1.0.tar.gz");
+        let html = format!("<a href=\"{upstream}#sha256={A}\">six-1.0.tar.gz</a>");
+        let (body, headers) = rewrite(&pypi, "/index/six/", "text/html", &html);
+        assert!(body.contains(&format!("href=\"{upstream}#")), "{body}");
+        let asked = request(Method::Get, "/index/six/six-1.0.tar.gz", None);
+        let page = Document {
+            headers,
+            body: Bytes::from(body),
+        };
+        assert!(matches!(pypi.resolve(&asked, page), Err(Error::NotFound)));
+    }
+    // The same for a query: `"`, `<` and `>` are refused there.
+    for c in ['"', '<', '>'] {
+        let link = format!("/files/https/files.pythonhosted.org/{A}/-/six-1.0.tar.gz?a{c}b");
+        assert!(
+            matches!(plan(&pypi, &link, None), Err(Error::Invalid(_))),
+            "{link}"
+        );
+    }
+}
