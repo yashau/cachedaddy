@@ -131,10 +131,12 @@ eviction, and writes a metric point and a JSON access line.</sub>
   the trace.
 - **The access line** carries `cache`, `result`, `key`, `fetched_at_ms`, `upstream_ms`,
   `principal`, `client` and `trace_id`, among others.
-- **Stats rows** count requests, hits, misses, revalidations, stale, coalesced, errors, bytes
-  served, upstream bytes and upstream errors, per cache, per stats group (a package, image,
-  module, crate or repository) and per named client prefix, with storage per group; replicas
-  sharing a store see one history.
+- **Stats rows** count requests, hits, misses, revalidations, refetches of stale copies, stale,
+  coalesced, errors, bytes served, upstream requests (revalidations and redirects included),
+  upstream not-found answers, upstream bytes and upstream errors, and Actions cache saves and
+  their bytes, per cache, per stats group (a package, image, module, crate, or the Actions cache's repository), per named
+  client prefix and per request type (an OCI manifest or blob), with storage per group; each
+  answer says where its history begins, and replicas sharing a store see one history.
 
 Every name and field: [Observability](docs/src/content/docs/operations/observability.mdx),
 [Log levels](docs/src/content/docs/operations/log-levels.mdx) and [Stats history](docs/src/content/docs/operations/stats-history.mdx).
@@ -517,8 +519,9 @@ The full list, by area. Click to expand.
 - 🔭 **Observability:** JSON access logs with trace ids, Prometheus `/metrics` with OpenTelemetry
   names, and optional OTLP (traces, metrics, logs), Loki and Sentry exporters on bounded queues
   that never sit on a request's path. Nothing leaves the machine unless you configure it.
-- 📊 **Stats API:** hourly and daily history per cache, per package (or image, module, crate) and
-  per named client prefix, with storage per group, on `/stats` and `/stats/top`. No log scraping,
+- 📊 **Stats API:** hourly and daily history per cache, per package (or image, module, crate,
+  Actions repository), per named client prefix and per request type (OCI manifests and blobs),
+  with storage per group, on `/stats` and `/stats/top`. No log scraping,
   no extra service.
 - 🗑️ **Purge:** `POST /purge?cache=npm&prefix=<key>` on the admin listener drops a bad object (and
   every key under a prefix) at once, safely beside readers and replicas; authenticated and logged.

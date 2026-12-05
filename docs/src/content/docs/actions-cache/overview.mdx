@@ -153,6 +153,14 @@ cache is availability of artifacts); unpatched, both go to GitHub (no self-hoste
 cache as replicas behind a load balancer where artifacts matter, and keep a runner group
 unpatched as the fallback for jobs that must not depend on it.
 
+**Stats.** Every cache call of a job counts in its repository's stats group, named by the
+token's numeric `repository_id`, and so do the cache's committed entries (`storage_bytes`,
+`objects` in `/stats/top`); a call refused before its token is verified counts in the cache's
+totals only. `saves` and `saved_bytes` count the saves committed (a `FinalizeCacheEntryUpload`
+that made its entry), also as `cachedaddy.actions.saves` and `cachedaddy.actions.saved_bytes`.
+Repositories are capped like any group, `max_groups` a bucket (see
+[*Stats history*](/operations/stats-history)).
+
 **Matching** follows GitHub's: for each readable scope in the token's order, each key in order
 (the primary key, then the restore keys), the exact key, then the newest entry the key prefixes,
 the version always exact and the repository the token's. A pull request finds its own caches,
