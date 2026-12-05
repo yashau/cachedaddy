@@ -22,7 +22,8 @@ policies see current last-used times (if that write fails, the pass stops and th
 kept for the next); run the policies in order (every idle age, then every max
 size, then every size per repository, then the budget), each one's victims applied with one `MetadataStore::evict` before the
 next reads the view, and each called again until it chooses nothing (at most `Victims::MAX`,
-4096, a call, so one eviction is one bounded transaction); drop every entry `evict` returns from
+4096, a call, so one eviction is one bounded transaction, and at most 64 calls a pass, the next
+pass going on); drop every entry `evict` returns from
 the hot index; then the orphan sweep; after a full disk, one emergency round, less what the sweep
 freed; then the gauges.
 
