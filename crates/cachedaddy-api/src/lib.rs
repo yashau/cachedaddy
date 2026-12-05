@@ -1,4 +1,4 @@
-//! The plugin traits of cachedaddy and the owned types they exchange.
+//! The plugin traits of cachedaddy and the owned types they exchange. (proof only)
 //!
 //! Every major part of cachedaddy is a plugin behind one of the traits here: [`Protocol`],
 //! [`BlobStore`], [`MetadataStore`], [`Coordinator`], [`AuthScheme`], [`JobTokenValidator`],
