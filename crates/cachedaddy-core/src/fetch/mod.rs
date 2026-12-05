@@ -52,6 +52,7 @@ pub(crate) mod tests;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
 
@@ -256,6 +257,9 @@ struct Inner {
     client: Client,
     memory: Arc<Memory>,
     flights: Mutex<HashMap<EntryKey, Arc<Flight>>>,
+    /// How many fetches `flights` holds, set under its lock whenever it changes: a lookup that
+    /// finds none in flight (a hit, mostly) need not take the lock (see [`Inner::in_flight`]).
+    flying: AtomicUsize,
     /// Told each time a fetch leaves `flights`.
     left: watch::Sender<()>,
     /// The documents being read whole for requests planned from them ([`dependent`]).
@@ -321,6 +325,7 @@ impl Fetcher {
             client,
             memory,
             flights: Mutex::new(HashMap::new()),
+            flying: AtomicUsize::new(0),
             left: watch::Sender::new(()),
             dependencies: dependent::Reads::default(),
             waits: waits::Waits::default(),

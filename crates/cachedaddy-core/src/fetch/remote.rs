@@ -159,8 +159,12 @@ fn stream_to_peer(flight: &Arc<Flight>, streaming: Streaming) -> Response {
 }
 
 impl Inner {
-    /// The fetch in flight for `key`, if any.
+    /// The fetch in flight for `key`, if any. With none in flight at all, the answer comes
+    /// without the lock: as if it had been taken just before the next fetch joined.
     pub(super) fn in_flight(&self, key: &EntryKey) -> Option<Arc<Flight>> {
+        if self.flying.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return None;
+        }
         self.flights
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

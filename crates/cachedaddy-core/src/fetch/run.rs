@@ -50,6 +50,9 @@ impl Drop for Leave {
                 .is_some_and(|f| Arc::ptr_eq(f, &self.flight))
             {
                 flights.remove(&self.key);
+                self.inner
+                    .flying
+                    .store(flights.len(), std::sync::atomic::Ordering::Release);
             }
         }
         self.inner.left.send_replace(());
