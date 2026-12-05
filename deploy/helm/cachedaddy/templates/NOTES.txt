@@ -1,4 +1,4 @@
-cachedaddy {{ .Chart.AppVersion }} is deployed as {{ include "cachedaddy.fullname" . }} ({{ .Values.replicaCount }} {{ ternary "replica" "replicas" (eq (int .Values.replicaCount) 1) }}).
+cachedaddy ({{ include "cachedaddy.image" . }}) is deployed as {{ include "cachedaddy.fullname" . }} ({{ .Values.replicaCount }} {{ ternary "replica" "replicas" (eq (int .Values.replicaCount) 1) }}).
 
 Clients reach it through the Service {{ include "cachedaddy.fullname" . }} on port {{ .Values.service.port }}{{ if .Values.ingress.enabled }} and the Ingress{{ end }}. Each cache answers only to its own hosts, so the Host header clients send must be one of them.
 {{- if not .Values.config.cache }}

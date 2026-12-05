@@ -16,6 +16,8 @@ You need:
 - a checkout of the repository (the chart is installed from it);
 - the image. `ghcr.io/yashau/cachedaddy` is published on release tags; until a release, build the
   `Dockerfile` at the repository's root and push it to a registry your cluster can pull from.
+  Either way, set `image.tag` (or `image.digest`): the chart from a checkout names no release and
+  refuses to render without one.
 
 ## Steps
 

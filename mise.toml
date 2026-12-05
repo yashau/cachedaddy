@@ -525,20 +525,23 @@ description = "Check the Kubernetes manifests in docs/examples and the Helm char
 # chart supports and of a current one. The ServiceMonitor's schema comes from the CRDs catalog
 # at a pinned commit. Each file in ci/fail/ is a combination the chart must refuse (replicas on
 # single-node storage, probes that cannot reach the admin listener, a termination grace shorter
-# than the drain, an unknown key): rendering it must fail.
+# than the drain, an unknown key, no image tag): rendering it must fail.
 run = """
 set -eu
 kubeconform -strict -summary -kubernetes-version 1.34.0 docs/examples/*.yaml
 chart=deploy/helm/cachedaddy
 # kubeconform's own template, kept from mise's (Tera) by raw.
 crds='https://raw.githubusercontent.com/datreeio/CRDs-catalog/b50f3fbc45169a14b6d2d3f767b32fd96ef4a3fa/{% raw %}{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}{% endraw %}.json'
-helm lint --strict "$chart"
+# A chart from a checkout names no release (appVersion "0.0.0") and refuses to render without an
+# image tag or digest (ci/fail/no-image-tag.yaml), so the renderings that must pass name one.
+tag='--set image.tag=2026.12.0'
+helm lint --strict "$chart" $tag
 for values in "" "$chart"/ci/*-values.yaml; do
-  helm lint --strict --quiet "$chart" ${values:+--values "$values"}
+  helm lint --strict --quiet "$chart" $tag ${values:+--values "$values"}
   # A `# config-lacks: <text>` line in a values file: the rendered configuration must not hold it.
   if [ -n "$values" ]; then
     sed -n 's/^# config-lacks: //p' "$values" | while IFS= read -r lacks; do
-      if helm template cachedaddy "$chart" --values "$values" --show-only templates/configmap.yaml \\
+      if helm template cachedaddy "$chart" $tag --values "$values" --show-only templates/configmap.yaml \\
           | grep -qF -- "$lacks"; then
         echo "lint:k8s: the configuration rendered from $values holds $lacks" >&2
         exit 1
@@ -546,7 +549,7 @@ for values in "" "$chart"/ci/*-values.yaml; do
     done
   fi
   for version in 1.30.0 1.34.0; do
-    helm template cachedaddy "$chart" ${values:+--values "$values"} \
+    helm template cachedaddy "$chart" $tag ${values:+--values "$values"} \
       | kubeconform -strict -summary -kubernetes-version "$version" \
           -schema-location default -schema-location "$crds" -
   done

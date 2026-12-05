@@ -1,0 +1,4 @@
+# Must fail: no image.tag and no image.digest, and the chart from a checkout names no release
+# (appVersion "0.0.0"), so its default image tag is one that is never published.
+# expect: Set image.tag to a published tag
+image: {tag: "", digest: ""}
