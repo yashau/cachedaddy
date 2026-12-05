@@ -789,6 +789,7 @@ dependencies = [
  "cachedaddy-proto-composer",
  "cachedaddy-proto-conda",
  "cachedaddy-proto-crates",
+ "cachedaddy-proto-freebsd",
  "cachedaddy-proto-git",
  "cachedaddy-proto-go",
  "cachedaddy-proto-helm",
