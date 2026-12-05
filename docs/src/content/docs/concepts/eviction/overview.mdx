@@ -86,8 +86,8 @@ When the blob store runs short of room, the sweep spends that first:
   first, and deletes, blob by blob exactly as above, those past their full grace and then the
   oldest of the rest, until what it freed covers the shortfall; the youngest it keeps are the
   ones that went last into the grace. No orphan younger than `orphan_grace_min` goes, whatever
-  the shortfall, a full disk included, except on a single node (below). The next pass (a commit
-  wakes the evictor, at most once a second) measures again.
+  the shortfall, a full disk included, except on a single node or one machine (below). The next
+  pass (a commit wakes the evictor, at most once a second) measures again.
 - *A single node has no floor.* The floor keeps an orphan's bytes for reads this process cannot
   see: another replica's, or the old process's during a handover. Within the process, pins cover
   every read. With a metadata store one process holds at a time (`MetadataStore::exclusive`:
@@ -99,6 +99,22 @@ When the blob store runs short of room, the sweep spends that first:
   `orphan_grace_min` then only bounds the cross-replica reads, and there are none. Without this,
   the floor alone can fill a disk: a minute of churn at a few hundred MB/s is tens of GB of
   orphans that may not go.
+- *Nor do processes on one machine.* With PostgreSQL metadata the store is never one process's,
+  but the processes sharing a filesystem store may all run on one machine: replicas on one host,
+  or the old and new process of a handover. There an open file outlives its unlink whichever
+  process unlinks it, and a read not yet open finds the blob gone and fetches it again, so no read
+  anywhere loses its bytes to a delete. The filesystem store knows who reads it: each open store
+  keeps a file `readers/<kernel>.<id>` in its directory, named by the kernel it runs on (its boot
+  id, which containers share with their host), and touches it every 10 s
+  ([*The filesystem store*](/concepts/storage/blob-store)). Short of room, once the sweep has listed the
+  orphans, it asks the store (`BlobStore::every_read_outlives_delete`): if the directory is on a
+  local filesystem and no file of another kernel was touched within `orphan_grace_min` and 30 s,
+  the oldest orphans go whatever their age, as on a single node. Otherwise (a replica on another
+  machine reaching the directory over a network filesystem, a sandbox with its own kernel, a
+  network or unknown filesystem, an S3 store) the floor stays. Asking after the listing matters: a
+  process that started reading an orphan before it was listed showed itself before it began. A
+  process silent for longer (crashed, or stopped) is taken to be gone, as its reads would be by
+  the floor; its file is removed once a day old.
 - *How it shows.* `cachedaddy.orphans.early_sweeps` counts sweeps that deleted anything early,
   by `trigger` (`free-space` or `disk-full`), `cachedaddy.orphans.deleted_early` their bytes,
   and `cachedaddy.orphans.grace` is the grace in effect at the last sweep (the configured one;

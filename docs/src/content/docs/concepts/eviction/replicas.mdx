@@ -67,6 +67,13 @@ without its fix:
 7. *A crashed replica's upload*: the S3 store's hourly cleanup, under the sweep's lease (*Blob
    store*, [*S3*](/concepts/storage/s3), [*Interrupted uploads*](/concepts/storage/s3)).
 
+Items 3 and 4 hold the floor for reads that can lose their bytes to a delete. Replicas sharing a
+filesystem store on one machine have none: an open file outlives its unlink whichever replica
+unlinks it, and a read not yet open finds the blob gone and fetches it again. The filesystem store
+tells the sweep so, from the files each open store keeps in its `readers/` directory, and short of
+room the sweep then deletes orphans of any age ([*Short of room*](/concepts/eviction/overview)).
+A replica on another machine showing itself there keeps the floor for all of them.
+
 The block and pin of a single process stay as they were and still order the local cases; the
 leases add the replicas. With the in-process coordinator (one replica) they are a lock in memory.
 What is not covered, by choice: reads inside the core (a coded variant's derivation, the Actions

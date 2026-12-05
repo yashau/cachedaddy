@@ -23,7 +23,9 @@ rate. With replicas, a disk too small even at `orphan_grace_min` (live data and 
 churn) reaches the full-disk path ([*A full disk*](/concepts/eviction/purge)). Raising the grace to cover slower replicas' reads costs
 disk by the same rule.
 
-A single node (redb on a filesystem) has no floor, so its disk needs only
+A single node (redb on a filesystem) has no floor, nor do processes sharing a filesystem on one
+machine (replicas on one host or a handover, with PostgreSQL metadata; [*Short of
+room*](/concepts/eviction/overview)), so their disk needs only
 
     disk ≥ live data + spool + free_space_low + a margin
 
@@ -93,7 +95,7 @@ see [*Across replicas*](/concepts/eviction/replicas).
 cachedaddy is never what fills the filesystem it stores on, whatever else does: other files,
 another process, a size limit set larger than the disk (`crates/cachedaddy-core/src/evict/watch.rs`,
 `fetch/uncached.rs`, `fetch/tail.rs`). The mark above makes room ahead of writes, but the sweep
-cannot always make it: orphans another replica may still read wait out `orphan_grace_min`, a body
+cannot always make it: orphans a replica on another machine may still read wait out `orphan_grace_min`, a body
 of unknown length reserves nothing, and another process can take what the sweep frees as fast as
 it frees it. Without what follows, an outside process holding a filesystem at a few per cent free
 drives it to nothing free under sustained misses, and writes then fail with `ENOSPC`. So, while

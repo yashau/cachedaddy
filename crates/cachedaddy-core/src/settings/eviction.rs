@@ -28,7 +28,9 @@ pub struct Eviction {
     /// entry for at most a quarter of it (and a minute) before reading the metadata store again.
     /// At least 1s; an `orphan_grace` shorter than it is the floor instead. A single node (a
     /// metadata store one process holds, over a filesystem) has no floor: short of room, any
-    /// orphan nothing in the process uses may go.
+    /// orphan nothing in the process uses may go. Nor have processes sharing a filesystem store
+    /// on one machine, while the store says so
+    /// ([`cachedaddy_api::BlobStore::every_read_outlives_delete`]).
     pub orphan_grace_min: HumanDuration,
     /// Below this much room in the blob store, orphans are deleted before their grace is out
     /// (down to `orphan_grace_min`), oldest first, until the room is back: a percentage of the
