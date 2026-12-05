@@ -93,7 +93,7 @@ machine.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/perf-dark.svg">
-  <img src="docs/assets/perf-light.svg" alt="Warm hits over plain HTTP, throughput per CPU-second, nginx at 100% and cachedaddy as a share of it: 1000 MB file 82% with 1 stream and 92% with 32; a CI-shaped mix of sizes 85%; 10 KiB files 71% with 1 client and 69% with 32; the target is 80%" width="580">
+  <img src="docs/assets/perf-light.svg" alt="Warm hits over plain HTTP, throughput per CPU-second, nginx at 100% and cachedaddy as a share of it: 1000 MB file 88% with 1 stream and 88% with 32; a CI-shaped mix of sizes 80%; 10 KiB files 73% with 1 client and 72% with 32; the target is 80%" width="580">
 </picture>
 
 Large files and the CI-shaped mix meet the 80% target; small files don't yet.¹ Method and raw
