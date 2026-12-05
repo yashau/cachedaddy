@@ -36,6 +36,13 @@ const ARTIFACTS: &str = "/api/v3/plugin/ansible/content/published/collections/ar
 const DEMO: &[u8] = b"\x1f\x8b\x08 example-demo-1.0.0, a collection";
 const BAD: &[u8] = b"\x1f\x8b\x08 example-bad-1.0.0, not what its version says";
 const LONE: &[u8] = b"\x1f\x8b\x08 example-lone-1.0.0, a version without a document";
+/// `example.fresh`'s versions and when each was created: 0.9.0 and 1.0.0 long ago, 2.0.0 in the
+/// future, so any minimum release age holds it. Each artefact's bytes are its file's name.
+const FRESH: [(&str, &str); 3] = [
+    ("0.9.0", "2020-01-01T00:00:00.000000Z"),
+    ("1.0.0", "2021-01-01T00:00:00.000000Z"),
+    ("2.0.0", "2099-01-01T00:00:00.000000Z"),
+];
 
 fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
@@ -115,6 +122,28 @@ fn version(origin: &str, name: &str, sha256: &str) -> Value {
     })
 }
 
+/// A version of `example.fresh`, created at `created`, as an entry of a page (`full` false) or
+/// as its own document.
+fn fresh(origin: &str, version: &str, created: &str, full: bool) -> Value {
+    let mut value = json!({
+        "version": version,
+        "href": format!("{INDEX}/example/fresh/versions/{version}/"),
+        "created_at": created,
+        "updated_at": created,
+        "requires_ansible": ">=2.15.0",
+        "marks": []
+    });
+    if full {
+        let file = format!("example-fresh-{version}.tar.gz");
+        value["artifact"] = json!({"filename": file, "sha256": sha256_hex(file.as_bytes())});
+        value["collection"] = json!({"name": "fresh"});
+        value["download_url"] = json!(format!("{origin}{ARTIFACTS}/{file}"));
+        value["namespace"] = json!({"name": "example"});
+        value["metadata"] = json!({"dependencies": {}});
+    }
+    value
+}
+
 fn answer(state: &FakeGalaxy, request: &http::Request<Incoming>) -> http::Response<Full<Bytes>> {
     let target = request
         .uri()
@@ -124,6 +153,12 @@ fn answer(state: &FakeGalaxy, request: &http::Request<Incoming>) -> http::Respon
     state.seen.lock().unwrap().push(target.clone());
     let origin = state.origin.lock().unwrap().clone();
     let versions = format!("{INDEX}/example/demo/versions/");
+    if let Some((version, created)) = FRESH
+        .iter()
+        .find(|(v, _)| target == format!("{INDEX}/example/fresh/versions/{v}/"))
+    {
+        return json_reply(&fresh(&origin, version, created, true));
+    }
     match target.as_str() {
         "/api/" => json_reply(&json!({"available_versions": {"v3": "v3/", "v1": "v1/"}})),
         // The short paths redirect to the published distribution's.
@@ -151,6 +186,23 @@ fn answer(state: &FakeGalaxy, request: &http::Request<Incoming>) -> http::Respon
         })),
         t if t == format!("{versions}1.0.0/") => {
             json_reply(&version(&origin, "demo", &sha256_hex(DEMO)))
+        }
+        t if t == format!("{INDEX}/example/fresh/versions/?limit=100") => json_reply(&json!({
+            "meta": {"count": 3},
+            "links": {"first": format!("{INDEX}/example/fresh/versions/?limit=100&offset=0"),
+                      "previous": null, "next": null,
+                      "last": format!("{INDEX}/example/fresh/versions/?limit=100&offset=0")},
+            "data": FRESH
+                .iter()
+                .rev()
+                .map(|(version, created)| fresh(&origin, version, created, false))
+                .collect::<Vec<_>>()
+        })),
+        t if t.starts_with("/storage/example-fresh-") => {
+            let file = t
+                .trim_start_matches("/storage/")
+                .trim_end_matches("?token=1");
+            reply(200, &[], file.to_owned())
         }
         t if t == format!("{INDEX}/example/bad/versions/1.0.0/") => {
             json_reply(&version(&origin, "bad", &sha256_hex(b"something else")))
@@ -208,6 +260,11 @@ struct Cache {
 
 impl Cache {
     async fn start() -> Self {
+        Self::start_with("").await
+    }
+
+    /// With `extra` among the cache's keys.
+    async fn start_with(extra: &str) -> Self {
         let (upstream, galaxy) = start_galaxy().await;
         let scratch = tempfile::tempdir().unwrap();
         let text = format!(
@@ -226,6 +283,7 @@ impl Cache {
             name = "galaxy"
             type = "galaxy"
             hosts = ["galaxy.test"]
+            {extra}
 
             [[cache.repository]]
             path = "/galaxy"
@@ -514,6 +572,66 @@ async fn roles_other_paths_and_writes_are_refused_without_asking_upstream() {
         assert_eq!(write.header("allow"), "GET, HEAD", "{method}");
     }
     assert_eq!(cache.galaxy.total(), 0);
+    cache.stop().await;
+}
+
+#[tokio::test]
+async fn a_minimum_release_age_and_a_denylist_hold_versions_back() {
+    let cache = Cache::start_with(
+        r#"min_age = { age = "3d" }
+            deny = ["Example.Fresh@1.0.0"]"#,
+    )
+    .await;
+    // The page without 2.0.0 (too new) and 1.0.0 (denied), every other member as written.
+    let page = cache
+        .json(&format!("/galaxy{INDEX}/example/fresh/versions/?limit=100"))
+        .await;
+    let versions: Vec<&str> = page["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["version"].as_str().unwrap())
+        .collect();
+    assert_eq!(versions, ["0.9.0"]);
+    assert_eq!(page["meta"]["count"], 3);
+    assert_eq!(page["links"]["next"], Value::Null);
+    // The version left is served: its document and its artefact.
+    let version = cache
+        .json(&format!("/galaxy{INDEX}/example/fresh/versions/0.9.0/"))
+        .await;
+    let artefact = cache.get(&on_cache(&version["download_url"])).await;
+    assert_eq!(artefact.status, 200, "{artefact:?}");
+    assert_eq!(artefact.bytes(), b"example-fresh-0.9.0.tar.gz");
+    // The held version's document and artefact are refused with 404, the denied one's artefact
+    // with 403 (its document, under a minimum release age too, with the withheld status);
+    // neither artefact is asked of upstream.
+    for (version, document, artefact, why) in [
+        ("2.0.0", 404, 404, "min_age"),
+        ("1.0.0", 404, 403, "denylist"),
+    ] {
+        for (path, status) in [
+            (
+                format!("/galaxy{INDEX}/example/fresh/versions/{version}/"),
+                document,
+            ),
+            (
+                format!("/galaxy{ARTIFACTS}/example-fresh-{version}.tar.gz"),
+                artefact,
+            ),
+        ] {
+            let refused = cache.get(&path).await;
+            assert_eq!(refused.status, status, "{path}: {refused:?}");
+            let body = String::from_utf8_lossy(refused.bytes()).into_owned();
+            assert!(body.contains(why), "{path}: {body}");
+        }
+        assert_eq!(
+            cache
+                .galaxy
+                .count(&format!("{ARTIFACTS}/example-fresh-{version}.tar.gz")),
+            0,
+            "{version}"
+        );
+    }
     cache.stop().await;
 }
 

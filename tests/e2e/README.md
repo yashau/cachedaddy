@@ -874,14 +874,16 @@ layout and 405 for a write without asking upstream; `stop` uninstalls the unit.
 
 [galaxy.sh](galaxy.sh) runs on its own unit (`cachedaddy-galaxy`, plain HTTP on port 18256, admin
 on `127.0.0.1:28256`, data in `/var/lib/cachedaddy-galaxy`): one galaxy cache with
-galaxy.ansible.com (`E2E_GALAXY_UPSTREAM`) under `/galaxy`, every default. It needs `E2E_SERVER`,
+galaxy.ansible.com (`E2E_GALAXY_UPSTREAM`) under `/galaxy`, every default, and a second below
+`/held` with a minimum release age (`E2E_GALAXY_HELD_DAYS`, 10) and a denylist entry
+(`E2E_GALAXY_DENY`, `community.general:10.0.0`). It needs `E2E_SERVER`,
 `E2E_CLIENT` and the binary (`E2E_BINARY`); the client installs python3-venv from its
 distribution and ansible-core (`E2E_GALAXY_ANSIBLE`, pinned) from PyPI in a venv. `E2E_GALAXY_*` at
 its top change the collection set, the parallel count and the client lock. About 15 MB from the
 internet (the artefacts are about 2 MB a set):
 
 ```sh
-./galaxy.sh setup client direct fresh install parallel extras stop
+./galaxy.sh setup client direct fresh install parallel min-age extras stop
 ```
 
 `direct` installs the set (`E2E_GALAXY_COLLECTIONS`, five collections with a dependency among
@@ -890,7 +892,11 @@ directory: the sha256 of every installed file is the reference (each collection'
 which records the server and `download_url` used, aside). `install` runs the same with `--server`
 at the cache and `--no-cache`, with proxies at a closed port so the client reaches only the cache,
 cold then warm (nothing upstream), the files equal to the direct run's; `parallel` empties the
-store and runs 16 installs at once, each object fetched once; `extras` checks that the API root
+store and runs 16 installs at once, each object fetched once; `min-age` installs
+`E2E_GALAXY_HELD` (`community.general`) through `/held` and must get the newest release upstream's
+own pages date before the cutoff, while upstream's newest, when younger, is out of the cache's
+pages and its document and artefact are 404, and the denied version's artefact is 403 and out of
+the pages; `extras` checks that the API root
 offers `v3` alone and `role install` says so, that `collection download` through the cache gives
 upstream's artefacts byte for byte, that an artefact asked for before its version's document is
 verified against it (then a hit for a client, its `download_url` on the cache), and 404 outside
