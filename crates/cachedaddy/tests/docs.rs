@@ -272,6 +272,13 @@ path_prefix = "/govulndb"
 preset = "go-vulndb"
 
 [[cache]]
+name = "julia"
+type = "http"
+hosts = ["cache.example.org"]
+path_prefix = "/julia"
+preset = "julia"
+
+[[cache]]
 name = "homebrew-api"
 type = "http"
 hosts = ["homebrew.cache.example.org"]

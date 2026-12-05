@@ -1,0 +1,87 @@
+---
+title: "Julia"
+description: "Julia's package servers for Pkg (JULIA_PKG_SERVER), through the julia preset of the generic HTTP cache."
+sidebar:
+  order: 25
+---
+
+Julia's package manager, Pkg, fetches registries, packages and artifacts from a package server
+over a small protocol of plain `GET`s: no query, no URL inside a file that a client follows, and
+every tarball named by its content. So it needs no protocol of its own: the `julia` preset of
+`http` serves it
+([examples/julia.toml](https://github.com/yashau/cachedaddy/blob/main/docs/examples/julia.toml)).
+
+| Path (below the cache) | What | Class |
+|---|---|---|
+| `/registries` | one line per registry the server tracks, `/registry/<uuid>/<tree hash>`: the registry's current version | mutable, 1 minute |
+| `/registries.conservative`, `/registries.eager` | the same list, by the server's two policies (the first is what `/registries` answers by default) | mutable, 1 minute |
+| `/registry/<uuid>/<tree hash>` | a registry at one version, a tarball | immutable |
+| `/package/<uuid>/<tree hash>` | a package's source tree at one version, a tarball | immutable |
+| `/artifact/<tree hash>` | an artifact (a binary dependency, data), a tarball | immutable |
+
+Any other path is 404, never asked upstream, and a request with a query is refused with 400. A
+tree hash is git's 40-digit SHA-1 of the unpacked tree. A tree the upstream does not have is its
+404, remembered for a minute.
+
+**Why these freshnesses.** The protocol says only `/registries` changes; every other resource
+is named by its content and "can be cached forever". `/registries` carries no validator, so it
+is fetched again once stale; it is a few lines, and a minute keeps a registry update close
+behind the upstream. A key set beside the preset replaces its value: `ttl` for the lists.
+
+**Redirects.** pkg.julialang.org answers every request with a 301 to the regional server
+nearest the cache (`<region>.pkg.julialang.org`). That server answers `/registries` with a 302
+to `/registries.conservative`, and each tarball with a 302 to `storage.julialang.net`. The
+preset names `*.pkg.julialang.org` and `storage.julialang.net` as its own redirect hosts, so the
+cache follows them without `fetch.redirect_hosts`; the client sees one answer from the cache.
+With `upstream` set to a package server of your own, add the hosts it redirects to (if any) to
+the cache's `fetch.redirect_hosts`.
+
+**Compression.** Pkg asks for a tarball with `Accept-Encoding: zstd, gzip`, and a package server
+then sends the zstd form; without `zstd` it sends the gzip form. Pkg tells the format by the
+file's first bytes, and every Pkg reads gzip, so the cache fetches and keeps the gzip form alone
+(it asks upstream with `Accept-Encoding: identity`) and serves it to every client: one copy per
+tree, never coded again. Pkg's `Julia-*` fields (its version, platform and CI variables) are not
+sent upstream.
+
+**Verification.** A tree hash is a digest of the unpacked tree, not of the tarball's bytes:
+checking it means unpacking the archive and hashing every file as git does. The cache does not;
+Pkg checks the tree hash of everything it unpacks and refuses a tarball that does not match. The
+cache keeps the bytes it fetched whole, over HTTPS, from the upstream and its storage server.
+A tarball found bad can be dropped with a [purge](/guides/purge).
+
+**Clients.**
+
+| Client | Setting |
+|---|---|
+| Julia (Pkg) | `JULIA_PKG_SERVER=https://cache.example.org/julia` in the environment Julia runs in (the default is `https://pkg.julialang.org`) |
+
+Give the URL without a trailing `/`: Pkg appends `/registries`, `/registry/...` to it. A depot
+that already has the General registry from another server keeps it; `Pkg.Registry.update()`
+reads `/registries` and moves it to the version the cache names. With
+`JULIA_PKG_SERVER_REGISTRY_PREFERENCE=eager`, Pkg sends `Julia-Registry-Preference: eager`,
+which a package server answers with the eager list; the cache does not pass that field on, so
+its clients get the conservative list, whose packages the storage server already has.
+
+**Credentials.** Pkg sends a credential (`Authorization: Bearer <token>`) only to a server
+it has an `auth.toml` for in its depot, written by a login flow of that server's own. For a
+cache with client authentication ([*Client authentication*](/security/client-authentication)),
+admit the clients' network with `anonymous_from`; the upstream is public.
+
+**Checked** on 2026-12-05: the Pkg protocol on pkgdocs.julialang.org (*Pkg Server Protocols*:
+the four resources, only `/registries` changing, `GET` and `HEAD`, the compression negotiation
+and the client's check of the first bytes, clients verifying the tree hash); Pkg's source
+(`Registry.pkg_server_registry_info` reads `$server/registries` and its `/registry/<uuid>/<hash>`
+lines; `PlatformEngines.get_metadata_headers` adds the `Julia-*` fields and, for
+`/registry/`, `/package/` and `/artifact/`, `Accept-Encoding: zstd, gzip`); and the upstream's
+answers: pkg.julialang.org's 301 to a regional server, the regional servers' 302s
+(`/registries` to `/registries.conservative`; a tarball to `storage.julialang.net`, its
+`.tar.zst` form when the request accepts zstd), storage's gzip tarballs and its 404 for an
+unknown tree.
+
+On the test VMs (`tests/e2e/julia.sh`, Julia 1.13.4, `Pkg.add` of CodecXz and JSON3 in an empty
+depot: 9 packages, one artifact and the General registry): straight from pkg.julialang.org
+5.5 s; through the cache cold 4.7 s (12 resources, each fetched once through its redirects) and
+warm 3.7 s (nothing upstream), the same tree hashes each time. Every tarball the cache served was
+the gzip form, byte for byte what the upstream serves. With the list made stale,
+`Pkg.Registry.update()` asked `/registries` again and kept the registry it names. 8 parallel cold
+runs (6.3 s) got the same depot and fetched each of the 12 resources upstream once.
