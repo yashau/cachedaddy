@@ -1,0 +1,31 @@
+# The Go vulnerability database on one node, under a path prefix of a shared name; filesystem
+# blobs, redb metadata. `cachedaddy check-config --config docs/examples/govulndb.toml` prints it
+# resolved, the preset expanded. The reference is the docs, "Go vulnerability database".
+#
+# Clients:
+#   govulncheck -db https://cache.example.org/govulndb ./...
+#   GOVULNDB=https://cache.example.org/govulndb   (gopls passes it to its vulncheck as -db)
+# govulncheck reads index/db.json.gz, index/modules.json.gz and ID/<id>.json.gz, and unzips
+# them itself; the cache serves them as vuln.go.dev sent them.
+
+[[listener]]
+address = "[::]:443"
+tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
+
+# vuln.go.dev: the index fresh for 5 minutes, each report (amended in place now and then) and the
+# bulk vulndb.zip for an hour, then revalidated with their ETag. A key set beside the preset
+# replaces its value: `ttl` for the index, `rules` for the reports.
+[[cache]]
+name = "govulndb"
+type = "http"
+hosts = ["cache.example.org"]
+path_prefix = "/govulndb"
+preset = "go-vulndb"
+
+[blob]
+type = "fs"
+path = "/var/lib/cachedaddy/blobs"
+
+[metadata]
+type = "redb"
+path = "/var/lib/cachedaddy/metadata.redb"
