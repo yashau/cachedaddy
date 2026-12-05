@@ -80,7 +80,7 @@ See [upstreams that slow the cache down](/concepts/fetcher/slow-down).
 
 | Metric | Type | Unit | Attributes | Meaning |
 |---|---|---|---|---|
-| `cachedaddy.evictions` | counter | | `cache`, `ecosystem`, `reason` (`idle-age`, `max-size`, `repository-size`, `budget`, `disk-full`, `missing-blob`) | Entries evicted. |
+| `cachedaddy.evictions` | counter | | `cache`, `ecosystem`, `reason` (`idle-age`, `max-size`, `repository-size`, `budget`, `disk-full`, `missing-blob`, `purge`) | Entries evicted. |
 | `cachedaddy.storage.used` | gauge | By | `cache`, `ecosystem`; none for the total | Bytes stored per cache (each blob it refers to, in full even when shared) and in total (each blob once, orphans included). |
 | `cachedaddy.orphans.pending` | gauge | By | none | Bytes of blobs no entry refers to, waiting out their grace. |
 | `cachedaddy.orphans.grace` | gauge | s | none | The grace in effect at the last sweep: the configured one, or after an early sweep the age of the youngest orphan it deleted. |
