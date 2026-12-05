@@ -17,6 +17,7 @@
     feature = "proto-cpan",
     feature = "proto-crates",
     feature = "proto-cran",
+    feature = "proto-freebsd",
     feature = "proto-git",
     feature = "proto-go",
     feature = "proto-helm",
@@ -243,6 +244,15 @@ path = "/alpine"
 upstream = "https://dl-cdn.alpinelinux.org/alpine"
 
 [[cache]]
+name = "freebsd"
+type = "freebsd"
+hosts = ["pkg.cache.example.org"]
+
+[[cache.repository]]
+path = "/freebsd"
+upstream = "https://pkg.FreeBSD.org"
+
+[[cache]]
 name = "actions"
 type = "actions"
 hosts = ["actions-cache.example.org"]
@@ -291,7 +301,7 @@ path = "{scratch}/metadata.redb"
 "#;
 
 /// The sample's hosts.
-const HOSTS: [&str; 10] = [
+const HOSTS: [&str; 11] = [
     "cache.example.org",
     "npm.cache.example.org",
     "crates.cache.example.org",
@@ -299,6 +309,7 @@ const HOSTS: [&str; 10] = [
     "apt.cache.example.org",
     "rpm.cache.example.org",
     "apk.cache.example.org",
+    "pkg.cache.example.org",
     "actions-cache.example.org",
     "api.github.cache.example.org",
     "homebrew.cache.example.org",
@@ -435,7 +446,7 @@ async fn the_quick_start_shows_the_llms_txt_its_configuration_serves() {
 /// The scheme each sample cache is reached by in the documentation's examples.
 fn scheme_of(ecosystem: &str) -> &'static str {
     match ecosystem {
-        "apt" | "rpm" | "apk" => "http",
+        "apt" | "rpm" | "apk" | "freebsd" => "http",
         _ => "https",
     }
 }
