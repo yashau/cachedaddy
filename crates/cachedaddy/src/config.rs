@@ -35,8 +35,7 @@ pub use restart::{RESTART_ONLY, restart_only_changes};
 use sections::sections;
 
 /// The top-level sections.
-const SECTIONS: [&str; 24] = [
-    "cache_status",
+const SECTIONS: [&str; 23] = [
     "log",
     "limits",
     "admin",

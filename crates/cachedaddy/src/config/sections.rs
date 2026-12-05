@@ -160,7 +160,10 @@ pub(super) fn sections(mut table: Table, registry: &Registry, p: &mut Problems) 
             }
             _ => p.push(
                 &key,
-                format!("unknown section; the sections are {}", SECTIONS.join(", ")),
+                format!(
+                    "unknown section; the sections are {}, and the one top-level key is cache_status",
+                    SECTIONS.join(", ")
+                ),
             ),
         }
         // What its secret files held counts as written, so a changed file is a changed section.
