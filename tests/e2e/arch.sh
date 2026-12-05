@@ -27,14 +27,14 @@
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
 # shellcheck disable=SC2016
 E2E_UNIT=${E2E_ARCH_UNIT:-cachedaddy-arch}
-E2E_ADMIN=${E2E_ARCH_ADMIN:-127.0.0.1:28200}
+E2E_ADMIN=${E2E_ARCH_ADMIN:-127.0.0.1:28251}
 # shellcheck source=lib.sh
 . "$(dirname "$0")/lib.sh"
 # A failed step is recorded as a FAIL by `check`, and the run goes on.
 set +e
 
 E2E_BINARY=${E2E_BINARY:-cachedaddy/target/release/cachedaddy} # on the server, from its home
-PORT=${E2E_ARCH_PORT:-18200}
+PORT=${E2E_ARCH_PORT:-18251}
 HOST=${E2E_ARCH_HOST:-$E2E_SERVER_ADDR}
 PREFIX=${E2E_ARCH_PREFIX:-/arch}
 BASE="http://$HOST:$PORT$PREFIX"
@@ -50,7 +50,7 @@ DATABASE_TTL=${E2E_ARCH_DATABASE_TTL:-300}
 DATA=/var/lib/$E2E_UNIT
 # The signed repository's origin: a container on the client, reached by the server here.
 ORIGIN_HOST=${E2E_ARCH_ORIGIN_HOST:-${E2E_CLIENT#*@}}
-ORIGIN_PORT=${E2E_ARCH_ORIGIN_PORT:-18201}
+ORIGIN_PORT=${E2E_ARCH_ORIGIN_PORT:-18253}
 SIGNED_TTL=${E2E_ARCH_SIGNED_TTL:-30}
 
 upstream_requests() {

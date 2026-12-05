@@ -461,12 +461,12 @@ data and removes the images it pulled.
 
 ## The Arch Linux (pacman) cache
 
-[arch.sh](arch.sh) runs on its own unit (`cachedaddy-arch`, plain HTTP on port 18200, admin on
-`127.0.0.1:28200`, data in `/var/lib/cachedaddy-arch`): one arch cache under `/arch`
+[arch.sh](arch.sh) runs on its own unit (`cachedaddy-arch`, plain HTTP on port 18251, admin on
+`127.0.0.1:28251`, data in `/var/lib/cachedaddy-arch`): one arch cache under `/arch`
 (`E2E_ARCH_PREFIX`) with an Arch Linux mirror's tree under `/archlinux` (`E2E_ARCH_UPSTREAM`, one
 URL or several mirrors separated by spaces), databases fresh for `E2E_ARCH_DATABASE_TTL` (300 s),
 and a `/signed` tree whose origin the `signed` step makes on the client (port
-`E2E_ARCH_ORIGIN_PORT`, 18201, which the server must reach; databases fresh for
+`E2E_ARCH_ORIGIN_PORT`, 18253, which the server must reach; databases fresh for
 `E2E_ARCH_SIGNED_TTL`, 30 s). It needs `E2E_SERVER`, `E2E_CLIENT`, the binary (`E2E_BINARY`), nft
 on the server and podman on the client; `E2E_ARCH_*` at its top change the set, the image and the
 timings. About 200 MB from the internet:
