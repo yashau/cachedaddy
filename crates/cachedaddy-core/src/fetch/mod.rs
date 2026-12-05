@@ -41,7 +41,9 @@ mod run;
 mod serve;
 mod spool;
 pub(crate) mod stream;
+mod tail;
 mod tee;
+mod uncached;
 pub(crate) mod upstream;
 mod waits;
 pub(crate) mod write;
@@ -543,16 +545,21 @@ fn expected_checksums(job: &Job, answer: &HeaderMap) -> Vec<Checksum> {
 }
 
 /// Whether `checksum` is in an algorithm the protocol lists for the job's plan
+/// ([`checksum_listed`]).
+fn checksum_allowed(job: &Job, checksum: &Checksum) -> bool {
+    checksum_listed(&job.route, &job.plan, checksum)
+}
+
+/// Whether `checksum` is in an algorithm the route's protocol lists for `plan`
 /// ([`cachedaddy_api::Protocol::checksum_algorithms`]): MD5 only where it asks for it. One that
 /// is not is dropped, logged.
-fn checksum_allowed(job: &Job, checksum: &Checksum) -> bool {
-    let listed = job
-        .route
+fn checksum_listed(route: &Route, plan: &Plan, checksum: &Checksum) -> bool {
+    let listed = route
         .protocol
-        .checksum_algorithms(&job.plan)
+        .checksum_algorithms(plan)
         .contains(&checksum.algorithm);
     if !listed {
-        debug!(cache = %job.route.name, key = %job.key.key, ?checksum, "a checksum in an algorithm the protocol does not list for this object; not checked");
+        debug!(cache = %route.name, key = %plan.key.as_str(), ?checksum, "a checksum in an algorithm the protocol does not list for this object; not checked");
     }
     listed
 }

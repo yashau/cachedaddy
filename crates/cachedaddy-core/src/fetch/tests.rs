@@ -43,6 +43,7 @@ mod dependent;
 mod digests;
 mod encodings;
 mod flight;
+mod floor;
 mod freshness;
 mod hold;
 mod leases;
@@ -168,16 +169,24 @@ pub(crate) fn data(len: u64) -> Vec<u8> {
 
 /// A streamed body of `/data/<len>`; with `gate`, it waits for a permit halfway.
 fn data_body(len: u64, gate: Option<Arc<UpstreamState>>) -> Body {
-    let half = len / 2 / BLOCK as u64;
+    gated_body(len, gate, &[2])
+}
+
+/// A streamed body of `/data/<len>`; with `gate`, it waits for a permit at each of `quarters`
+/// (2: halfway, 3: three quarters of the way).
+fn gated_body(len: u64, gate: Option<Arc<UpstreamState>>, quarters: &'static [u64]) -> Body {
+    let stops: Vec<u64> = quarters
+        .iter()
+        .map(|quarter| (len * quarter / 4 / BLOCK as u64).max(1))
+        .collect();
     Body::stream(unfold(0u64, move |index| {
         let gate = gate.clone();
+        let stop = stops.contains(&index);
         async move {
             if index * (BLOCK as u64) >= len {
                 return None;
             }
-            if index == half.max(1)
-                && let Some(state) = gate
-            {
+            if stop && let Some(state) = gate {
                 state.gate.acquire().await.unwrap().forget();
             }
             Some((Ok(data_chunk(index, len)), index + 1))

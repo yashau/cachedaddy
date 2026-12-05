@@ -30,7 +30,7 @@ use super::flight::{Flight, Streaming};
 use super::heavy::{BIG, discard};
 use super::hot::Hot;
 use super::memory::{Cached, Reservation};
-use super::spool::Spool;
+use super::spool::{Slot, Spool};
 use super::stream::next;
 use super::{
     Held, Inner, attributes, length, none_match, once, plain, served_etag, served_headers,
@@ -40,6 +40,7 @@ use crate::body::Body;
 use crate::handler::Response;
 use crate::hashing::HashedKey;
 use crate::pins::Pin;
+use crate::reserve::{BelowFloor, Reservations};
 use crate::route::Route;
 
 /// The field of a variant naming the digest of the entry it was derived from. Never served.
@@ -148,12 +149,20 @@ enum Choice {
     Decoded(Coding, Option<(Entry, HashedKey, Pin)>),
 }
 
-/// Writes `body` to `spool`, hashing it: its digest and length.
-async fn write_hashed(spool: &Spool, mut body: ByteStream) -> io::Result<(Digest, u64)> {
+/// Writes `body` to `spool`, hashing it: its digest and length. Stops with [`BelowFloor`] once
+/// the blob store's disk is below its free-space floor.
+async fn write_hashed(
+    spool: &Spool,
+    mut body: ByteStream,
+    reserved: &Reservations,
+) -> io::Result<(Digest, u64)> {
     let mut hasher = Sha256::new();
     let mut written = 0u64;
     while let Some(chunk) = next(&mut body).await {
         let chunk = chunk?;
+        if reserved.breached() {
+            return Err(BelowFloor::io());
+        }
         hasher.update(&chunk);
         let len = chunk.len() as u64;
         spool.write_at(written, chunk).await?;
@@ -428,8 +437,10 @@ impl Inner {
         request: &Request,
         flight: &Arc<Flight>,
         streaming: Streaming,
+        slot: Slot,
     ) -> Response {
         let head = Arc::clone(&streaming.head);
+        let mut slot = Some(slot);
         let mut headers = head.headers.clone();
         let stored = Form::of(
             headers
@@ -465,10 +476,12 @@ impl Inner {
                         "service unavailable: the memory cap leaves no room to decode",
                     );
                 };
-                body = Some(ByteStream::new(Reserved {
-                    stream: coding::decode(coding, flight.reader(streaming.spool.clone(), 0, None)),
-                    _held: decoding,
-                }));
+                body = slot.take().map(|slot| {
+                    ByteStream::new(Reserved {
+                        stream: coding::decode(coding, flight.reader(slot, 0, None)),
+                        _held: decoding,
+                    })
+                });
             }
         } else if let Some(len) = head.length {
             headers.insert(header::CONTENT_LENGTH, length(len));
@@ -476,7 +489,8 @@ impl Inner {
         let body = if request.method == Method::Head {
             Body::empty()
         } else {
-            Body::stream(body.unwrap_or_else(|| flight.reader(streaming.spool, 0, None)))
+            body.or_else(|| slot.map(|slot| flight.reader(slot, 0, None)))
+                .map_or_else(Body::empty, Body::stream)
         };
         let mut response = Response::new(body);
         *response.headers_mut() = headers;
@@ -563,12 +577,17 @@ impl Inner {
                 count: Arc::clone(&decoded),
             }),
         );
+        // No variant while there is no room on the disk for it: the primary serves.
+        if self.pins.reserved.closed() || self.pins.reserved.breached() {
+            return Ok(false);
+        }
         let spool = Spool::create(&self.spool)?;
         let target = spool.clone();
+        let reserved = Arc::clone(&self.pins.reserved);
         let runtime = tokio::runtime::Handle::current();
         // The coding's work runs where it polls: on the blocking pool, off the request path.
         let (digest, size) = tokio::task::spawn_blocking(move || {
-            runtime.block_on(async move { write_hashed(&target, coded).await })
+            runtime.block_on(async move { write_hashed(&target, coded, &reserved).await })
         })
         .await
         .map_err(io::Error::other)??;

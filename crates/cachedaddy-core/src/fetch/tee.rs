@@ -20,11 +20,13 @@ use super::spool::Spool;
 use super::spool_body;
 use super::stream::next;
 use super::streaming_head;
+use super::tail::RELAY;
 use super::upstream::Answer;
 use super::{Hashes, Inner, Job, aged, attributes, coded, entry_headers, expected_checksums};
 use super::{validators, with_kept, with_later};
 use crate::hashing::HashedKey;
 use crate::leases::Holding;
+use crate::reserve::BelowFloor;
 use crate::route::Route;
 use crate::telemetry::SPANS;
 
@@ -56,7 +58,7 @@ impl Inner {
             .get(header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok());
-        if !self.spool_room(flight, route, &spool, declared).await {
+        if !self.spool_room(flight, job, &spool, declared).await {
             return None;
         }
         let upstream_headers = answer.headers.clone();
@@ -165,7 +167,10 @@ impl Inner {
             })?;
             hasher.update(&chunk);
             let len = chunk.len() as u64;
-            if let Err(error) = self.spool_write(spool, written, chunk).await {
+            if let Err(error) = self
+                .stream_write(route, spool, written, chunk, publish)
+                .await
+            {
                 self.spool_failed(route, &error, "cannot write the spool");
                 return Err(format!("cannot spool: {error}"));
             }
@@ -205,13 +210,18 @@ impl Inner {
         );
     }
 
-    /// Writes a chunk to a spool, or fails as a test asked.
+    /// Writes a chunk to a spool, or fails as a test asked. Below the blob store's disk's
+    /// free-space floor it writes nothing to the disk and fails ([`BelowFloor`]), unless the
+    /// spool's tail is in memory already ([`Inner::stream_write`]).
     pub(super) async fn spool_write(
         &self,
         spool: &Spool,
         offset: u64,
         chunk: Bytes,
     ) -> std::io::Result<()> {
+        if self.below_floor(spool) {
+            return Err(BelowFloor::io());
+        }
         #[cfg(test)]
         if let Some(kind) = *self
             .spool_fault
@@ -223,12 +233,51 @@ impl Inner {
         spool.write_at(offset, chunk).await
     }
 
-    /// Streams a body to every waiter through the spool, then commits it.
+    /// Writes a chunk of a body arriving in order at `offset`, every byte before it written.
+    /// Below the blob store's disk's free-space floor, the spool stops growing on the disk
+    /// first: the rest of the body is relayed to the fetch's clients through memory when it is
+    /// `published` to them, else kept whole in memory for the fetch to read back (a document to
+    /// rewrite). Either way the fetch is abandoned, never stored, and its clients still get all
+    /// of it.
+    pub(super) async fn stream_write(
+        &self,
+        route: &Route,
+        spool: &Spool,
+        offset: u64,
+        chunk: Bytes,
+        published: bool,
+    ) -> std::io::Result<()> {
+        if self.below_floor(spool) {
+            if published {
+                let Some(reserved) = self.memory.reserve(RELAY).await else {
+                    return Err(BelowFloor::io());
+                };
+                spool.relay(offset, reserved);
+            } else {
+                spool.keep(offset, Arc::clone(&self.memory));
+            }
+            self.abandoned(route, "spool");
+        }
+        self.spool_write(spool, offset, chunk).await
+    }
+
+    /// Whether a write to `spool` would take the blob store's disk below its free-space floor:
+    /// the disk is below it, the spool is on it, and still growing there.
+    fn below_floor(&self, spool: &Spool) -> bool {
+        self.pins.reserved.breached() && spool.on_blob_disk() && !spool.in_memory()
+    }
+
+    /// Streams a body to every waiter through the spool, then commits it; not when the spool
+    /// stopped growing on the disk below its floor ([`Inner::stream_write`]): its clients have
+    /// it, and nothing is stored.
     pub(super) async fn stream(&self, flight: &Arc<Flight>, job: &Job, answer: Answer) {
         let Some((spool, digest, size, headers)) = self.download(flight, job, answer, true).await
         else {
             return;
         };
+        if spool.in_memory() {
+            return;
+        }
         let now = SystemTime::now();
         let coded = Self::coded(&job.route, &job.plan);
         let mut stored = with_kept(
@@ -335,6 +384,8 @@ impl Inner {
         {
             if room::disk_full(&error) {
                 self.disk_full(route, "blob", &error);
+            } else if room::below_floor(&error) {
+                self.abandoned(route, "blob");
             } else {
                 error!(cache = %route.name, key = %at.key, %error, "cannot store the blob");
             }

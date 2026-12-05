@@ -88,6 +88,7 @@ fn parses_every_section() {
             orphan_grace: HumanDuration(Duration::from_mins(20)),
             orphan_grace_min: HumanDuration(Duration::from_secs(45)),
             free_space_low: SpaceMark::Bytes(ByteSize(15 << 30)),
+            free_space_min: SpaceMark::Percent(2),
             capacity: Some(ByteSize(2_000_000_000_000)),
         }
     );
@@ -260,7 +261,7 @@ fn eviction_settings_are_checked() {
     assert_eq!(
         problems(&text, &[]),
         [
-            "eviction.max_size: unknown field `max_size`, expected one of `interval`, `low_water`, `orphan_grace`, `orphan_grace_min`, `free_space_low`, `capacity`"
+            "eviction.max_size: unknown field `max_size`, expected one of `interval`, `low_water`, `orphan_grace`, `orphan_grace_min`, `free_space_low`, `free_space_min`, `capacity`"
         ]
     );
 }
@@ -276,6 +277,18 @@ fn early_orphan_sweeping_is_validated() {
     assert_eq!(defaults.free_space_low, SpaceMark::Percent(10));
     assert_eq!(defaults.capacity, None);
     assert_eq!(defaults.grace_floor(), Duration::from_mins(1));
+    // The floor: 1GiB, at most half the mark, which never falls below it.
+    assert_eq!(defaults.free_space_min, SpaceMark::Bytes(ByteSize(1 << 30)));
+    assert_eq!(defaults.floor_and_mark(100 << 30), (1 << 30, 10 << 30));
+    assert_eq!(defaults.floor_and_mark(10 << 30), (512 << 20, 1 << 30));
+    let off = loaded(&eviction("free_space_low = \"0%\""), &[])
+        .config
+        .eviction;
+    assert_eq!(off.floor_and_mark(100 << 30), (1 << 30, 1 << 30));
+    assert_eq!(
+        problems(&eviction("free_space_min = \"60%\""), &[]),
+        ["eviction.free_space_min: must be a percentage from 0 to 50, or a size"]
+    );
 
     let set = loaded(
         &eviction("free_space_low = \"0%\"\norphan_grace = \"20s\""),

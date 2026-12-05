@@ -105,7 +105,8 @@ impl Inner {
 /// documents, is the job's own object, or is planned from it. If so, `flight` is settled with a
 /// 500 and the protocol's bug logged.
 pub(super) fn refused(flight: &Flight, job: &Job, documents: &[ChecksumDocument]) -> bool {
-    let Some(document) = own_checksum_document(job, documents) else {
+    let Some(document) = own_checksum_document(&job.route, &job.request, &job.key, documents)
+    else {
         return false;
     };
     let route = &job.route;
@@ -121,20 +122,24 @@ pub(super) fn refused(flight: &Flight, job: &Job, documents: &[ChecksumDocument]
     true
 }
 
-/// The path of the first of `documents`, the job's checksum documents, that is the job's own
-/// object, or is planned from it; `None` when none is.
-fn own_checksum_document(job: &Job, documents: &[ChecksumDocument]) -> Option<String> {
-    let route = &job.route;
+/// The path of the first of `documents`, the checksum documents of `request` (stored at `key`),
+/// that is that object itself, or is planned from it; `None` when none is.
+pub(super) fn own_checksum_document(
+    route: &Route,
+    request: &Request,
+    key: &EntryKey,
+    documents: &[ChecksumDocument],
+) -> Option<String> {
     let protocol = &route.protocol;
-    let own = |request: &Request, plan: &Plan| entry_key(route, request, plan) == job.key;
+    let own = |request: &Request, plan: &Plan| entry_key(route, request, plan) == *key;
     documents.iter().find_map(|source| {
-        let request = document_request(&job.request, source.path.clone(), source.headers.clone());
-        let plan = protocol.classify(&request).ok()?;
+        let document = document_request(request, source.path.clone(), source.headers.clone());
+        let plan = protocol.classify(&document).ok()?;
         let named = match plan.class {
-            Class::Immutable | Class::Mutable { .. } => own(&request, &plan),
+            Class::Immutable | Class::Mutable { .. } => own(&document, &plan),
             Class::Dependent => {
-                let path = protocol.dependency(&request).ok()?;
-                let dependency = document_request(&job.request, path, Headers::new());
+                let path = protocol.dependency(&document).ok()?;
+                let dependency = document_request(request, path, Headers::new());
                 let plan = protocol.classify(&dependency).ok()?;
                 own(&dependency, &plan)
             }

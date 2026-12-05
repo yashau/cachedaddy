@@ -410,3 +410,18 @@ async fn an_md5_is_checked_only_where_the_protocol_asks_for_it() {
     assert_eq!(h.metric("cachedaddy_verification_failures_total"), 1);
     h.stop().await;
 }
+
+/// While admission is closed, misses are served uncached, checked the same way.
+#[tokio::test]
+async fn served_uncached_an_md5_is_checked_only_where_the_protocol_asks_for_it() {
+    let h = Harness::new().await;
+    h.fetcher.eviction_parts().pins.reserved.close();
+    assert_eq!(h.get("/m5/checked").await.text(), "checked body");
+    let wrong = h.get("/m5/wrongsum").await;
+    assert_eq!(wrong.status, 200);
+    assert!(wrong.body.is_err(), "a mismatch is an aborted stream");
+    assert_eq!(h.get("/c/md5only").await.text(), "md5 only body");
+    // Each, and its checksum document beside it.
+    assert_eq!(h.metric("cachedaddy_passed_uncached_total"), 6);
+    h.stop().await;
+}
