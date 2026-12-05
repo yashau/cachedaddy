@@ -146,7 +146,7 @@ client; `E2E_PYPI_*` at its top change the port, the pinned python, uv and poetr
 requirement set and the large wheel (CPU torch, about 185 MB). About 1.5 GB from the internet:
 
 ```sh
-./pypi.sh setup client pages fresh pip fresh uv parallel clients stop
+./pypi.sh setup client pages fresh pip fresh uv parallel clients legacy stop
 ```
 
 `client` pins the tools and resolves the sets with hashes directly against pypi.org and the
@@ -158,6 +158,18 @@ cache serves its index at `/index` too (`index_paths`): `index-paths` checks a p
 under both, installs `E2E_PYPI_PATHS_SET` (requests, about 1 MB) with pip through `/index/`, then
 with uv through `/simple/`, which must fetch nothing upstream. It pins its own tools, so
 `./pypi.sh setup index-paths stop` runs alone.
+
+`legacy` checks `legacy_files`, a move from another proxy without locking again, in both shapes:
+`project` on the `pypi` cache (`/pypi/index/<project>/<filename>`, `E2E_PYPI_LEGACY_SET`) and
+`flat` on `pytorch-cpu` (`/pytorch-cpu/whl/cpu/<filename>`, `E2E_PYPI_LEGACY_FLAT_SET`, plus
+the `+cpu` wheel `E2E_PYPI_LEGACY_LOCAL` for pip; about 3 MB in all). For each, it locks the set
+with uv through the cache under the old index path and rewrites the lock's file URLs into the old
+layout with [pypi-legacy-lock.py](pypi-legacy-lock.py), which also writes a requirements file of
+`name @ <old url> --hash=...` lines; checks a wheel and its `.metadata` by their old URLs against
+the page's digests; then, each on an empty store, runs `uv sync --locked` and `pip install
+--no-deps --require-hashes` cold and warm. The warm runs must fetch nothing upstream, and the
+access log must show the old URLs asked for and never the cache's own. It pins its own tools:
+`./pypi.sh setup legacy stop` runs alone.
 
 ## The Maven caches
 

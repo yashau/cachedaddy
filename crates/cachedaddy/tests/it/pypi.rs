@@ -838,6 +838,7 @@ fn check_config_accepts_the_example() {
         r#"upstream = "https://pypi.org/simple""#,
         r#"file_hosts = ["files.pythonhosted.org"]"#,
         r#"index_paths = ["/simple", "/index"]"#,
+        r#"legacy_files = ["project"]"#,
         r#"index_paths = ["/simple"]"#,
         r#"upstream = "https://download.pytorch.org/whl/cpu""#,
         r#"upstream = "https://download.pytorch.org/whl/cu128""#,
