@@ -127,7 +127,7 @@ mod tests {
 
     use cachedaddy_api::HumanDuration;
 
-    use super::{DEFAULT_PATHS, FreebsdConfig};
+    use super::FreebsdConfig;
 
     fn parse(text: &str) -> Result<FreebsdConfig, String> {
         toml::from_str(text).map_err(|e| e.to_string())
@@ -148,7 +148,20 @@ mod tests {
         assert_eq!(repository.path.as_str(), "/freebsd");
         assert_eq!(repository.upstream.0[0].as_str(), "https://pkg.FreeBSD.org");
         let paths: Vec<String> = repository.paths.iter().map(ToString::to_string).collect();
-        assert_eq!(paths, DEFAULT_PATHS);
+        assert_eq!(
+            paths,
+            [
+                "/**/meta.conf",
+                "/**/meta.txz",
+                "/**/*.pkg",
+                "/**/*.tzst",
+                "/**/*.txz",
+                "/**/*.tbz",
+                "/**/*.tgz",
+                "/**/*.tar",
+                "/**/Latest/*.sig",
+            ]
+        );
         assert_eq!(repository.index_ttl, None);
     }
 
