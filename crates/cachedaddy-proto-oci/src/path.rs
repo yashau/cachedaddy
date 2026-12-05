@@ -92,13 +92,10 @@ pub(crate) fn is_tag(tag: &str) -> bool {
             .all(|&b| word(b) || b == b'.' || b == b'-')
 }
 
-/// Reads a digest: `sha256:` and 64 lowercase hex digits. A digest of another algorithm the
-/// grammar allows (`sha512:...`) is refused as unsupported, since only SHA-256 is verified;
-/// anything else is not a digest.
-pub(crate) fn digest(text: &str) -> Result<Digest> {
-    let Some((algorithm, encoded)) = text.split_once(':') else {
-        return Err(Error::Invalid(format!("not a digest: {text:?}")));
-    };
+/// The algorithm and encoded part of a digest in the grammar,
+/// `[a-z0-9]+([+._-][a-z0-9]+)*:[a-zA-Z0-9=_-]+`.
+fn digest_parts(text: &str) -> Option<(&str, &str)> {
+    let (algorithm, encoded) = text.split_once(':')?;
     let algorithm_ok = !algorithm.is_empty()
         && algorithm.split(['+', '.', '_', '-']).all(|part| {
             !part.is_empty()
@@ -110,9 +107,34 @@ pub(crate) fn digest(text: &str) -> Result<Digest> {
         && encoded
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'=' | b'_' | b'-'));
-    if !algorithm_ok || !encoded_ok {
-        return Err(Error::Invalid(format!("not a digest: {text:?}")));
+    (algorithm_ok && encoded_ok).then_some((algorithm, encoded))
+}
+
+/// Whether `text` is a well-formed digest of a descriptor: the grammar's, and for the two
+/// algorithms the image specification registers, `sha256` and `sha512`, 64 or 128 lowercase hex
+/// digits.
+pub(crate) fn is_digest(text: &str) -> bool {
+    let lower_hex = |encoded: &str, len: usize| {
+        encoded.len() == len
+            && encoded
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    match digest_parts(text) {
+        Some(("sha256", encoded)) => lower_hex(encoded, 64),
+        Some(("sha512", encoded)) => lower_hex(encoded, 128),
+        Some(_) => true,
+        None => false,
     }
+}
+
+/// Reads a digest: `sha256:` and 64 lowercase hex digits. A digest of another algorithm the
+/// grammar allows (`sha512:...`) is refused as unsupported, since only SHA-256 is verified;
+/// anything else is not a digest.
+pub(crate) fn digest(text: &str) -> Result<Digest> {
+    let Some((algorithm, encoded)) = digest_parts(text) else {
+        return Err(Error::Invalid(format!("not a digest: {text:?}")));
+    };
     if algorithm != "sha256" {
         return Err(Error::Invalid(format!(
             "unsupported digest algorithm {algorithm:?}: this cache verifies sha256 only"
@@ -229,6 +251,31 @@ mod tests {
         assert!(message("sha256").contains("not a digest"));
         assert!(message(":abc").contains("not a digest"));
         assert!(message("SHA256:abc").contains("not a digest"));
+    }
+
+    #[test]
+    fn descriptor_digests_follow_the_grammar() {
+        let sha512 = format!("sha512:{HEX}{HEX}");
+        for good in [
+            format!("sha256:{HEX}"),
+            sha512,
+            "multihash+base58:QmRZxt2b1FVZPNqd8hsiykDL3TdBDeTSPX9Kv46HmX4Gx8".to_owned(),
+            "sha256+b64u:LCa0a2j_xo_5m0U8HTBBNBNCLXBkg7-g-YpeiGJm564".to_owned(),
+        ] {
+            assert!(super::is_digest(&good), "{good}");
+        }
+        for bad in [
+            "sha256:abc".to_owned(),
+            format!("sha256:{}", HEX.to_uppercase()),
+            format!("sha512:{HEX}"),
+            "sha256".to_owned(),
+            ":abc".to_owned(),
+            "SHA256:abc".to_owned(),
+            "sha256:a b".to_owned(),
+            String::new(),
+        ] {
+            assert!(!super::is_digest(&bad), "{bad}");
+        }
     }
 
     #[test]

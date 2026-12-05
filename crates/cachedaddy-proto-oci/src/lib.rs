@@ -16,7 +16,7 @@
 //! | `manifests/sha256:<hex>` | immutable, verified against the digest |
 //! | `blobs/sha256:<hex>` | immutable, verified against the digest |
 //! | `tags/list` | mutable, `list_ttl` (10 minutes) |
-//! | `referrers/sha256:<hex>` | mutable, `list_ttl` |
+//! | `referrers/sha256:<hex>` | mutable, `list_ttl`; checked as an image index, filtered by `artifactType` when the registry did not |
 //!
 //! Pushes (`POST`, `PUT`, `PATCH`, `DELETE`) are refused with 405 and the specification's
 //! `UNSUPPORTED` error; every error the cache answers is in the specification's
@@ -26,6 +26,7 @@ mod accept;
 mod config;
 mod describe;
 mod path;
+mod referrers;
 mod token;
 
 use std::sync::Arc;
@@ -209,6 +210,9 @@ impl Oci {
         let group = Some(format!("{}/{}", repository.registry, repository.name));
         let base = format!("{}/{}", repository.registry, repository.name);
         let stats_type = Some(stats_type(&object));
+        // A referrers list is checked, and filtered when the registry did not, before it is
+        // stored.
+        let rewrite = matches!(object, Object::Referrers(_));
         let (key, class, upstream, expected_digest) = match object {
             Object::Tag(tag) => {
                 // containers/image (podman, skopeo) sends one `Accept` field per type: all count.
@@ -259,7 +263,7 @@ impl Oci {
                 )
             }
             Object::Referrers(digest) => {
-                let query = query_param(request.query.as_deref(), "artifactType")
+                let query = referrers::filter(request.query.as_deref())?
                     .map_or_else(String::new, |kind| {
                         format!("?artifactType={}", token::encode(&kind))
                     });
@@ -282,7 +286,7 @@ impl Oci {
             class,
             upstreams: vec![upstream],
             expected_digest,
-            rewrite: false,
+            rewrite,
             group,
             fresh_after: Vec::new(),
             stats_type,
@@ -396,6 +400,24 @@ impl cachedaddy_api::Protocol for Oci {
             }
             _ => Err(Error::NotFound),
         }
+    }
+
+    /// A referrers list (the only document a plan rewrites): see [`referrers::rewrite`].
+    fn rewrite(&self, request: &Request, document: Document) -> Result<Document> {
+        match path::parse(&request.path)? {
+            Some(Target::Object {
+                object: Object::Referrers(_),
+                ..
+            }) => referrers::rewrite(request, document),
+            _ => Err(Error::Invalid(
+                "only a referrers list is rewritten".to_owned(),
+            )),
+        }
+    }
+
+    /// `OCI-Filters-Applied`, which says whether a referrers list was filtered.
+    fn stored_fields(&self) -> &'static [&'static str] {
+        &[referrers::FILTERS_FIELD]
     }
 
     fn negative_ttl(&self) -> Duration {

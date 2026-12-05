@@ -26,6 +26,8 @@ use hyper_util::rt::TokioIo;
 use sha2::{Digest as _, Sha256};
 use tokio::net::{TcpListener, TcpStream};
 
+mod referrers;
+
 // ---------------------------------------------------------------------------------------------
 // The fake registry.
 
@@ -61,6 +63,28 @@ fn index(version: u32) -> String {
     )
 }
 
+const NOTARY: &str = "application/vnd.cncf.notary.signature";
+const BUNDLE: &str = "application/vnd.dev.sigstore.bundle.v0.3+json";
+
+/// A referrers list in Docker Hub's shape, never filtered: a signature and, once `signed`, an
+/// attestation bundle too.
+fn referrers(signed: bool) -> String {
+    let descriptor = |kind: &str, n: u8| {
+        format!(
+            r#"{{"mediaType":"{MANIFEST_TYPE}","size":881,"digest":"sha256:{}","annotations":{{"org.opencontainers.image.created":"2026-11-29T12:08:22Z"}},"artifactType":"{kind}"}}"#,
+            format!("{n:02x}").repeat(32)
+        )
+    };
+    let mut manifests = vec![descriptor(NOTARY, 1)];
+    if signed {
+        manifests.push(descriptor(BUNDLE, 2));
+    }
+    format!(
+        r#"{{"schemaVersion":2,"mediaType":"{INDEX_TYPE}","manifests":[{}]}}"#,
+        manifests.join(",")
+    )
+}
+
 #[derive(Debug, Default)]
 struct Upstream {
     port: Mutex<u16>,
@@ -68,6 +92,10 @@ struct Upstream {
     seen: Mutex<Vec<(Method, String, HeaderMap)>>,
     /// When set, the tag `3.20` names a new index.
     moved: AtomicBool,
+    /// When set, the referrers list has a second entry.
+    signed: AtomicBool,
+    /// When set, the referrers API answers 500.
+    failing: AtomicBool,
 }
 
 impl Upstream {
@@ -208,8 +236,14 @@ fn answer(state: &Upstream, request: &http::Request<Incoming>) -> http::Response
     };
     let (name, object) = match rest.rsplit_once("/manifests/") {
         Some((name, reference)) => (name.to_owned(), ("manifests", reference.to_owned())),
-        None => match rest.rsplit_once("/blobs/") {
-            Some((name, digest)) => (name.to_owned(), ("blobs", digest.to_owned())),
+        None => match rest
+            .rsplit_once("/blobs/")
+            .map(|(name, digest)| (name, ("blobs", digest)))
+            .or_else(|| {
+                rest.rsplit_once("/referrers/")
+                    .map(|(name, digest)| (name, ("referrers", digest)))
+            }) {
+            Some((name, (kind, reference))) => (name.to_owned(), (kind, reference.to_owned())),
             None => return reply(404, &[], ""),
         },
     };
@@ -253,6 +287,23 @@ fn answer(state: &Upstream, request: &http::Request<Incoming>) -> http::Response
         ("manifests", reference) if reference == sha256(manifest.as_bytes()) => {
             manifest_reply(MANIFEST_TYPE, &manifest, head)
         }
+        // `legacy/app`'s registry has no referrers API (ghcr.io's answer): its referrers are
+        // under the tag schema's tag; `broken/app`'s answers a manifest where a list belongs.
+        ("manifests", reference) if name == "legacy/app" && reference.starts_with("sha256-") => {
+            manifest_reply(INDEX_TYPE, &referrers(false), head)
+        }
+        ("referrers", _) if name == "legacy/app" => reply(
+            404,
+            &[("content-type", "application/json")],
+            r#"{"errors":[{"code":"MANIFEST_UNKNOWN","message":"manifest unknown"}]}"#,
+        ),
+        ("referrers", _) if name == "broken/app" => manifest_reply(MANIFEST_TYPE, &manifest, head),
+        ("referrers", _) if state.failing.load(Ordering::SeqCst) => reply(500, &[], ""),
+        ("referrers", _) => reply(
+            200,
+            &[("content-type", INDEX_TYPE)],
+            referrers(state.signed.load(Ordering::SeqCst)),
+        ),
         ("blobs", digest) => reply(
             307,
             &[("location", &format!("http://localhost:{port}/cdn/{digest}"))],
@@ -333,6 +384,7 @@ impl Cache {
             type = "oci"
             hosts = ["registry.test"]
             ttl = "{ttl}"
+            list_ttl = "{ttl}"
             # The fake CDN is on loopback, which a redirect reaches only when allowed; it is
             # named as the registry's own storage host, as a well-known registry's are by default.
             fetch = {{ connect_timeout = "2s", response_timeout = "5s", redirect_private = ["127.0.0.0/8", "::1"] }}
