@@ -16,23 +16,29 @@
 //! | `/vulnerabilities/<scheme>/<authority><path>.json` | the vulnerability index | mutable, `metadata_ttl`, rewritten |
 //! | `/data/<scheme>/<authority><path>.json` | a vulnerability file, the repository signatures | mutable, `metadata_ttl` |
 //! | `/publish[/...]` | push, delete and relist | refused, 405 |
+//! | `/registration-of/<id>` | a package's registration index, for a minimum release age | as the hive's index, planned from the service index |
 //!
 //! Everything else is 404, any method but `GET` and `HEAD` 405. Every link carries the upstream
 //! URL it stands for, so a request is mapped back to it with no lookup: the protocol does no
 //! I/O. Only the service index's own host and `resource_hosts` are fetched from; a resource
 //! anywhere else is left pointing there.
+//!
+//! With a minimum release age, a version list and a registration index or page are served
+//! without the versions still held (dated by their registration leaves' `published`), and a held
+//! version's package, manifest and README are 404; a denied version's are 403 (see `aged`).
 
+mod aged;
 mod config;
 mod describe;
 mod json;
 mod url;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use cachedaddy_api::{
-    Algorithm, BoxFuture, CacheKey, Checksum, Class, Document, Error, Headers, Method, Plan,
-    Request, Result, UpstreamRequest,
+    Aged, Algorithm, BoxFuture, CacheKey, Checksum, Class, Document, Error, Headers, Method, Plan,
+    Releases, Request, Result, Sourced, UpstreamRequest,
 };
 use serde::Deserialize;
 
@@ -139,9 +145,9 @@ enum Flat {
     /// `<id>/index.json`.
     Versions { id: String },
     /// `<id>/<version>/<id>.<version>.nupkg`.
-    Package { id: String },
+    Package { id: String, version: String },
     /// `<id>/<version>/<id>.nuspec` or `<id>/<version>/readme`.
-    File { id: String },
+    File { id: String, version: String },
 }
 
 impl Flat {
@@ -161,11 +167,17 @@ impl Flat {
             return Some(Self::Versions { id: id.to_owned() });
         }
         let (id, version) = (last(3)?, id);
-        let owned = id.to_owned();
+        let (owned, version_owned) = (id.to_owned(), version.to_owned());
         if file == format!("{id}.{version}.nupkg") {
-            Some(Self::Package { id: owned })
+            Some(Self::Package {
+                id: owned,
+                version: version_owned,
+            })
         } else if file == format!("{id}.nuspec") || file == "readme" {
-            Some(Self::File { id: owned })
+            Some(Self::File {
+                id: owned,
+                version: version_owned,
+            })
         } else {
             None
         }
@@ -420,6 +432,9 @@ impl cachedaddy_api::Protocol for Nuget {
         if !matches!(request.method, Method::Get | Method::Head) {
             return Err(read_only());
         }
+        if let Some(plan) = Self::plan_registration_of(request) {
+            return plan;
+        }
         let metadata = Class::Mutable {
             ttl: self.config.metadata_ttl.0,
         };
@@ -446,7 +461,7 @@ impl cachedaddy_api::Protocol for Nuget {
         match link.kind {
             Kind::Flat => match Flat::parse(&link.url.path).ok_or(Error::NotFound)? {
                 Flat::Versions { id } => Ok(Self::plan(key, metadata, url, false, Some(id))),
-                Flat::Package { id } | Flat::File { id } => {
+                Flat::Package { id, .. } | Flat::File { id, .. } => {
                     Ok(Self::plan(key, Class::Immutable, url, false, Some(id)))
                 }
             },
@@ -463,6 +478,8 @@ impl cachedaddy_api::Protocol for Nuget {
         let base = request.base_url.as_str();
         let body = if request.path == SERVICE_INDEX {
             self.rewrite_service_index(base, &document.body)?
+        } else if request.path.starts_with(aged::REGISTRATION_OF) {
+            self.rewrite_registration(base, &document.body)?
         } else {
             match self.parse_link(&request.path, None).map(|link| link.kind) {
                 Some(Kind::Registration) => self.rewrite_registration(base, &document.body)?,
@@ -522,6 +539,56 @@ impl cachedaddy_api::Protocol for Nuget {
     /// The JSON documents, all mutable; never a package, nor its manifest.
     fn compressible(&self, plan: &Plan) -> bool {
         matches!(plan.class, Class::Mutable { .. })
+    }
+
+    /// `/registration-of/<id>` is planned from the service index, which names the hive.
+    fn dependency(&self, request: &Request) -> Result<String> {
+        Self::registration_dependency(request)
+    }
+
+    fn resolve(&self, request: &Request, dependency: Document) -> Result<Plan> {
+        self.resolve_registration(request, &dependency)
+    }
+
+    /// A version list and a registration index or page are listings of one package's versions;
+    /// a package, its manifest and its README are artefacts of one version, dated by the version
+    /// list beside them.
+    fn aged(&self, request: &Request, _plan: &Plan) -> Option<Aged> {
+        if !matches!(request.method, Method::Get | Method::Head) {
+            return None;
+        }
+        self.aged_request(request)
+    }
+
+    fn release_times(
+        &self,
+        request: &Request,
+        document: &Document,
+        sources: &[Sourced],
+        _cutoff: SystemTime,
+    ) -> Result<Releases> {
+        self.times(request, document, sources)
+    }
+
+    fn withhold(
+        &self,
+        request: &Request,
+        document: Document,
+        _sources: &[Sourced],
+        held: &[String],
+    ) -> Result<Document> {
+        self.without(request, document, held)
+    }
+
+    /// Package IDs are compared without case, and the flat container writes them lowercase.
+    fn package_name(&self, name: &str) -> String {
+        name.trim().to_ascii_lowercase()
+    }
+
+    /// A version in `NuGet`'s normal form, as the flat container writes it: `1.0` and
+    /// `1.0.0.0` are `1.0.0`, without case or build metadata.
+    fn version_name(&self, version: &str) -> String {
+        aged::normalize(version)
     }
 }
 

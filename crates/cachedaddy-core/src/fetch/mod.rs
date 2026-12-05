@@ -19,6 +19,7 @@
 
 mod aged;
 mod answers;
+mod append;
 mod cache_control;
 mod checksums;
 mod coded;

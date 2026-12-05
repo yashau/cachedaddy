@@ -99,6 +99,8 @@ impl Registry {
         registry.protocol.add(cachedaddy_proto_apk::Factory);
         #[cfg(feature = "proto-apt")]
         registry.protocol.add(cachedaddy_proto_apt::Factory);
+        #[cfg(feature = "proto-arch")]
+        registry.protocol.add(cachedaddy_proto_arch::Factory);
         #[cfg(feature = "proto-composer")]
         registry.protocol.add(cachedaddy_proto_composer::Factory);
         #[cfg(feature = "proto-conda")]
@@ -109,6 +111,8 @@ impl Registry {
         registry.protocol.add(cachedaddy_proto_crates::Factory);
         #[cfg(feature = "proto-cran")]
         registry.protocol.add(cachedaddy_proto_cran::Factory);
+        #[cfg(feature = "proto-freebsd")]
+        registry.protocol.add(cachedaddy_proto_freebsd::Factory);
         #[cfg(feature = "proto-git")]
         registry.protocol.add(cachedaddy_proto_git::Factory);
         #[cfg(feature = "proto-go")]

@@ -1,0 +1,32 @@
+# Julia's package servers on one node, under a path prefix of a shared name; filesystem blobs,
+# redb metadata. `cachedaddy check-config --config docs/examples/julia.toml` prints it resolved,
+# the preset expanded. The reference is the docs, "Julia".
+#
+# Clients:
+#   JULIA_PKG_SERVER=https://cache.example.org/julia   (Pkg: registries, packages, artifacts)
+# Pkg asks /registries for the current tree hash of each registry, then fetches each registry,
+# package and artifact tarball by its tree hash, and checks the tree hash itself.
+
+[[listener]]
+address = "[::]:443"
+tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
+
+# pkg.julialang.org: /registries fresh for a minute, every tarball kept (content-addressed by
+# its git tree hash). The upstream sends the cache to its nearest regional server
+# (*.pkg.julialang.org) and that on to storage.julialang.net; the preset follows both. A key set
+# beside the preset replaces its value: `upstream` for a package server of your own, `ttl` for
+# the registry list.
+[[cache]]
+name = "julia"
+type = "http"
+hosts = ["cache.example.org"]
+path_prefix = "/julia"
+preset = "julia"
+
+[blob]
+type = "fs"
+path = "/var/lib/cachedaddy/blobs"
+
+[metadata]
+type = "redb"
+path = "/var/lib/cachedaddy/metadata.redb"
