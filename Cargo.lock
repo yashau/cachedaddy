@@ -394,6 +394,7 @@ dependencies = [
  "cachedaddy-proto-composer",
  "cachedaddy-proto-conda",
  "cachedaddy-proto-cpan",
+ "cachedaddy-proto-cran",
  "cachedaddy-proto-crates",
  "cachedaddy-proto-git",
  "cachedaddy-proto-go",
@@ -789,6 +790,7 @@ dependencies = [
  "cachedaddy-proto-composer",
  "cachedaddy-proto-conda",
  "cachedaddy-proto-cpan",
+ "cachedaddy-proto-cran",
  "cachedaddy-proto-crates",
  "cachedaddy-proto-git",
  "cachedaddy-proto-go",
@@ -932,6 +934,16 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-proto-cpan"
+version = "0.0.0-dev"
+dependencies = [
+ "cachedaddy-api",
+ "cachedaddy-mirror",
+ "serde",
+ "toml",
+]
+
+[[package]]
+name = "cachedaddy-proto-cran"
 version = "0.0.0-dev"
 dependencies = [
  "cachedaddy-api",

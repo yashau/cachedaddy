@@ -159,6 +159,24 @@ async fn an_unreachable_upstream_fails_over_to_the_next() {
     h.stop().await;
 }
 
+#[tokio::test]
+async fn a_missing_object_moves_on_to_the_next_upstream_where_the_protocol_says_so() {
+    let h = Harness::new().await;
+    let reply = h.get("/u/hello").await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    assert_eq!(reply.text(), "hello world");
+    assert_eq!(h.upstream.count("/missing"), 1);
+    let reply = h.get("/un/hello").await;
+    assert_eq!(reply.status, 404, "{reply:?}");
+    assert_eq!(h.upstream.count("/missing"), 2);
+    assert_eq!(
+        h.upstream.count("/hello"),
+        1,
+        "only `u` asked the next upstream"
+    );
+    h.stop().await;
+}
+
 /// The unreachable upstream keeps its port while the harness lives: another test's upstream
 /// handed it would answer in its place, turning a dependent request's 502 into a 200.
 #[tokio::test]

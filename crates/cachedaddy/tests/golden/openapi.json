@@ -797,6 +797,254 @@
         ]
       }
     },
+    "/cran/src/contrib/Archive/{name}/{file}": {
+      "get": {
+        "operationId": "cran-2-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "file",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A superseded source package, kept once fetched",
+        "tags": [
+          "cran"
+        ]
+      },
+      "head": {
+        "operationId": "cran-2-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "file",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A superseded source package, kept once fetched",
+        "tags": [
+          "cran"
+        ]
+      }
+    },
+    "/cran/src/contrib/{file}": {
+      "get": {
+        "operationId": "cran-1-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "file",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A source package, `<name>_<version>.tar.gz`, kept once fetched; asked of the archive when it has moved there",
+        "tags": [
+          "cran"
+        ]
+      },
+      "head": {
+        "operationId": "cran-1-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "file",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A source package, `<name>_<version>.tar.gz`, kept once fetched; asked of the archive when it has moved there",
+        "tags": [
+          "cran"
+        ]
+      }
+    },
+    "/cran/{binary}": {
+      "get": {
+        "operationId": "cran-3-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "binary",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A binary package (`bin/.../contrib/<R version>/<name>_<version>.zip` or `.tgz`, several segments)",
+        "tags": [
+          "cran"
+        ]
+      },
+      "head": {
+        "operationId": "cran-3-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "binary",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A binary package (`bin/.../contrib/<R version>/<name>_<version>.zip` or `.tgz`, several segments)",
+        "tags": [
+          "cran"
+        ]
+      }
+    },
+    "/cran/{directory}/PACKAGES.rds": {
+      "get": {
+        "operationId": "cran-0-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "directory",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A package directory's index (also `PACKAGES.gz` and `PACKAGES`); `{directory}` is `src/contrib` or `bin/<os>/.../contrib/<R version>`",
+        "tags": [
+          "cran"
+        ]
+      },
+      "head": {
+        "operationId": "cran-0-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "directory",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A package directory's index (also `PACKAGES.gz` and `PACKAGES`); `{directory}` is `src/contrib` or `bin/<os>/.../contrib/<R version>`",
+        "tags": [
+          "cran"
+        ]
+      }
+    },
     "/github-releases/{part}/{part2}/releases/download/{path3}": {
       "get": {
         "operationId": "github-releases-0-get",
@@ -5746,6 +5994,14 @@
         "url": "https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/cpan.mdx"
       },
       "name": "cpan"
+    },
+    {
+      "description": "The CRAN repository mirror (R packages) cache at `https://cache.example.org/cran/`. No credentials needed.",
+      "externalDocs": {
+        "description": "CRAN repository mirror (R packages): layout, freshness and every client's settings",
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/cran.mdx"
+      },
+      "name": "cran"
     },
     {
       "description": "The git server mirror (read-only, with Git LFS) cache at `https://cache.example.org/github/`. No credentials needed.",

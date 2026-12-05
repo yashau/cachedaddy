@@ -108,6 +108,17 @@ impl Protocol for Proto {
                 plan.upstreams
                     .insert(0, upstream(format!("{}/{rest}", self.dead)));
             }
+            // `u` and `un`: first an upstream that answers 404, then the object's; `u`'s 404
+            // moves on to it ([`Proto::missing_tries_next`]), `un`'s stands.
+            "u" | "un" => {
+                plan.upstreams
+                    .insert(0, upstream(format!("{}/missing", self.upstream)));
+                if kind == "u" {
+                    for upstream in &mut plan.upstreams {
+                        upstream.headers.append("x-kind", kind);
+                    }
+                }
+            }
             // `x/<path>`: planned from the document at `/<path>`, which names the object's path.
             "x" => {
                 plan.class = Class::Dependent;
@@ -303,6 +314,10 @@ impl Protocol for Proto {
 
     fn redirect_fields(&self, _upstream: &UpstreamRequest) -> &'static [&'static str] {
         &["x-sum-sha1"]
+    }
+
+    fn missing_tries_next(&self, upstream: &UpstreamRequest) -> bool {
+        upstream.headers.get("x-kind") == Some("u")
     }
 
     fn redirect_keeps_post(&self, upstream: &UpstreamRequest) -> bool {
