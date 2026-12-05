@@ -303,6 +303,7 @@ fn caches(up: SocketAddr) -> String {
         type = "pypi"
         hosts = ["pypi.test"]
         upstream = "http://{up}/pypi/simple"
+        legacy_files = ["project", "flat"]
 
         [[cache]]
         name = "crates"
@@ -538,6 +539,30 @@ async fn pypi_leaves_new_files_out_of_both_serialisations_and_refuses_them() {
             .status,
         404
     );
+    assert_eq!(cache.upstream.count("/pypi/files/demo-1.1.tar.gz"), 0);
+    cache.stop().await;
+}
+
+#[tokio::test]
+async fn pypi_refuses_new_files_at_old_proxy_urls_too() {
+    let cache = Cache::start("enforce").await;
+    for target in ["/simple/demo/demo-1.0.tar.gz", "/simple/demo-1.0.tar.gz"] {
+        let reply = cache.get("pypi.test", target, &[]).await;
+        assert_eq!(
+            (reply.status, reply.text().as_str()),
+            (200, "old sdist"),
+            "{target}"
+        );
+    }
+    for target in ["/simple/demo/demo-1.1.tar.gz", "/simple/demo-1.1.tar.gz"] {
+        let reply = cache.get("pypi.test", target, &[]).await;
+        assert_eq!(reply.status, 404, "{target}: {}", reply.text());
+        assert!(
+            reply.text().contains("min_age"),
+            "{target}: {}",
+            reply.text()
+        );
+    }
     assert_eq!(cache.upstream.count("/pypi/files/demo-1.1.tar.gz"), 0);
     cache.stop().await;
 }

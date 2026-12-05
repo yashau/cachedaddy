@@ -14,13 +14,16 @@ tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
 # pypi.org: project pages fresh for 10 minutes, files from files.pythonhosted.org, the project
 # list fresh for a day. Besides `/simple`, it serves the same index at `/index`, the path a proxy
 # it replaces used, so the URLs that uv.lock, pip.conf and requirements files recorded still
-# work; a project page is one entry and one fetch whichever path asks.
+# work; a project page is one entry and one fetch whichever path asks. That proxy served files at
+# /index/<project>/<filename>, which uv.lock files recorded too: `legacy_files` answers those, each
+# from the same entry as the file's own cache URL.
 [[cache]]
 name = "pypi"
 type = "pypi"
 hosts = ["cache.example.org"]
 path_prefix = "/pypi"
 index_paths = ["/simple", "/index"]
+legacy_files = ["project"]
 max_size = "200GiB"
 
 # The PyTorch indexes. download.pytorch.org serves one simple index per variant below

@@ -127,8 +127,10 @@ impl Protocol for Proto {
             }
             // `x/<path>`: planned from the document at `/<path>`, which names the object's path.
             // `xs/<path>`: planned from the digest of the document at `/<path>`, keyed by it (as
-            // a detached signature is), its upstream `/hello`.
-            "x" | "xs" => {
+            // a detached signature is), its upstream `/hello`. `xf/<path>`: as `x`, with
+            // `/h/pointer/i/hello` the fallback document. `xp/<path>`: served as the path the
+            // document at `/<path>` names.
+            "x" | "xs" | "xf" | "xp" => {
                 plan.class = Class::Dependent;
                 plan.upstreams.clear();
             }
@@ -176,8 +178,33 @@ impl Protocol for Proto {
             .path
             .strip_prefix("/x/")
             .or_else(|| request.path.strip_prefix("/xs/"))
+            .or_else(|| request.path.strip_prefix("/xf/"))
+            .or_else(|| request.path.strip_prefix("/xp/"))
             .ok_or(Error::NotFound)?;
         Ok(format!("/{rest}"))
+    }
+
+    fn fallback_dependency(&self, request: &Request) -> Option<String> {
+        request
+            .path
+            .starts_with("/xf/")
+            .then(|| "/h/pointer/i/hello".to_owned())
+    }
+
+    fn resolves_to_path(&self, request: &Request) -> bool {
+        request.path.starts_with("/xp/")
+    }
+
+    /// The document is the path served; anything else that is not a path names nothing.
+    fn resolve_path(&self, _request: &Request, dependency: Document) -> Result<String> {
+        let text = String::from_utf8_lossy(&dependency.body)
+            .trim_end()
+            .to_owned();
+        if text.starts_with('/') {
+            Ok(text)
+        } else {
+            Err(Error::NotFound)
+        }
     }
 
     /// The document is the object's path; `unreadable` cannot be read, anything else that is

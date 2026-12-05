@@ -2,7 +2,7 @@
 //! an allowlist of path patterns (404 outside it), a class per pattern, and named presets for
 //! well-known upstreams (codeload, mise's version lists, GitHub release downloads, the GitHub
 //! API's release listings, Homebrew's JSON API, the Go vulnerability database, Julia's package
-//! servers).
+//! servers, Playwright's browser builds).
 //!
 //! It maps a request to a [`Plan`]: the key is the request's normal path (plus its query, if the
 //! cache keys queries), the upstreams are each base URL with that path appended, the class comes

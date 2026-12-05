@@ -25,6 +25,15 @@
 #             /index/ equal to /simple/'s; `pip install --index-url <cache>/pypi/index/` of
 #             E2E_PYPI_PATHS_SET, then `uv pip install` of it through /simple/, which must fetch
 #             nothing upstream. Pins its own python and uv, so it needs no `client`.
+#   legacy    lockfiles in another proxy's file layout (legacy_files), both shapes: `project`
+#             (/pypi/index/<project>/<filename>, E2E_PYPI_LEGACY_SET from pypi.org) and `flat`
+#             (/pytorch-cpu/whl/cpu/<filename>, E2E_PYPI_LEGACY_FLAT_SET from the PyTorch CPU
+#             index, plus E2E_PYPI_LEGACY_LOCAL, a `+cpu` wheel, for pip). Each is locked with uv
+#             through the cache under the old index path and its file URLs rewritten to the old
+#             layout (pypi-legacy-lock.py), then, each on an empty store, `uv sync --locked` and
+#             `pip install --require-hashes` of `name @ <old url>` lines, cold then warm: the
+#             warm run fetches nothing upstream, and the old URLs are what the clients asked for.
+#             Pins its own python and uv, so it needs no `client`.
 #   stop      stops the unit and uninstalls it: data, configuration, binary, user.
 # Needs sudo on the server, mise and pipx on the client. Usage: pypi.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
@@ -54,6 +63,11 @@ TORCH=${E2E_PYPI_TORCH:-torch==2.9.1+cpu}
 PARALLEL=${E2E_PYPI_PARALLEL:-16}
 # What `index-paths` installs through both index paths (small wheels, about 1 MB).
 PATHS_SET=${E2E_PYPI_PATHS_SET:-requests==2.32.5}
+# What `legacy` locks in each old layout (small wheels: about 1 MB and 0.1 MB), and the
+# local-version wheel pip installs by its old flat URL (about 1.7 MB, its `+` quoted as `%2B`).
+LEGACY_SET=${E2E_PYPI_LEGACY_SET:-requests==2.32.5}
+LEGACY_FLAT_SET=${E2E_PYPI_LEGACY_FLAT_SET:-filelock==4.2.4 typing-extensions==4.16.0}
+LEGACY_LOCAL=${E2E_PYPI_LEGACY_LOCAL:-torchvision-0.29.1%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl}
 DATA=/var/lib/$E2E_UNIT
 
 upstream_fetches() { # <cache>: upstream requests so far
@@ -113,6 +127,7 @@ type = "pypi"
 hosts = ["$host"]
 path_prefix = "/pypi"
 index_paths = ["/simple", "/index"]
+legacy_files = ["project"]
 
 [[cache]]
 name = "pypi-b"
@@ -126,7 +141,9 @@ type = "pypi"
 hosts = ["$host"]
 path_prefix = "/pytorch-cpu"
 upstream = "https://download.pytorch.org/whl/cpu/"
-file_hosts = ["download-r2.pytorch.org"]
+file_hosts = ["download-r2.pytorch.org", "files.pythonhosted.org"]
+index_paths = ["/simple", "/whl/cpu"]
+legacy_files = ["flat"]
 
 [blob]
 type = "fs"
@@ -477,6 +494,123 @@ EOF
     check "$ok" "pypi: uv pip install through /simple/ after pip through /index/"
     [ "$((second - first))" -gt 0 ] && [ "$((third - second))" = 0 ]
     check $? "pypi: the second path's install fetched nothing upstream ($((third - second)))"
+    ;;
+
+  legacy)
+    for shape in project flat; do
+      if [ "$shape" = project ]; then
+        cache=pypi prefix=/pypi/index set=$LEGACY_SET local=
+      else
+        cache=pytorch-cpu prefix=/pytorch-cpu/whl/cpu set=$LEGACY_FLAT_SET local=$LEGACY_LOCAL
+      fi
+      # The lock a proxy with the old layout would have left: locked through the cache under the
+      # old index path, its file URLs rewritten to the old layout.
+      on_client "$DIR-legacy-$shape" "$BASE$prefix" "$PYTHON" "$UV" "$set" "$shape" "$local" \
+        "$(cat "$E2E_DIR/pypi-legacy-lock.py")" <<'EOF'
+set -euo pipefail
+base=$HOME/$1 index=$2 python=$3 uv=$4 set=$5 shape=$6 local=$7 rewriter=$8
+mkdir -p "$base"
+cd "$base"
+printf '[tools]\npython = "%s"\nuv = "%s"\n' "$python" "$uv" >mise.toml
+mise trust -q mise.toml
+mise install -q >/dev/null
+printf '%s\n' "$rewriter" >legacy-lock.py
+deps=
+for requirement in $set; do deps="$deps\"$requirement\", "; done
+if [ -d proj ]; then rm -r -- proj; fi
+mkdir proj
+cat >proj/pyproject.toml <<TOML
+[project]
+name = "e2e-legacy"
+version = "0"
+requires-python = ">=3.12"
+dependencies = [${deps%, }]
+
+[tool.uv]
+package = false
+
+[[tool.uv.index]]
+name = "old"
+url = "$index"
+default = true
+TOML
+(cd proj && UV_NO_CACHE=1 mise exec -- uv lock -q --python "$(mise which python)")
+mise exec -- python -I legacy-lock.py "$shape" "$index" proj/uv.lock requirements.txt
+if [ -n "$local" ]; then
+  project=${local%%-*}
+  sha=$(curl -fsS -H 'Accept: text/html' "$index/$project/" | grep -o "$local#sha256=[0-9a-f]*" |
+    sed -n '1s/.*=//p')
+  [ -n "$sha" ] || { echo "  $local is not on $index/$project/"; exit 1; }
+  echo "$project @ $index/$local --hash=sha256:$sha" >>requirements.txt
+fi
+# The first wheel and its PEP 658 metadata by their old URLs, against the page's digests (an
+# index with a JSON page: pypi.org's).
+if [ "$shape" = project ]; then
+  read -r project _ url _ < <(grep '\.whl ' requirements.txt | sed -n 1p)
+  filename=${url##*/}
+  file=$(curl -fsS -H 'Accept: application/vnd.pypi.simple.v1+json' "$index/$project/" |
+    jq -c --arg f "$(printf '%b' "${filename//%/\\x}")" '.files[] | select(.filename == $f)')
+  for suffix in '' .metadata; do
+    if [ -z "$suffix" ]; then want=$(jq -r .hashes.sha256 <<<"$file")
+    else want=$(jq -r '."core-metadata" | if type == "object" then .sha256 else empty end' <<<"$file"); fi
+    [ -n "$want" ] || { echo "  $filename$suffix: the page publishes no digest"; continue; }
+    got=$(curl -fsS "$url$suffix" | sha256sum | cut -d' ' -f1)
+    [ "$got" = "$want" ] || { echo "  $url$suffix: sha256 $got, page says $want"; exit 1; }
+    echo "  $filename$suffix by its old url: sha256 as the page publishes"
+  done
+fi
+echo "  uv.lock, as the old proxy left it:"
+grep -o 'url = "[^"]*"' proj/uv.lock | grep -v registry | sed -n '1,3s/^/    /p'
+echo "  requirements.txt:"
+cut -d' ' -f1-3 requirements.txt | sed 's/^/    /'
+EOF
+      check $? "pypi: a $shape-shape uv.lock and requirements file written in the old layout"
+      for tool in uv pip; do
+        fresh_store
+        for run in cold warm; do
+          before=$(upstream_fetches "$cache")
+          # The journal's window starts on a whole second: the last run's lines stay out of it.
+          sleep 1
+          since=$(server_now)
+          on_client "$DIR-legacy-$shape" "$tool" "$HOST" <<'EOF'
+set -euo pipefail
+base=$HOME/$1 tool=$2 host=$3
+cd "$base"
+venv=$base/venv-$tool
+if [ -d "$venv" ]; then rm -r -- "$venv"; fi
+mise exec -- uv venv -q "$venv" --python "$(mise which python)"
+start=$(date +%s.%N)
+if [ "$tool" = uv ]; then
+  (cd proj && UV_NO_CACHE=1 UV_PROJECT_ENVIRONMENT=$venv mise exec -- uv sync -q --locked \
+    --python "$venv/bin/python")
+else
+  mise exec -- uv pip install -q --python "$venv/bin/python" pip
+  PIP_TRUSTED_HOST=$host "$venv/bin/python" -m pip install -q --no-cache-dir \
+    --disable-pip-version-check --no-deps --require-hashes -r requirements.txt
+fi
+end=$(date +%s.%N)
+printf '  %s: %.1f s, installed: %s\n' "$tool" "$(echo "$end - $start" | bc)" \
+  "$(mise exec -- uv pip list -q --python "$venv/bin/python" | tail -n +3 | grep -v '^pip ' |
+    awk '{print $1 "==" $2}' | tr '\n' ' ')"
+rm -r -- "$venv"
+EOF
+          ok=$?
+          fetched=$(($(upstream_fetches "$cache") - before))
+          lines=$(access_since "$since" | jq -c --arg c "$cache" 'select(.cache == $c)')
+          old=$(jq -r --arg p "$prefix/" 'select((.path | startswith($p)) and (.path | endswith("/") | not)) | .path' <<<"$lines" | wc -l)
+          new=$(jq -r 'select(.path | contains("/files/")) | .path' <<<"$lines" | wc -l)
+          echo "  upstream requests $fetched; old file urls asked $old, the cache's own $new; by result:"
+          by_result <<<"$lines" | sed 's/^/    /'
+          check "$ok" "pypi: $tool with a $shape-shape lock, $run"
+          [ "$old" -gt 0 ] && [ "$new" = 0 ]
+          check $? "pypi: $tool $shape $run asked for the old file urls ($old), never the cache's own"
+          if [ "$run" = warm ]; then
+            [ "$fetched" = 0 ]
+            check $? "pypi: $tool $shape warm fetched nothing upstream ($fetched)"
+          fi
+        done
+      done
+    done
     ;;
 
   stop)

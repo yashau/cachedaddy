@@ -55,11 +55,11 @@ timings), so a run can use other files or limits.
 
 [config.example.toml](config.example.toml) is the server's configuration: plain HTTP on `:80`,
 TLS on `:443` (a test CA and certificate made by `00-setup.sh`), `[limits] memory = "512MiB"`,
-the presets `github-releases` (with its `redirect_hosts`), `codeload` and `mise-versions`, and
-two caches written out: Playwright's builds (`cdn.playwright.dev`, whose Chrome for Testing
-builds redirect to `storage.googleapis.com` and whose `/dbazure/...` mirror redirects to
-`playwright.download.prss.microsoft.com`) and HashiCorp's releases under a path prefix, with a
-1-minute TTL on its index pages so freshness can be watched.
+the presets `github-releases`, `codeload`, `mise-versions` and `playwright` (whose Chrome for
+Testing builds redirect to `storage.googleapis.com` and whose `/dbazure/...` mirror redirects to
+`playwright.download.prss.microsoft.com`, hosts each preset names itself), and one cache written
+out: HashiCorp's releases under a path prefix, with a 1-minute TTL on its index pages so freshness
+can be watched.
 
 ## Running
 
@@ -89,7 +89,7 @@ upstreams low (the 64-client tests hit the cache, which makes one upstream fetch
 | Script | Test |
 |---|---|
 | `01-correctness.sh` | each cache: a real file directly, cold and warm through the cache; equal sha256; Content-Length, ETag, Content-Type, Accept-Ranges |
-| `02-clients.sh` | `mise install` with `MISE_URL_REPLACEMENTS`, `npx playwright install chromium` with `PLAYWRIGHT_DOWNLOAD_HOST`; the warm run must take nothing from upstream |
+| `02-clients.sh` | `mise install` with `MISE_URL_REPLACEMENTS`, `npx playwright install chromium` (or `E2E_PLAYWRIGHT_BROWSERS`, e.g. `chromium firefox webkit`; `E2E_PLAYWRIGHT_VERSION` and, for a release older than the client's OS, `E2E_PLAYWRIGHT_HOST_PLATFORM`) with `PLAYWRIGHT_DOWNLOAD_HOST`; the warm run must take nothing from upstream |
 | `03-coalesce.sh` | 64 clients on one cold file: one upstream fetch, identical bytes; half killed; all killed (the fetch still commits); the warm baseline |
 | `04-freshness.sh` | revalidation past the TTL (304 upstream), stale on error with the upstream blocked by an nftables rule on the server, a remembered 404 |
 | `05-ranges.sh` | single ranges, first and last byte, 416, several ranges; HEAD on a hit and a miss; a range of a file still arriving; `curl -C -` |
@@ -146,7 +146,7 @@ client; `E2E_PYPI_*` at its top change the port, the pinned python, uv and poetr
 requirement set and the large wheel (CPU torch, about 185 MB). About 1.5 GB from the internet:
 
 ```sh
-./pypi.sh setup client pages fresh pip fresh uv parallel clients stop
+./pypi.sh setup client pages fresh pip fresh uv parallel clients legacy stop
 ```
 
 `client` pins the tools and resolves the sets with hashes directly against pypi.org and the
@@ -158,6 +158,18 @@ cache serves its index at `/index` too (`index_paths`): `index-paths` checks a p
 under both, installs `E2E_PYPI_PATHS_SET` (requests, about 1 MB) with pip through `/index/`, then
 with uv through `/simple/`, which must fetch nothing upstream. It pins its own tools, so
 `./pypi.sh setup index-paths stop` runs alone.
+
+`legacy` checks `legacy_files`, a move from another proxy without locking again, in both shapes:
+`project` on the `pypi` cache (`/pypi/index/<project>/<filename>`, `E2E_PYPI_LEGACY_SET`) and
+`flat` on `pytorch-cpu` (`/pytorch-cpu/whl/cpu/<filename>`, `E2E_PYPI_LEGACY_FLAT_SET`, plus
+the `+cpu` wheel `E2E_PYPI_LEGACY_LOCAL` for pip; about 3 MB in all). For each, it locks the set
+with uv through the cache under the old index path and rewrites the lock's file URLs into the old
+layout with [pypi-legacy-lock.py](pypi-legacy-lock.py), which also writes a requirements file of
+`name @ <old url> --hash=...` lines; checks a wheel and its `.metadata` by their old URLs against
+the page's digests; then, each on an empty store, runs `uv sync --locked` and `pip install
+--no-deps --require-hashes` cold and warm. The warm runs must fetch nothing upstream, and the
+access log must show the old URLs asked for and never the cache's own. It pins its own tools:
+`./pypi.sh setup legacy stop` runs alone.
 
 ## The Maven caches
 
@@ -348,7 +360,7 @@ version and sha256, the project's requirements, the dist hosts and the parallel 
 0.2 GB from the internet (each resolution of the project is about 75 packages, 8 MB):
 
 ```sh
-./composer.sh setup client direct fresh install unreachable lockmove parallel revalidate extras stop
+./composer.sh setup client direct fresh install unreachable lockmove unversioned parallel revalidate extras stop
 ```
 
 - `direct` runs `composer update` for a project requiring laravel/framework, guzzle, monolog and
@@ -367,6 +379,12 @@ version and sha256, the project's requirements, the dist hosts and the parallel 
 - `lockmove` runs `composer update --lock` through the cache on the direct run's lock: every
   package must gain the cache's mirror and nothing else may change; then `composer install`
   from it must take every archive through the cache.
+- `unversioned` writes the direct run's lock with every package's dist mirror set to
+  `<cache>/dists/%package%/%reference%.%type%` (as a mirror whose template has no version leaves
+  a lock) and runs `composer install` from it with no repository configured, on an empty store
+  then warm: every archive must be asked for in that shape and answered 200 (the access log),
+  with no "trying the next URL" line and each sha256 equal to the direct run's; the warm run
+  fetches nothing upstream.
 - `parallel` runs 16 cold `composer update` at once, each with its own `COMPOSER_HOME` and
   cache, and counts the upstream fetches against the objects.
 - `revalidate` resolves twice with one `COMPOSER_HOME`: Composer asks every metadata file again

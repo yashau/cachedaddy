@@ -104,6 +104,26 @@ pub(crate) fn remove_anchors(page: &[u8], mut drop: impl FnMut(&str) -> bool) ->
     out
 }
 
+/// The decoded `href` of the page's first anchor that `wanted` accepts.
+pub(crate) fn find_href(page: &[u8], mut wanted: impl FnMut(&str) -> bool) -> Option<String> {
+    let mut found = None;
+    tags(page, |name, attributes, _| {
+        if name == "a"
+            && let Some(href) = attributes
+                .iter()
+                .find(|a| a.name == "href" && a.value.is_some())
+        {
+            let href = decode(&page[href.raw.0..href.raw.1]);
+            if wanted(&href) {
+                found = Some(href.into_owned());
+                return true;
+            }
+        }
+        false
+    });
+    found
+}
+
 /// The `href` of the page's first `<base>` that has one, decoded: what pip, uv and Poetry resolve
 /// every relative link against instead of the page's URL.
 pub(crate) fn base(page: &[u8]) -> Option<String> {

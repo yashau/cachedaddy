@@ -16,6 +16,7 @@ use tracing::field::Empty;
 use tracing::info_span;
 use tracing::{Instrument as _, debug};
 
+use super::dependent::Resolution;
 use super::flight::{Flight, Settled, State, Streaming};
 use super::hot::{Hot, ServedHead, hit_headers};
 use super::length;
@@ -64,8 +65,11 @@ impl Inner {
             }
         }
         let plan = if plan.class == Class::Dependent {
-            match Box::pin(self.resolve(&route, &request)).await? {
-                Ok(plan) => plan,
+            match Box::pin(self.resolve_any(&route, &request)).await? {
+                Ok(Resolution::Plan(plan)) => plan,
+                Ok(Resolution::Path(path)) => {
+                    return Box::pin(self.serve_as(route, request, path)).await;
+                }
                 Err(response) => return Ok(response),
             }
         } else {

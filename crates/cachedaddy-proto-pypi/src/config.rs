@@ -38,6 +38,17 @@ pub enum ProjectList {
     Refuse,
 }
 
+/// An old proxy's file URL shape that the cache also answers, below each of `index_paths`
+/// (`legacy_files`): a migration aid for lockfiles that recorded another proxy's file URLs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LegacyFiles {
+    /// `<index path>/<project>/<filename>`: the project named in the path.
+    Project,
+    /// `<index path>/<filename>`: the project read out of the filename.
+    Flat,
+}
+
 /// The settings as written: everything optional.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -49,6 +60,7 @@ struct Written {
     project_list: Option<ProjectList>,
     project_list_ttl: Option<HumanDuration>,
     negative_ttl: Option<HumanDuration>,
+    legacy_files: Option<Vec<LegacyFiles>>,
 }
 
 /// A `pypi` cache's settings, resolved. Reading the printed form back gives the same settings.
@@ -77,6 +89,11 @@ pub struct PypiConfig {
     /// How long an upstream 404 or 410 is remembered (default `1m`); the cache's
     /// `fetch.negative_ttl` overrides it.
     pub negative_ttl: HumanDuration,
+    /// The old file URL shapes answered below each index path, besides the cache's own `/files/`
+    /// URLs (default none): `project` (`<path>/<project>/<filename>`) and `flat`
+    /// (`<path>/<filename>`). Such a request is served the file of that name the project's page
+    /// links, as its `/files/` URL would be: the same entry, verified against the same digest.
+    pub legacy_files: Vec<LegacyFiles>,
 }
 
 impl PypiConfig {
@@ -199,6 +216,13 @@ impl TryFrom<Written> for PypiConfig {
             Some(paths) => index_paths(&paths)?,
             None => vec![DEFAULT_INDEX_PATH.to_owned()],
         };
+        let mut legacy_files = written.legacy_files.unwrap_or_default();
+        let listed = legacy_files.len();
+        legacy_files.sort_unstable();
+        legacy_files.dedup();
+        if legacy_files.len() != listed {
+            return Err("legacy_files: a shape is listed twice".to_owned());
+        }
         Ok(Self {
             upstream,
             file_hosts,
@@ -211,6 +235,7 @@ impl TryFrom<Written> for PypiConfig {
             negative_ttl: written
                 .negative_ttl
                 .unwrap_or(HumanDuration(DEFAULT_NEGATIVE_TTL)),
+            legacy_files,
         })
     }
 }
@@ -221,7 +246,7 @@ mod tests {
 
     use cachedaddy_api::HumanDuration;
 
-    use super::{ProjectList, PypiConfig};
+    use super::{LegacyFiles, ProjectList, PypiConfig};
 
     fn parse(text: &str) -> Result<PypiConfig, String> {
         toml::from_str(text).map_err(|e| e.to_string())
@@ -240,6 +265,7 @@ mod tests {
         );
         assert_eq!(config.negative_ttl, HumanDuration(Duration::from_mins(1)));
         assert_eq!(config.index_paths, ["/simple"]);
+        assert_eq!(config.legacy_files, []);
         assert_eq!(config, PypiConfig::default());
     }
 
@@ -284,6 +310,27 @@ mod tests {
     }
 
     #[test]
+    fn legacy_file_shapes_are_named_once_each() {
+        assert_eq!(
+            parse("legacy_files = ['flat', 'project']")
+                .unwrap()
+                .legacy_files,
+            [LegacyFiles::Project, LegacyFiles::Flat]
+        );
+        assert_eq!(
+            parse("legacy_files = ['flat']").unwrap().legacy_files,
+            [LegacyFiles::Flat]
+        );
+        let error = parse("legacy_files = ['project', 'project']").unwrap_err();
+        assert!(
+            error.contains("legacy_files: a shape is listed twice"),
+            "{error}"
+        );
+        assert!(parse("legacy_files = ['nested']").is_err());
+        assert!(parse("legacy_files = 'project'").is_err());
+    }
+
+    #[test]
     fn another_index_gets_no_file_hosts_unless_it_names_them() {
         let config = parse("upstream = 'https://download.pytorch.org/whl/cpu/'").unwrap();
         assert_eq!(config.upstream, "https://download.pytorch.org/whl/cpu");
@@ -325,7 +372,7 @@ mod tests {
     #[test]
     fn the_printed_form_reads_back_the_same() {
         let config = parse(
-            "upstream = 'https://pypi.nvidia.com'\nfile_hosts = ['a.example.org']\nindex_paths = ['/simple', '/index']\nttl = '5m'\nproject_list = 'refuse'\nproject_list_ttl = '2h'\nnegative_ttl = '30s'",
+            "upstream = 'https://pypi.nvidia.com'\nfile_hosts = ['a.example.org']\nindex_paths = ['/simple', '/index']\nttl = '5m'\nproject_list = 'refuse'\nproject_list_ttl = '2h'\nnegative_ttl = '30s'\nlegacy_files = ['project', 'flat']",
         )
         .unwrap();
         let printed = toml::to_string(&config).unwrap();

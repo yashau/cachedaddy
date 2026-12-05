@@ -19,6 +19,10 @@
 //!   the API, so no rate limit or token applies); an archive on one of `dist_hosts` is verified
 //!   against the metadata's `shasum`, when it gives one. Both are immutable. Any other archive,
 //!   or a reference the metadata does not have, is 404, and Composer goes on to the `dist.url`.
+//! - **Dist requests without a version** (`/dists/<vendor>/<name>/<reference>.<type>`, which a
+//!   lock written through a mirror with that template asks for) are served as the dist mirror
+//!   request for the version with that reference in `/p2/<vendor>/<name>.json`, else in
+//!   `~dev.json`: the same entry, verification, `min_age` and `deny`.
 //! - **Online endpoints** (search, the package list, providers, install notifications, the
 //!   security advisory API) are forwarded uncached to the API, or refused with `online =
 //!   "refuse"`. Any other write is 405, any other path 404, without asking upstream (R43).
@@ -40,7 +44,7 @@ use serde_json::{Map, Value, json};
 
 pub use config::{Base, ComposerConfig, DistHost, Online as OnlineMode};
 
-use path::{Mirror, Online, Target};
+use path::{Mirror, Online, Target, Unversioned};
 
 /// The factory, registered as `type = "composer"`.
 #[derive(Debug, Clone, Copy, Default)]
@@ -127,6 +131,24 @@ impl Composer {
             fresh_after: Vec::new(),
             stats_type: None,
         })
+    }
+
+    /// The dist mirror request `unversioned` is served as: the one for the version with its
+    /// reference in `metadata`.
+    fn versioned(unversioned: &Unversioned<'_>, metadata: &[u8]) -> Result<String> {
+        let dist = json::find(metadata, unversioned.package, unversioned.reference)
+            .map_err(|error| Error::Invalid(format!("the package metadata: {error}")))?
+            .ok_or(Error::NotFound)?;
+        if dist
+            .kind
+            .as_deref()
+            .is_some_and(|kind| kind != unversioned.kind)
+        {
+            return Err(Error::NotFound);
+        }
+        dist.version
+            .and_then(|version| unversioned.with_version(&version))
+            .ok_or(Error::NotFound)
     }
 
     /// Whether the online endpoints go upstream.
@@ -319,23 +341,50 @@ impl cachedaddy_api::Protocol for Composer {
             Target::Root => self.document("/packages.json", true, None),
             Target::Metadata { name } => self.document(&request.path, false, Some(name.to_owned())),
             Target::List => self.document(&request.path, false, None),
-            Target::Mirror(mirror) => Plan {
+            Target::Mirror(Mirror { package, .. })
+            | Target::Unversioned(Unversioned { package, .. }) => Plan {
                 key: CacheKey::new(request.path.as_str()),
                 class: Class::Dependent,
                 upstreams: Vec::new(),
                 expected_digest: None,
                 rewrite: false,
-                group: Some(mirror.package.to_owned()),
+                group: Some(package.to_owned()),
                 fresh_after: Vec::new(),
                 stats_type: None,
             },
         })
     }
 
-    /// A dist mirror request's package metadata: `~dev.json` for a dev version.
+    /// A dist mirror request's package metadata: `~dev.json` for a dev version. For one without
+    /// a version, the tagged releases first.
     fn dependency(&self, request: &Request) -> Result<String> {
         match path::target(&request.path)? {
             Target::Mirror(mirror) => Ok(mirror.metadata()),
+            Target::Unversioned(unversioned) => Ok(unversioned.metadata()),
+            _ => Err(Error::NotFound),
+        }
+    }
+
+    /// A dist request without a version whose reference no tagged release has: the dev
+    /// versions (branches), `~dev.json`.
+    fn fallback_dependency(&self, request: &Request) -> Option<String> {
+        match path::target(&request.path).ok()? {
+            Target::Unversioned(unversioned) => Some(unversioned.dev_metadata()),
+            _ => None,
+        }
+    }
+
+    fn resolves_to_path(&self, request: &Request) -> bool {
+        matches!(path::target(&request.path), Ok(Target::Unversioned(_)))
+    }
+
+    /// A dist request without a version, served as the dist mirror request for the version the
+    /// metadata gives its reference (its `version_normalized`, as Composer fills `%version%`),
+    /// so it is the same entry, verified and judged by `min_age` and `deny` as that one. A
+    /// reference no version has, or of another type, is 404, as for the mirror request.
+    fn resolve_path(&self, request: &Request, dependency: Document) -> Result<String> {
+        match path::target(&request.path)? {
+            Target::Unversioned(unversioned) => Self::versioned(&unversioned, &dependency.body),
             _ => Err(Error::NotFound),
         }
     }

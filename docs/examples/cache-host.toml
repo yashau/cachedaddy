@@ -413,10 +413,7 @@ name = "playwright"
 type = "http"
 hosts = ["playwright.cache.example.org"]
 listeners = ["https"]
-upstream = "https://cdn.playwright.dev"
-paths = ["/**"]
-class = "immutable"
-group = 2
+preset = "playwright"
 max_idle = "30d"
 
 # Node.js: mise's node.mirror_url (MISE_NODE_MIRROR_URL=https://nodejs.cache.example.org/dist/).

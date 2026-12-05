@@ -272,7 +272,7 @@ Expand a group for what is cached and the one client setting that points at it.
 | **Hugging Face Hub** | model, dataset and space files by commit (kept, verified by their LFS sha256), repository metadata and file listings (1 min); the Xet path turned off so downloads stay on the cache | `HF_ENDPOINT=https://cache.example.org/hf` |
 | **Sigstore TUF** | versioned metadata and hashed targets (kept), `timestamp.json` (1 min) | `cosign initialize --mirror https://cache.example.org/tuf` |
 | **Go vulnerability database** | the index (5 min) and each report (1 h), revalidated by `ETag`, gzipped files served as sent; the `go-vulndb` preset | `govulncheck -db https://cache.example.org/govulndb ./...`, or `GOVULNDB=...` for gopls |
-| **Generic HTTP** | any upstream, a path allowlist, freshness per pattern; presets for GitHub releases (assets verified by their release's digest), the GitHub API's release and tag listings, codeload, mise's version lists, Homebrew's JSON API, the Go vulnerability database and Julia's package servers | `MISE_URL_REPLACEMENTS`, `PLAYWRIGHT_DOWNLOAD_HOST`, ... |
+| **Generic HTTP** | any upstream, a path allowlist, freshness per pattern; presets for GitHub releases (assets verified by their release's digest), the GitHub API's release and tag listings, codeload, mise's version lists, Homebrew's JSON API, the Go vulnerability database, Julia's package servers and Playwright's browser builds | `MISE_URL_REPLACEMENTS`, `PLAYWRIGHT_DOWNLOAD_HOST`, ... |
 
 > [!NOTE]
 > Hugging Face repositories cloned over git and Git LFS go through the git cache; the Hub's
