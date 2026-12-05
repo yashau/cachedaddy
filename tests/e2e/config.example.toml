@@ -34,7 +34,6 @@ name = "github"
 type = "http"
 hosts = ["github.cache.example.test"]
 preset = "github-releases"
-fetch = { redirect_hosts = ["release-assets.githubusercontent.com", "objects.githubusercontent.com"] }
 
 [[cache]]
 name = "codeload"

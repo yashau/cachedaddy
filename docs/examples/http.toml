@@ -9,8 +9,8 @@ tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
 # GitHub release downloads. The tag's files are immutable, each verified against the digest its
 # release's JSON from api.github.com names (refetched once a revalidated JSON names another);
 # `latest` is revalidated every 10 minutes. github.com answers each with a redirect to
-# release-assets.githubusercontent.com (a signed URL that changes every time), which the cache
-# follows only to the hosts named here; the result is keyed by the client's URL, so it still hits.
+# release-assets.githubusercontent.com (a signed URL that changes every time), which the preset
+# follows without `fetch.redirect_hosts`; the result is keyed by the client's URL, so it still hits.
 # The token (a file holding `Bearer <token>`; a fine-grained token with no permissions) goes to
 # the API alone.
 # For mise: MISE_URL_REPLACEMENTS='{"regex:^https://github\\.com/([^/]+/[^/]+/releases/download/)":
@@ -21,8 +21,7 @@ type = "http"
 hosts = ["github.cache.example.org"]
 preset = "github-releases"
 # github_api_ttl = "1h"                        # how soon a replaced asset is noticed
-fetch = { redirect_hosts = ["release-assets.githubusercontent.com", "objects.githubusercontent.com"] }
-# fetch = { redirect_hosts = [...], headers = { authorization_file = "/run/credentials/cachedaddy.service/github-token" } }
+# fetch = { headers = { authorization_file = "/run/credentials/cachedaddy.service/github-token" } }
 
 # The GitHub API's release and tag listings (5 minutes, revalidated with the ETag), with the
 # cache's one token; pages' `Link` fields point at the cache. No other API path is served.
