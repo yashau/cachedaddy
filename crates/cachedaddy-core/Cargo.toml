@@ -27,6 +27,7 @@ hyper = { workspace = true, features = ["client", "http1", "http2", "server"] }
 hyper-rustls = { workspace = true, features = ["http1", "http2", "aws-lc-rs", "tls12"] }
 hyper-util = { workspace = true, features = ["client-legacy", "http1", "http2", "tokio"] }
 listenfd.workspace = true
+md-5.workspace = true
 opentelemetry = { workspace = true, features = ["experimental_metrics_bound_instruments", "metrics"] }
 opentelemetry-prometheus.workspace = true
 opentelemetry_sdk = { workspace = true, features = ["experimental_metrics_bound_instruments", "metrics"] }
