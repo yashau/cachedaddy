@@ -15,6 +15,14 @@
 //! spool is on the blob store's filesystem, against the same count and mark; on a disk of its own
 //! (an object store's node), only against the other spools there, since no sweep frees room on
 //! it, and it is refused at once when it cannot fit.
+//!
+//! Refused for want of room, a fill's body is not lost to its clients: they fetch it uncached
+//! ([`Settled::PassThrough`]), or, for a document the cache rewrites, the fetch keeps it in
+//! memory and serves the rewritten document from there. A refusal also closes admission (the
+//! evictor's watch reopens it once there is room), and while it is closed a write does not wait
+//! for the evictor: the sweep is known not to keep up. Below the free-space floor a write under
+//! way stops at its next chunk ([`crate::reserve::BelowFloor`]) and is [`Inner::abandoned`]; a
+//! fill's clients get the rest of its body through memory ([`super::tail`]).
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -25,19 +33,14 @@ use tracing::{debug, error, warn};
 
 use super::flight::{Flight, Settled};
 use super::spool::Spool;
-use super::{Inner, attributes};
-use crate::reserve::{Disk, Reservation};
+use super::uncached::passable;
+use super::{Inner, Job, attributes};
+use crate::reserve::{BelowFloor, Disk, Reservation};
 use crate::route::Route;
 
 /// The longest a write waits for the evictor's pass to make room for it.
 const ROOM_WAIT: Duration = Duration::from_secs(30);
 
-/// When a client whose body could not be spooled is told to try again (`Retry-After`): after a
-/// few of the evictor's passes.
-pub(super) const RETRY: Duration = Duration::from_secs(10);
-
-/// What a client whose body could not be spooled is told, with a 503.
-const NO_ROOM: &str = "service unavailable: no room on the disk for this body; try again later";
 /// Why a client's upload was refused before it was spooled ([`cachedaddy_api::Error::Unavailable`]
 /// adds `service unavailable:`).
 pub(super) const NO_ROOM_FOR_UPLOAD: &str = "no room on the disk for this body; try again later";
@@ -57,21 +60,27 @@ impl Inner {
         self.room_on_blob_disk(route, "blob", size).await
     }
 
-    /// Takes room for a fetch's body of `declared` bytes in `spool`, if it declared its length;
-    /// `false` when refused, the fetch settled with a 503 to try again later.
+    /// Takes room for a fetch's body of `declared` bytes in `spool`, if it declared its length.
+    /// Refused, a document the fetch rewrites is kept in memory instead (its spool's tail, from
+    /// byte 0), and `true`; any other body is not spooled at all: `false`, the fetch settled for
+    /// its clients to fetch it uncached.
     pub(super) async fn spool_room(
         &self,
         flight: &Flight,
-        route: &Route,
+        job: &Job,
         spool: &Spool,
         declared: Option<u64>,
     ) -> bool {
         let Some(size) = declared else {
             return true;
         };
-        let Some(room) = self.room_for_spool(route, size).await else {
-            flight.settle(Settled::NoRoom(NO_ROOM.into()));
-            return false;
+        let Some(room) = self.room_for_spool(&job.route, size).await else {
+            if passable(&job.plan) {
+                flight.settle(Settled::PassThrough);
+                return false;
+            }
+            spool.keep(0, std::sync::Arc::clone(&self.memory));
+            return true;
         };
         spool.hold(room);
         true
@@ -111,14 +120,24 @@ impl Inner {
     ) -> Option<Reservation> {
         let reserved = &self.pins.reserved;
         let held = reserved.reserve(Disk::Blob, size);
+        // Below the floor nothing new is written, whatever the room it measures now.
         let room = || async {
             let space = self.blob.space().await.ok().flatten();
-            space.is_none_or(|space| fits(space, reserved.blob(), reserved.mark()))
+            !reserved.breached()
+                && space.is_none_or(|space| fits(space, reserved.blob(), reserved.mark()))
         };
-        if reserved.room(&self.pins.wake, ROOM_WAIT, room).await {
+        // While admission is closed, or below the floor, the sweep is known not to keep up: no
+        // waiting for it.
+        let fits = if reserved.closed() || reserved.breached() {
+            room().await
+        } else {
+            reserved.room(&self.pins.wake, ROOM_WAIT, room).await
+        };
+        if fits {
             return Some(held);
         }
         drop(held);
+        reserved.close();
         let space = self.blob.space().await.ok().flatten();
         let available = space.map_or(0, |space| space.available);
         self.no_room(route, stage, size, available);
@@ -146,6 +165,25 @@ impl Inner {
             .add(1, &[cache, ecosystem, KeyValue::new("stage", stage)]);
     }
 
+    /// A write under way stopped because the disk fell below its free-space floor: logged and
+    /// counted. What it wrote is gone (the blob store removes a put's partial file; a spool,
+    /// unlinked, is freed once its last reader is done with it); the fetch is not stored, and
+    /// its clients get the rest of the body through memory ([`super::tail`]).
+    pub(super) fn abandoned(&self, route: &Route, stage: &'static str) {
+        let reserved = &self.pins.reserved;
+        warn!(
+            cache = %route.name,
+            stage,
+            floor = reserved.floor(),
+            "the disk fell below its free-space floor; this write is abandoned and not stored, its clients served from memory"
+        );
+        let [cache, ecosystem] = attributes(route);
+        self.metrics
+            .storage
+            .writes_abandoned
+            .add(1, &[cache, ecosystem, KeyValue::new("stage", stage)]);
+    }
+
     /// Logs a spool error, or handles it as a full disk.
     pub(super) fn spool_failed(
         &self,
@@ -153,7 +191,9 @@ impl Inner {
         error: &std::io::Error,
         message: &'static str,
     ) {
-        if io_full(error) {
+        if BelowFloor::caused(error) {
+            self.abandoned(route, "spool");
+        } else if io_full(error) {
             self.disk_full(route, "spool", error);
         } else {
             error!(cache = %route.name, %error, message);
@@ -216,6 +256,15 @@ pub(super) fn disk_full(error: &Error) -> bool {
     match error {
         Error::Io(error) => io_full(error),
         Error::Other(error) => io_full(&**error),
+        _ => false,
+    }
+}
+
+/// Whether an error is, or was caused by, a write abandoned at the free-space floor.
+pub(super) fn below_floor(error: &Error) -> bool {
+    match error {
+        Error::Io(error) => BelowFloor::caused(error),
+        Error::Other(error) => BelowFloor::caused(&**error),
         _ => false,
     }
 }

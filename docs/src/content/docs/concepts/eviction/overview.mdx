@@ -119,3 +119,7 @@ When the blob store runs short of room, the sweep spends that first:
   it must the grace.
 - *Off.* `free_space_low = "0%"` stops sweeping early for want of room (a full disk still does);
   `orphan_grace_min` equal to `orphan_grace` stops shortening the grace at all.
+- *When the sweep cannot keep up* (orphans within `orphan_grace_min`, another process taking the
+  room), admission closes: no write starts and misses go to their clients uncached until the room
+  is back, and below the floor (`free_space_min`) writes under way stop, their clients served the
+  rest of the body all the same. See [*Never full*](/concepts/eviction/disk).

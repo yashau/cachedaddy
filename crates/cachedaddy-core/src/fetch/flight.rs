@@ -15,7 +15,7 @@ use cachedaddy_api::{ByteStream, Checksum, Entry};
 use http::{HeaderMap, StatusCode};
 use tokio::sync::watch;
 
-use super::spool::Spool;
+use super::spool::{Slot, Spool};
 use super::stream::unfold;
 
 /// What a fetch has got to.
@@ -81,9 +81,11 @@ pub(crate) enum Settled {
     /// Every upstream is held until this time ([`super::hold`]) and no stale copy could be
     /// served: answer 503 with a `Retry-After` of what is left, and this message.
     Held(SystemTime, Arc<str>),
-    /// No room on the disk to spool the body ([`super::room`]): answer 503 with a `Retry-After`
-    /// and this message.
-    NoRoom(Arc<str>),
+    /// No room on the disk to spool the body: each client fetches it from upstream itself,
+    /// uncached ([`super::uncached`]).
+    PassThrough,
+    /// A rewritten document there was no room to store: served from memory, uncached.
+    Document(Arc<super::rewritten::Unstored>),
 }
 
 /// One fetch.
@@ -169,12 +171,12 @@ impl Flight {
         }
     }
 
-    /// A reader of the spool from `start` up to `stop` (exclusive; `None` for the whole body),
-    /// following the watermark.
-    pub(crate) fn reader(&self, spool: Spool, start: u64, stop: Option<u64>) -> ByteStream {
+    /// A reader of the spool, in its place `slot` ([`Spool::join`]), from `start` up to `stop`
+    /// (exclusive; `None` for the whole body), following the watermark.
+    pub(crate) fn reader(&self, slot: Slot, start: u64, stop: Option<u64>) -> ByteStream {
         let reader = Reader {
             receiver: self.state.subscribe(),
-            spool,
+            slot,
             offset: start,
             stop,
             done: false,
@@ -207,7 +209,7 @@ impl Drop for Guard {
 
 struct Reader {
     receiver: watch::Receiver<State>,
-    spool: Spool,
+    slot: Slot,
     offset: u64,
     stop: Option<u64>,
     done: bool,
@@ -260,7 +262,7 @@ async fn step(mut reader: Reader) -> Option<(io::Result<Bytes>, Reader)> {
         match decided {
             Next::Read { limit } => {
                 let read = reader
-                    .spool
+                    .slot
                     .read_at(reader.offset, limit - reader.offset)
                     .await;
                 match &read {
@@ -335,7 +337,7 @@ mod tests {
     async fn the_last_byte_waits_for_verification() {
         let dir = tempfile::tempdir().unwrap();
         let (flight, spool) = streaming(dir.path(), Some(10)).await;
-        let mut reader = flight.reader(spool, 0, None);
+        let mut reader = flight.reader(spool.join().unwrap(), 0, None);
         let first = next(&mut reader).await.unwrap().unwrap();
         assert_eq!(&first[..], b"012345678", "all but the last byte");
         assert!(stalls(&mut reader).await, "the last byte waits");
@@ -344,7 +346,7 @@ mod tests {
         assert!(next(&mut reader).await.is_none());
 
         let (flight, spool) = streaming(dir.path(), Some(10)).await;
-        let mut reader = flight.reader(spool, 0, None);
+        let mut reader = flight.reader(spool.join().unwrap(), 0, None);
         next(&mut reader).await.unwrap().unwrap();
         flight.end(End::Failed("no".into()));
         assert!(next(&mut reader).await.unwrap().is_err(), "aborted");
@@ -354,7 +356,7 @@ mod tests {
     async fn without_a_length_the_end_waits_for_verification() {
         let dir = tempfile::tempdir().unwrap();
         let (flight, spool) = streaming(dir.path(), None).await;
-        let mut reader = flight.reader(spool, 0, None);
+        let mut reader = flight.reader(spool.join().unwrap(), 0, None);
         assert_eq!(
             &next(&mut reader).await.unwrap().unwrap()[..],
             b"0123456789"
@@ -371,7 +373,7 @@ mod tests {
     async fn a_range_ends_at_its_stop_once_verified() {
         let dir = tempfile::tempdir().unwrap();
         let (flight, spool) = streaming(dir.path(), Some(10)).await;
-        let mut reader = flight.reader(spool, 2, Some(5));
+        let mut reader = flight.reader(spool.join().unwrap(), 2, Some(5));
         assert_eq!(&next(&mut reader).await.unwrap().unwrap()[..], b"23");
         assert!(stalls(&mut reader).await);
         flight.end(End::Verified);

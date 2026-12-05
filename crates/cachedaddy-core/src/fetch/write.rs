@@ -549,6 +549,11 @@ impl Inner {
             if written > limit {
                 return Ok(None);
             }
+            // Below the disk's free-space floor the upload stops; dropped, its spool is gone.
+            if self.pins.reserved.breached() && spool.on_blob_disk() {
+                self.abandoned(route, "spool");
+                return Err(Error::Unavailable(NO_ROOM_FOR_UPLOAD.to_owned()));
+            }
             hasher.update(&chunk);
             spool.write_at(written - chunk.len() as u64, chunk).await?;
         }

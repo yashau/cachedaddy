@@ -2,22 +2,33 @@
 //! then read whole, decoded, rewritten and hashed as one piece of heavy work ([`super::heavy`]),
 //! stored, and their codings derived, all before the fetch's waiters are served. Once per fetch:
 //! a hit streams the stored bytes and a 304 renews the entry without touching them.
+//!
+//! Without room on the disk (the docs, *Never full*), a document is kept in memory instead of
+//! spooled ([`super::tail`]), and when the rewritten document cannot be stored its clients are
+//! served it from memory ([`Unstored`]); the next request fetches it again.
 
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use cachedaddy_api::{Digest, Document, Entry};
+use bytes::Bytes;
+use cachedaddy_api::{Digest, Document, Entry, Method, Plan, Request};
 use http::{HeaderMap, StatusCode, header};
 use sha2::{Digest as _, Sha256};
 use tokio::task::JoinError;
 
 use super::flight::{Flight, Settled};
 use super::heavy::{Unread, chunked, discard, read_whole};
+use super::hot::{ServedHead, hit_headers};
+use super::memory::Reservation;
+use super::none_match;
 use super::upstream::Answer;
 use super::{
     Inner, Job, REWRITE_FACTOR, coded, coding, entry_headers, kept_headers, spool_body, validators,
     with_kept,
 };
+use crate::body::Body;
+use crate::handler::Response;
+use crate::route::Route;
 
 impl Inner {
     /// Fetches, rewrites and stores a document a plan rewrites, and settles the flight with it.
@@ -94,40 +105,89 @@ impl Inner {
             last_used: now,
             group: job.plan.group.clone(),
         };
-        if self
+        self.store_rewritten(flight, job, entry, document.body, held, coded)
+            .await;
+    }
+
+    /// Stores a rewritten document and settles the flight with it, its codings derived; served
+    /// from memory instead when it cannot be stored.
+    async fn store_rewritten(
+        &self,
+        flight: &Flight,
+        job: &Job,
+        entry: Entry,
+        body: Bytes,
+        held: Vec<Reservation>,
+        coded: bool,
+    ) {
+        let stored = self
             .commit(
                 &job.route,
                 &job.key,
                 entry.clone(),
-                chunked(document.body.clone()),
+                chunked(body.clone()),
                 None,
             )
-            .await
-        {
-            drop(held);
-            // Derived before the waiters are served, so a cold client gets a coding it accepts
-            // too; a document's codings take milliseconds (the docs, *Compression*).
-            if coded {
-                self.derive(
-                    &job.route,
-                    &job.key,
-                    &entry,
-                    coded::Source::Bytes(document.body),
-                )
-                .await;
-            } else {
-                discard(document.body);
-            }
-            flight.settle(Settled::Entry {
+            .await;
+        if !stored {
+            // Not stored (no room on the disk for it, most likely): its clients get it from
+            // memory all the same.
+            flight.settle(Settled::Document(Arc::new(Unstored {
                 entry,
-                result: "miss",
-            });
-        } else {
-            flight.settle(Settled::Status(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "service unavailable: the rewritten document could not be stored".into(),
-            ));
+                body,
+                _held: held,
+            })));
+            return;
         }
+        drop(held);
+        // Derived before the waiters are served, so a cold client gets a coding it accepts
+        // too; a document's codings take milliseconds (the docs, *Compression*).
+        if coded {
+            self.derive(&job.route, &job.key, &entry, coded::Source::Bytes(body))
+                .await;
+        } else {
+            discard(body);
+        }
+        flight.settle(Settled::Entry {
+            entry,
+            result: "miss",
+        });
+    }
+}
+
+/// A rewritten document that could not be stored, served to the fetch's clients from memory,
+/// whole (a `Range` is answered with all of it, as RFC 9110 allows) and plain.
+#[derive(Debug)]
+pub(crate) struct Unstored {
+    entry: Entry,
+    body: Bytes,
+    /// Its room in the memory cap.
+    _held: Vec<Reservation>,
+}
+
+impl Unstored {
+    /// The answer to `request`: the document as a hit would serve it, or `304` for a client
+    /// that has it.
+    pub(super) fn response(&self, route: &Route, request: &Request, plan: &Plan) -> Response {
+        let head = ServedHead::new(&self.entry, true);
+        let mut headers = hit_headers(route, plan, &self.entry, &head, None);
+        headers.remove(header::ACCEPT_RANGES);
+        let has_it = request
+            .headers
+            .get("if-none-match")
+            .is_some_and(|value| none_match(value, &head.etag));
+        let (status, body) = if has_it {
+            headers.remove(header::CONTENT_LENGTH);
+            (StatusCode::NOT_MODIFIED, Body::empty())
+        } else if request.method == Method::Head {
+            (StatusCode::OK, Body::empty())
+        } else {
+            (StatusCode::OK, Body::full(self.body.clone()))
+        };
+        let mut response = Response::new(body);
+        *response.status_mut() = status;
+        *response.headers_mut() = headers;
+        response
     }
 }
 

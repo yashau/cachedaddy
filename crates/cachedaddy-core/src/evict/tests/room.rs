@@ -584,7 +584,11 @@ async fn a_blob_without_room_above_the_mark_is_refused_before_it_is_written() {
         0,
         "it never found the disk full"
     );
+    // The refusal closed admission; with room again, the watch reopens it.
+    let reserved = Arc::clone(&h.fetcher.eviction_parts().pins.reserved);
+    assert!(reserved.closed());
     room.available.store(500, Ordering::SeqCst);
+    eventually(async || !reserved.closed()).await;
     assert_eq!(h.get("/i/hello").await.text(), "hello world");
     h.fetcher.idle().await;
     assert_eq!(h.blob.head(digest).await.unwrap(), Some(11));
@@ -592,22 +596,150 @@ async fn a_blob_without_room_above_the_mark_is_refused_before_it_is_written() {
 }
 
 /// A body of declared length that the spool's disk (here the blob store's) has no room for
-/// above the mark is refused before it is spooled: 503, with when to try again.
+/// above the mark is refused before it is spooled, and its client gets it all the same, straight
+/// from upstream and stored nowhere. The refusal closes admission: the next miss goes uncached
+/// at once, without a write tried. Once there is room again the watch reopens admission by
+/// itself, and the next miss is stored.
 #[tokio::test]
-async fn a_body_without_room_to_spool_is_refused_with_a_503_to_try_again() {
+async fn a_body_without_room_to_spool_is_served_uncached_until_room_returns() {
     let room = Room::with_spool(1000, 105);
     let (h, _evictor) = reporting(&room).await;
-    let refused = h.get("/i/hello").await;
-    assert_eq!(refused.status, 503, "{}", refused.text());
-    assert_eq!(refused.header("retry-after"), "10");
-    assert!(
-        refused.text().contains("no room on the disk"),
-        "{}",
-        refused.text()
-    );
+    let reserved = Arc::clone(&h.fetcher.eviction_parts().pins.reserved);
+    let digest = sha256(b"hello world");
+    let served = h.get("/i/hello").await;
+    assert_eq!(served.status, 200, "{}", served.text());
+    assert_eq!(served.text(), "hello world");
     let spool = [("stage", "spool")];
     assert_eq!(metric(&h.metrics, "cachedaddy_writes_refused", &spool), 1);
+    assert_eq!(metric(&h.metrics, "cachedaddy_passed_uncached", &[]), 1);
+    assert!(reserved.closed(), "a refusal closes admission");
+    // Closed: served uncached without a write tried, so without a refusal.
+    let other = h.get("/i/data/5").await;
+    assert_eq!(
+        (other.status, other.body.map(|b| b.len()).ok()),
+        (200, Some(5))
+    );
+    assert_eq!(metric(&h.metrics, "cachedaddy_writes_refused", &spool), 1);
+    assert_eq!(metric(&h.metrics, "cachedaddy_passed_uncached", &[]), 2);
+    h.fetcher.idle().await;
+    assert_eq!(h.blob.head(digest).await.unwrap(), None, "nothing stored");
+    eventually(async || metric(&h.metrics, "cachedaddy_admission_closed", &[]) == 1).await;
     room.available.store(500, Ordering::SeqCst);
+    eventually(async || !reserved.closed()).await;
     assert_eq!(h.get("/i/hello").await.text(), "hello world");
+    h.fetcher.idle().await;
+    assert_eq!(h.blob.head(digest).await.unwrap(), Some(11), "stored again");
+    h.stop().await;
+}
+
+/// While admission is closed, a body the cache checks against a checksum document goes to its
+/// client uncached all the same, the document read beside it (uncached too): the right body
+/// whole, a wrong one aborted, neither stored.
+#[tokio::test]
+async fn a_body_checked_against_a_document_is_served_uncached_and_checked_without_room() {
+    let room = Room::with_spool(1000, 105);
+    let (h, _evictor) = reporting(&room).await;
+    h.fetcher.eviction_parts().pins.reserved.close();
+    let right = h.get("/c/checked").await;
+    assert_eq!(right.status, 200, "{}", right.text());
+    assert_eq!(right.text(), "checked body");
+    assert_eq!(h.upstream.count("/checked.sha256"), 1, "its document read");
+    let wrong = h.get("/c/wrongsum").await;
+    assert_eq!(wrong.status, 200);
+    assert!(wrong.body.is_err(), "a mismatch is an aborted body");
+    // Each object and its document.
+    assert_eq!(metric(&h.metrics, "cachedaddy_passed_uncached", &[]), 4);
+    h.fetcher.idle().await;
+    assert_eq!(h.blob.head(sha256(b"checked body")).await.unwrap(), None);
+    h.stop().await;
+}
+
+/// Without room, a document the cache rewrites is kept in memory rather than spooled, and the
+/// rewritten document, which cannot be stored, is served from memory; each request fetches it
+/// again until there is room.
+#[tokio::test]
+async fn a_rewritten_document_without_room_is_served_from_memory() {
+    let room = Room::with_spool(1000, 40);
+    let (h, _evictor) = reporting(&room).await;
+    let reserved = Arc::clone(&h.fetcher.eviction_parts().pins.reserved);
+    eventually(async || reserved.breached() && reserved.closed()).await;
+    for _ in 0..2 {
+        let doc = h.get("/r/doc").await;
+        assert_eq!(doc.status, 200, "{}", doc.text());
+        assert_eq!(doc.text(), "see http://cache.test/file");
+    }
+    assert_eq!(h.upstream.count("/doc"), 2, "stored nowhere");
+    h.fetcher.idle().await;
+    assert_eq!(
+        h.blob
+            .head(sha256(b"see http://cache.test/file"))
+            .await
+            .unwrap(),
+        None
+    );
+    h.stop().await;
+}
+
+/// While admission is closed, a miss that names its digest is checked on its way through as a
+/// stored one would be: the right body whole, a wrong one aborted.
+#[tokio::test]
+async fn an_uncached_body_is_checked_against_its_digest() {
+    let room = Room::new(1000, 500);
+    let (h, _evictor) = reporting(&room).await;
+    h.fetcher.eviction_parts().pins.reserved.close();
+    let right = sha256(b"hello world");
+    assert_eq!(
+        h.get(&format!("/d/{right}/hello")).await.text(),
+        "hello world"
+    );
+    let wrong = sha256(b"another body");
+    let reply = h.get(&format!("/d/{wrong}/hello")).await;
+    assert_eq!(reply.status, 200);
+    assert!(reply.body.is_err(), "a mismatch is an aborted body");
+    assert_eq!(metric(&h.metrics, "cachedaddy_passed_uncached", &[]), 2);
+    h.fetcher.idle().await;
+    assert_eq!(h.blob.head(right).await.unwrap(), None, "nothing stored");
+    h.stop().await;
+}
+
+/// Below the floor (`free_space_min`, at most half the mark) the watch closes admission and
+/// stops writes under way; back at the mark it lifts both.
+#[tokio::test]
+async fn below_the_floor_writes_stop_and_admission_closes_until_the_mark_is_back() {
+    let room = Room::new(1000, 500);
+    let (h, _evictor) = reporting(&room).await;
+    let reserved = Arc::clone(&h.fetcher.eviction_parts().pins.reserved);
+    room.available.store(40, Ordering::SeqCst);
+    eventually(async || reserved.breached() && reserved.closed()).await;
+    assert_eq!(
+        reserved.floor(),
+        50,
+        "half the 10% mark, under the 1GiB default"
+    );
+    // Above the floor but below the mark: still closed, no longer stopping writes.
+    room.available.store(80, Ordering::SeqCst);
+    eventually(async || !reserved.breached()).await;
+    assert!(reserved.closed());
+    room.available.store(100, Ordering::SeqCst);
+    eventually(async || !reserved.closed()).await;
+    h.stop().await;
+}
+
+/// Below the floor a miss is refused its spool before a byte is written, even with admission
+/// still open: its body reaches its client whole, uncached, and nothing is stored.
+#[tokio::test]
+async fn a_miss_below_the_floor_reaches_its_client_whole_and_is_not_stored() {
+    // No watch here to measure the room again: the floor stays breached, admission open.
+    let h = Harness::new().await;
+    h.fetcher.eviction_parts().pins.reserved.set_floor(50, true);
+    let reply = h.get("/i/hello").await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.text(), "hello world");
+    h.fetcher.idle().await;
+    assert_eq!(h.blob.head(sha256(b"hello world")).await.unwrap(), None);
+    let spool = [("stage", "spool")];
+    assert_eq!(metric(&h.metrics, "cachedaddy_writes_refused", &spool), 1);
+    assert_eq!(metric(&h.metrics, "cachedaddy_passed_uncached", &[]), 1);
+    assert_eq!(metric(&h.metrics, "cachedaddy_disk_full", &[]), 0);
     h.stop().await;
 }
