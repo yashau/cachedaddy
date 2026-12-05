@@ -459,6 +459,250 @@
         ]
       }
     },
+    "/chef/api/v1/cookbooks/{cookbook}": {
+      "get": {
+        "operationId": "chef-1-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "cookbook",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A cookbook, its links to each version pointing at the cache",
+        "tags": [
+          "chef"
+        ]
+      },
+      "head": {
+        "operationId": "chef-1-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "cookbook",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A cookbook, its links to each version pointing at the cache",
+        "tags": [
+          "chef"
+        ]
+      }
+    },
+    "/chef/api/v1/cookbooks/{cookbook}/versions/{version}": {
+      "get": {
+        "operationId": "chef-2-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "cookbook",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "One version's document, its archive's link pointing at the cache; `{version}` is `1.2.3`, `1_2_3` or `latest`",
+        "tags": [
+          "chef"
+        ]
+      },
+      "head": {
+        "operationId": "chef-2-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "cookbook",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "One version's document, its archive's link pointing at the cache; `{version}` is `1.2.3`, `1_2_3` or `latest`",
+        "tags": [
+          "chef"
+        ]
+      }
+    },
+    "/chef/api/v1/cookbooks/{cookbook}/versions/{version}/download": {
+      "get": {
+        "operationId": "chef-3-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "cookbook",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "One version's archive, kept once fetched",
+        "tags": [
+          "chef"
+        ]
+      },
+      "head": {
+        "operationId": "chef-3-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "cookbook",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "One version's archive, kept once fetched",
+        "tags": [
+          "chef"
+        ]
+      }
+    },
+    "/chef/universe": {
+      "get": {
+        "operationId": "chef-0-get",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Every version of every cookbook with its dependencies, each version's links pointing at the cache",
+        "tags": [
+          "chef"
+        ]
+      },
+      "head": {
+        "operationId": "chef-0-head",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Every version of every cookbook with its dependencies, each version's links pointing at the cache",
+        "tags": [
+          "chef"
+        ]
+      }
+    },
     "/conda/{channel}/channeldata.json": {
       "get": {
         "operationId": "conda-3-get",
@@ -6454,6 +6698,14 @@
         "url": "https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/arch.mdx"
       },
       "name": "arch"
+    },
+    {
+      "description": "The Chef Supermarket (cookbooks) cache at `https://cache.example.org/chef/`. No credentials needed.",
+      "externalDocs": {
+        "description": "Chef Supermarket (cookbooks): layout, freshness and every client's settings",
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/chef.mdx"
+      },
+      "name": "chef"
     },
     {
       "description": "The conda channels cache at `https://cache.example.org/conda/`. No credentials needed.",

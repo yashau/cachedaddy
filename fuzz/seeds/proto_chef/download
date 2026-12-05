@@ -1,0 +1,7 @@
+GET /api/v1/cookbooks/apt/versions/7.5.22/download
+--
+
+--
+content-type: application/gzip
+
+

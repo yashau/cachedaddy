@@ -1,0 +1,7 @@
+GET /api/v1/cookbooks/apt
+--
+
+--
+content-type: application/json; charset=utf-8
+
+{"name":"apt","latest_version":"https://supermarket.chef.io/api/v1/cookbooks/apt/versions/8.0.0","external_url":"https://github.com/example/apt","versions":["https://supermarket.chef.io/api/v1/cookbooks/apt/versions/8.0.0","https://supermarket.chef.io/api/v1/cookbooks/apt/versions/7.7.0"],"deprecated":false}

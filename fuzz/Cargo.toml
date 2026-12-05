@@ -28,6 +28,7 @@ cachedaddy-jwt.workspace = true
 cachedaddy-proto-actions.workspace = true
 cachedaddy-proto-apt.workspace = true
 cachedaddy-proto-arch.workspace = true
+cachedaddy-proto-chef.workspace = true
 cachedaddy-proto-composer.workspace = true
 cachedaddy-proto-conda.workspace = true
 cachedaddy-proto-cpan.workspace = true
@@ -123,6 +124,13 @@ bench = false
 [[bin]]
 name = "proto_arch"
 path = "fuzz_targets/proto_arch.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proto_chef"
+path = "fuzz_targets/proto_chef.rs"
 test = false
 doc = false
 bench = false

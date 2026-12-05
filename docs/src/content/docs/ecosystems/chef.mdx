@@ -1,0 +1,104 @@
+---
+title: "Chef Supermarket"
+description: "A read-only pull-through cache of a Chef Supermarket's cookbooks for Berkshelf, Policyfiles and knife."
+sidebar:
+  order: 27
+---
+
+`cachedaddy-proto-chef`, `type = "chef"`: a read-only pull-through cache of a Chef Supermarket as
+Berkshelf, Policyfiles (`chef-cli install`) and `knife supermarket` read it, supermarket.chef.io
+by default: the Supermarket API (docs.chef.io, *Supermarket API*). Every document the API serves
+names its links as absolute URLs on the Supermarket, so the cache points them at itself; then the
+clients ask the cache for every document and archive they read. The plugin is pure classification
+and that rewrite; the core does revalidation, stale on failure, coalescing, negative caching and
+redirects.
+[examples/chef.toml](https://github.com/yashau/cachedaddy/blob/main/docs/examples/chef.toml) is a complete configuration, checked by `check-config` in
+the tests.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `upstream` | `https://supermarket.chef.io` | the Supermarket's URL, as a Berksfile's `source` names it (`http` or `https`, a host, an optional path; no query, fragment or credentials) |
+| `metadata_ttl` | `10m` | how long `/universe`, a cookbook's document and a `latest` version are fresh before they are revalidated |
+| `version_ttl` | `24h` | how long one version's document is fresh |
+| `negative_ttl` | `1m` | how long an upstream 404 or 410 is remembered; the core's `fetch.negative_ttl` overrides it |
+
+**Clients.** Each client's own setting, unchanged:
+- Berkshelf: `source "https://<cache>/chef"` in the `Berksfile`, in place of
+  `source "https://supermarket.chef.io"`. Berkshelf reads `/universe` below it, then each version's
+  document below the universe's `location_path`, then the archive that document names as `file`.
+- Policyfiles: `default_source :supermarket, "https://<cache>/chef"` in `Policyfile.rb`.
+  `chef-cli install` reads `/universe` and downloads each archive from its `download_url` there.
+- knife: `knife supermarket download <cookbook> --supermarket-site https://<cache>/chef` (or
+  `install`), or `knife[:supermarket_site]` in the knife configuration. knife reads the cookbook's
+  document, the version it names (`latest_version`, or the one asked for) and its `file`.
+
+**Requests.** A cookbook's name is letters, digits, `_`, `-` and `.`, not starting with `.`; a
+version is groups of digits joined by `.` or, as Berkshelf writes it, `_` (`7_5_22`), or
+`latest`. Both spellings of a version are one entry, asked upstream with dots. Anything but `GET`
+and `HEAD` (sharing a cookbook) is 405, never asked upstream; any other path (search, the
+cookbook list, the web pages) is 404. A query is dropped.
+
+| Request | Class | Upstream |
+|---|---|---|
+| `/universe` | mutable (`metadata_ttl`), rewritten | `<upstream>/universe` |
+| `/api/v1/cookbooks/<cookbook>` | mutable (`metadata_ttl`), rewritten; stats group the cookbook | the same path |
+| `/api/v1/cookbooks/<cookbook>/versions/<version>` | mutable (`version_ttl`; `latest`: `metadata_ttl`), rewritten | the same path, the version with dots |
+| `/api/v1/cookbooks/<cookbook>/versions/<version>/download` | immutable (`latest`: mutable, `metadata_ttl`) | the same path, which redirects to the Supermarket's storage |
+
+**The rewrite.** In each document every string value that is a URL of the upstream's API
+(`<upstream>/api/v1` or below it) becomes the same path below the cache, for the URL the client
+reached the cache by (each alias its own entry): the universe's `location_path` and
+`download_url` of every version, a cookbook's `latest_version` and `versions`, a
+version's `cookbook` and `file`. supermarket.chef.io writes the universe's links with the
+default port (`https://supermarket.chef.io:443/api/v1`), so that spelling is matched too. Every
+other byte is kept as the Supermarket wrote it, keys and their order included; links to its web
+pages and to other hosts stay. The documents may travel coded (they are JSON; the universe of
+supermarket.chef.io is about 8 MB); archives never.
+
+**Archives.** The download path answers with a 302 to the Supermarket's storage; for
+supermarket.chef.io that is `supermarket-production-cookbooks.s3.amazonaws.com`, which the plugin
+names as a redirect host (`Protocol::redirect_hosts`). A private Supermarket whose storage is
+elsewhere needs that host in `fetch.redirect_hosts`. The Supermarket publishes no digest of an
+archive: a version's document gives its `tarball_file_size` alone, and the universe nothing. So
+archives are stored as fetched, unverified, as the clients themselves take them. A version
+is published once, so its archive is kept as immutable; one deleted from the Supermarket stays in the
+cache until evicted. An archive is one version of its cookbook for a cache's `deny`
+(`Protocol::artefact_version`); there is no minimum release age, since the universe dates no
+version.
+
+**On the test VMs** (`tests/e2e/chef.sh`, 2026-12-05; Berkshelf 8.1.31, knife 19.0.153 and
+chef-cli 6.1.42 on Ruby 3.3.8, Ubuntu 26.04; a Berksfile of `chef-client`, `apache2`, `jenkins`,
+`postgresql`, `git`, `haproxy` and `apt ~> 7.5.0`: 14 cookbooks with their dependencies):
+- Direct from supermarket.chef.io, `berks install` into an empty Berkshelf took 9.7 s. Through
+  the cache, cold 9.3 s with 43 upstream requests (the universe, 14 version documents, 14
+  archives each through the 302 to S3), warm 1.9 s with none; the lockfile's graph and every
+  cookbook's files equal to the direct run's.
+- The cached universe: all 31,445 versions name the cache as `location_path` and
+  `download_url`, no link to the upstream left. Each of the 14 archives equal to upstream's,
+  byte for byte; a version's document by underscores the one by dots; a missing cookbook 404,
+  search 404 without asking upstream, a write 405.
+- `knife supermarket download chef-client` with `--supermarket-site` at the cache: the cache's
+  archive of 12.3.4. `chef-cli install` of a Policyfile with `chef-client::default` from the
+  cache locked `chef-client`, `cron` and `logrotate` at the versions and identifiers it locked
+  from supermarket.chef.io.
+- Sixteen cold `berks install` at once, each with its own Berkshelf: 9.1 s, the same cookbooks in
+  every run, 29 resources each fetched upstream once (435 requests coalesced or hits).
+
+**Checked** (2026-12-05):
+- The Supermarket API (https://docs.chef.io/supermarket/supermarket_api/): `/universe`, the
+  cookbook and version documents, the download path.
+- supermarket.chef.io's answers: `/universe` (`application/json`, about 8 MB, `location_type`
+  `opscode`, links written `https://supermarket.chef.io:443/api/v1`), `/api/v1/cookbooks/apt`
+  (`latest_version` and `versions` as absolute URLs), `/api/v1/cookbooks/apt/versions/7_5_22` and
+  `.../7.5.22` alike (`file`, `cookbook`, `tarball_file_size`, `published_at`; no digest),
+  `.../versions/latest`, a missing cookbook or version 404 with `error_code` `NOT_FOUND`, and the
+  download path's 302 to `supermarket-production-cookbooks.s3.amazonaws.com`.
+- Berkshelf 8.1.31 (`lib/berkshelf/api_client/connection.rb`, `community_rest.rb`,
+  `downloader.rb`): `universe` below the source, the version's document at
+  `cookbooks/<name>/versions/<version with _>` below `location_path` (a relative one taken below
+  the source), and the archive streamed from its `file`.
+- chef-cli 6.1.42 (`lib/chef-cli/policyfile/community_cookbook_source.rb`) and
+  cookbook-omnifetch 0.12.2 (`artifactserver.rb`): `/universe` below `default_source`, each
+  archive fetched from its `download_url`. knife 19.0.153 (`lib/chef/knife/supermarket_download.rb`):
+  `<supermarket_site>/api/v1/cookbooks/<name>`, then `latest_version` or the version asked, then
+  `file`.
