@@ -14,6 +14,14 @@
 # filesystem whenever it has more than LOAD_CHURN_EAT_LEAVE free, taking every byte cachedaddy
 # frees; then it deletes its file.
 #
+# Replicas: LOAD_CHURN_REPLICAS (default 1) processes on the server share the filesystem's blob
+# store, each with its own spool, port (LOAD_CHURN_PORT, then every 10th port after it) and admin
+# port (LOAD_CHURN_ADMIN's likewise), and units <unit>, <unit>-r2, ...; the workers are spread over
+# them. More than one needs PostgreSQL (LOAD_CHURN_METADATA=postgres, the default then; redb, the
+# default for one, is one process's): metadata and coordination in schema LOAD_CHURN_PG_SCHEMA,
+# dropped by setup and stop, reached as tests/e2e/meta-pg.sh does (the server's environment file
+# E2E_PG_ENV with libpq's variables, TLS verify-full against E2E_PG_TLS_NAME with the CA E2E_PG_CA).
+#
 #   setup   the origin on the client (unit <unit>-origin on LOAD_CHURN_ORIGIN_PORT); on the server
 #           the filesystem, the unit (E2E_UNIT, default cachedaddy-churn) running E2E_BINARY on
 #           plain HTTP LOAD_CHURN_PORT, and a sampler (<unit>-sample) writing the filesystem's room
@@ -50,6 +58,30 @@ PORT=${LOAD_CHURN_PORT:-18232}
 ORIGIN_PORT=${LOAD_CHURN_ORIGIN_PORT:-18233}
 DISK=${LOAD_CHURN_DISK:-16G}
 MAX_SIZE=${LOAD_CHURN_MAX_SIZE:-6GiB}
+REPLICAS=${LOAD_CHURN_REPLICAS:-1}
+if [ "$REPLICAS" -gt 1 ]; then METADATA=${LOAD_CHURN_METADATA:-postgres}; else METADATA=${LOAD_CHURN_METADATA:-redb}; fi
+PG_ENV=${E2E_PG_ENV:-/etc/cachedaddy-test/secrets.env}
+PG_TLS_NAME=${E2E_PG_TLS_NAME:-}
+PG_CA=${E2E_PG_CA:-/etc/cachedaddy-test/pg-ca.pem}
+SCHEMA=${LOAD_CHURN_PG_SCHEMA:-disk_churn}
+if [ "$METADATA" = postgres ] && [ -z "$PG_TLS_NAME" ]; then
+  echo "LOAD_CHURN_METADATA=postgres needs E2E_PG_TLS_NAME (tests/lab: eval \"\$(lab.sh env)\")" >&2
+  exit 2
+fi
+if [ "$METADATA" = redb ] && [ "$REPLICAS" -gt 1 ]; then
+  echo "replicas share their metadata: LOAD_CHURN_METADATA=postgres" >&2
+  exit 2
+fi
+# The i-th replica's (from 1) unit, and its port or admin address.
+unit_of() { if [ "$1" -eq 1 ]; then echo "$E2E_UNIT"; else echo "$E2E_UNIT-r$1"; fi; }
+port_of() { echo $((PORT + 10 * ($1 - 1))); }
+admin_of() { echo "${LOAD_CHURN_ADMIN%:*}:$((${LOAD_CHURN_ADMIN##*:} + 10 * ($1 - 1)))"; }
+UNITS=() ADMINS=() ADDRS=()
+for i in $(seq "$REPLICAS"); do
+  UNITS+=("$(unit_of "$i")")
+  ADMINS+=("$(admin_of "$i")")
+  ADDRS+=("$E2E_SERVER_ADDR:$(port_of "$i")")
+done
 EVICTION=${LOAD_CHURN_EVICTION:-}
 WORKERS=${LOAD_CHURN_WORKERS:-16}
 MIB=${LOAD_CHURN_MIB:-64}
@@ -77,12 +109,18 @@ for _ in $(seq 50); do curl -fs -o /dev/null "http://127.0.0.1:$port/files/probe
 echo "the origin did not answer on :$port" >&2
 exit 1
 EOF
+  if [ "$METADATA" = postgres ]; then drop_schema; fi
   on_server "$E2E_UNIT" "$BINARY" "$PORT" "$LOAD_CHURN_ADMIN" "$HOST" "http://$ORIGIN_ADDR:$ORIGIN_PORT/files" \
-    "$DISK" "$MAX_SIZE" "$(base64 -w0 <<<"$EVICTION")" <<'EOF'
+    "$DISK" "$MAX_SIZE" "$(base64 -w0 <<<"$EVICTION")" "$REPLICAS" "$METADATA" "$PG_ENV" "$PG_TLS_NAME" \
+    "$PG_CA" "$SCHEMA" <<'EOF'
 set -eu
 unit=$1 binary=$HOME/$2 port=$3 admin=$4 host=$5 upstream=$6 disk=$7 max_size=$8 eviction=$(echo "$9" | base64 -d)
+replicas=${10} metadata=${11} pg_env=${12} pg_name=${13} pg_ca=${14} schema=${15}
 conf=/etc/$unit data=/var/lib/$unit me=$(id -un)
-if ss -ltn | grep -q ":$port "; then echo "port $port is taken" >&2; exit 1; fi
+for i in $(seq "$replicas"); do
+  p=$((port + 10 * (i - 1)))
+  if ss -ltn | grep -q ":$p "; then echo "port $p is taken" >&2; exit 1; fi
+done
 if mountpoint -q "$data"; then echo "$data is mounted already: run stop first" >&2; exit 1; fi
 sudo install -d -m 0750 -o "$me" -g "$me" "$conf"
 sudo install -d -m 0750 "$data"
@@ -90,18 +128,42 @@ sudo fallocate -l "$disk" "$data.img"
 sudo mkfs.ext4 -q -F -m 0 "$data.img"
 sudo mount -o loop "$data.img" "$data"
 sudo chown "$me:$me" "$data"
-cat >"$conf/config.toml" <<TOML
+if [ "$metadata" = postgres ]; then
+  # The server's address is the environment file's; only the certificate's name is written here.
+  address=$(set -a; . "$pg_env"; echo "$PGHOST")
+  store="[metadata]
+type = \"postgres\"
+host = \"$pg_name\"
+hostaddr = \"$address\"
+schema = \"$schema\"
+ca_file = \"$pg_ca\"
+
+[coordination]
+type = \"postgres\"
+host = \"$pg_name\"
+hostaddr = \"$address\"
+schema = \"$schema\"
+ca_file = \"$pg_ca\""
+else
+  store="[metadata]
+type = \"redb\"
+path = \"$data/metadata.redb\""
+fi
+for i in $(seq "$replicas"); do
+  p=$((port + 10 * (i - 1))) a=${admin%:*}:$((${admin##*:} + 10 * (i - 1)))
+  if [ "$i" -eq 1 ]; then u=$unit; else u=$unit-r$i; fi
+cat >"$conf/$u.toml" <<TOML
 [log]
 format = "json"
 
 [admin]
-address = "$admin"
+address = "$a"
 
 [spool]
-path = "$data/spool"
+path = "$data/spool-$i"
 
 [[listener]]
-address = "[::]:$port"
+address = "[::]:$p"
 
 [[cache]]
 name = "files"
@@ -117,15 +179,16 @@ max_size = "$max_size"
 type = "fs"
 path = "$data/blobs"
 
-[metadata]
-type = "redb"
-path = "$data/metadata.redb"
+$store
 
 [eviction]
 $eviction
 TOML
-"$binary" check-config --config "$conf/config.toml" >/dev/null
-sudo systemd-run --quiet --unit="$unit" -p User="$me" -p LimitNOFILE=65536 "$binary" serve --config "$conf/config.toml"
+  env=()
+  if [ "$metadata" = postgres ]; then env=(-p EnvironmentFile="$pg_env"); fi
+  "$binary" check-config --config "$conf/$u.toml" >/dev/null
+  sudo systemd-run --quiet --unit="$u" -p User="$me" -p LimitNOFILE=65536 "${env[@]}" "$binary" serve --config "$conf/$u.toml"
+done
 cat >"$conf/sample.sh" <<'SH'
 data=$1 admin=$2 n=0
 while sleep 0.5; do
@@ -140,12 +203,25 @@ while sleep 0.5; do
 done
 SH
 sudo systemd-run --quiet --unit="$unit-sample" sh "$conf/sample.sh" "$data" "$admin"
-for _ in $(seq 50); do curl -fsS "http://$admin/readyz" >/dev/null 2>&1 && exit 0; sleep 0.2; done
-sudo journalctl -u "$unit" --no-pager | tail -20
-exit 1
+for i in $(seq "$replicas"); do
+  a=${admin%:*}:$((${admin##*:} + 10 * (i - 1)))
+  if [ "$i" -eq 1 ]; then u=$unit; else u=$unit-r$i; fi
+  for _ in $(seq 50); do curl -fsS "http://$a/readyz" >/dev/null 2>&1 && continue 2; sleep 0.2; done
+  sudo journalctl -u "$u" --no-pager | tail -20
+  exit 1
+done
 EOF
-  on_server "$E2E_UNIT" <<<'cat "/etc/$1/config.toml"' >"$LOAD_RUN/config.toml"
-  log "setup: $E2E_UNIT on :$PORT storing on its own $DISK filesystem, max_size $MAX_SIZE; origin $ORIGIN_ADDR:$ORIGIN_PORT"
+  on_server "$E2E_UNIT" <<<'cat "/etc/$1/$1.toml"' >"$LOAD_RUN/config.toml"
+  log "setup: ${UNITS[*]} on ${ADDRS[*]} ($METADATA) storing on one $DISK filesystem, max_size $MAX_SIZE; origin $ORIGIN_ADDR:$ORIGIN_PORT"
+}
+
+# Drops the run's PostgreSQL schema, as the server reaches it.
+drop_schema() {
+  on_server "$PG_ENV" "$PG_TLS_NAME" "$PG_CA" "$SCHEMA" <<'EOF'
+set -a; . "$1"; set +a
+PGHOSTADDR=$PGHOST PGHOST=$2 PGSSLMODE=verify-full PGSSLROOTCERT=$3 PGOPTIONS="-c client_min_messages=warning" \
+  psql -X -q -v ON_ERROR_STOP=1 -c "drop schema if exists $4 cascade"
+EOF
 }
 
 run() {
@@ -179,7 +255,7 @@ sudo install -m 0644 -o "$(id -un)" /dev/null "$data.eater"
 sudo systemd-run --quiet --unit="$unit-eater" -p User="$(id -un)" \
   sh -c "sh /etc/$unit/eat.sh $data $after $hold $leave >>$data.eater 2>&1"
 EOF
-  on_client "$CLIENT_DIR" "$E2E_SERVER_ADDR:$PORT" "$HOST" "$LOAD_CLIENT_LOCK" "$WORKERS" "$DURATION" \
+  on_client "$CLIENT_DIR" "$(IFS=,; echo "${ADDRS[*]}")" "$HOST" "$LOAD_CLIENT_LOCK" "$WORKERS" "$DURATION" \
     "$MIB" "$HITS" "$CHUNKED" "$LABEL-$(date +%s)" <<'EOF'
 set -eu
 dir=$1 addr=$2 host=$3 lock_file=$4 workers=$5 seconds=$6 mib=$7 hits=$8 chunked=$9 run=${10}
@@ -196,9 +272,15 @@ check_() {
   on_server "$E2E_UNIT" <<<'cat "/var/lib/$1.room"' >"$LOAD_RUN/room.txt"
   on_server "$E2E_UNIT" <<<'cat "/var/lib/$1.gauges"' >"$LOAD_RUN/gauges.txt"
   on_server "$E2E_UNIT" <<<'cat "/var/lib/$1.eater"' >"$LOAD_RUN/eater.txt"
-  on_server "$LOAD_CHURN_ADMIN" <<<'curl -fsS "http://$1/metrics"' >"$LOAD_RUN/metrics.txt"
-  on_server "$E2E_UNIT" <<<'sudo journalctl _SYSTEMD_INVOCATION_ID="$(systemctl show -p InvocationID --value "$1")" --no-pager -o cat' \
-    >"$LOAD_RUN/journal.jsonl"
+  # Every replica's counters (summed by the judge) and journal.
+  : >"$LOAD_RUN/metrics.txt"
+  : >"$LOAD_RUN/journal.jsonl"
+  local i
+  for i in $(seq "$REPLICAS"); do
+    on_server "${ADMINS[i - 1]}" <<<'curl -fsS "http://$1/metrics"' >>"$LOAD_RUN/metrics.txt"
+    on_server "${UNITS[i - 1]}" <<<'sudo journalctl _SYSTEMD_INVOCATION_ID="$(systemctl show -p InvocationID --value "$1")" --no-pager -o cat' \
+      >>"$LOAD_RUN/journal.jsonl"
+  done
   local verdict rc=0
   verdict=$(python3 -I - "$LOAD_RUN" "$LABEL" "$EVICTION" <<'EOF'
 import collections, csv, datetime, json, re, sys
@@ -284,9 +366,10 @@ EOF
 }
 
 stop() {
-  on_server "$E2E_UNIT" <<'EOF'
+  on_server "$E2E_UNIT" "${UNITS[@]}" <<'EOF'
 unit=$1 data=/var/lib/$1
-for u in "$unit-eater" "$unit-sample" "$unit"; do
+shift
+for u in "$unit-eater" "$unit-sample" "$@"; do
   sudo systemctl stop "$u" 2>/dev/null; sudo systemctl reset-failed "$u" 2>/dev/null
 done
 if mountpoint -q "$data"; then sudo umount "$data"; fi
@@ -300,6 +383,7 @@ sudo systemctl stop "$1-origin" 2>/dev/null; sudo systemctl reset-failed "$1-ori
 if [ -d "$HOME/$2" ]; then rm -r --one-file-system -- "$HOME/$2"; fi
 true
 EOF
+  if [ "$METADATA" = postgres ]; then drop_schema; fi
   log "stop: units stopped, filesystem unmounted and deleted, client cleaned"
 }
 

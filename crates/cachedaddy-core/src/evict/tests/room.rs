@@ -4,10 +4,11 @@
 //! whatever room a test sets, so nothing here depends on the disk the tests run on. The wrapper
 //! hides that a filesystem's open reads outlive a delete, so the stores here stand for ones other
 //! processes may read, and keep `orphan_grace_min`; [`single`] stores show a single node's
-//! sweep, which has no such floor.
+//! sweep, which has no such floor, and [`one_machine`] stores processes sharing a filesystem on
+//! one machine, which the blob store tells the sweep has none either.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use cachedaddy_api::{
@@ -28,6 +29,8 @@ struct Room {
     total: u64,
     available: AtomicU64,
     spool_disk: bool,
+    /// The silences the sweep asked [`BlobStore::every_read_outlives_delete`] with.
+    asked: Mutex<Vec<Duration>>,
 }
 
 impl Room {
@@ -36,6 +39,7 @@ impl Room {
             total,
             available: AtomicU64::new(available),
             spool_disk: false,
+            asked: Mutex::default(),
         })
     }
 
@@ -45,17 +49,20 @@ impl Room {
             total,
             available: AtomicU64::new(available),
             spool_disk: true,
+            asked: Mutex::default(),
         })
     }
 }
 
 /// A blob store that reports the room `room` says, and otherwise is `inner`; its open reads
-/// outlive a delete if `outlive` says so.
+/// outlive a delete if `outlive` says so, and it answers whether a delete cuts no read anywhere
+/// as `inner` does if `every` says so (else no).
 #[derive(Debug)]
 struct Roomy {
     inner: Arc<dyn BlobStore>,
     room: Arc<Room>,
     outlive: bool,
+    every: bool,
 }
 
 impl BlobStore for Roomy {
@@ -91,6 +98,14 @@ impl BlobStore for Roomy {
     fn open_reads_outlive_delete(&self) -> bool {
         self.outlive && self.inner.open_reads_outlive_delete()
     }
+    fn every_read_outlives_delete(&self, silent: Duration) -> BoxFuture<'_, Result<bool>> {
+        self.room.asked.lock().unwrap().push(silent);
+        if self.every {
+            self.inner.every_read_outlives_delete(silent)
+        } else {
+            Box::pin(std::future::ready(Ok(false)))
+        }
+    }
 }
 
 /// Grace 10 minutes, at least 1 minute short of room, which is below 10%.
@@ -111,6 +126,7 @@ async fn roomy(room: &Arc<Room>) -> Store {
             inner,
             room,
             outlive: false,
+            every: false,
         })
     })
     .await
@@ -125,6 +141,23 @@ async fn single(room: &Arc<Room>) -> Store {
             inner,
             room,
             outlive: true,
+            every: false,
+        })
+    })
+    .await
+}
+
+/// A store whose blob store reports `room`, standing for processes on one machine sharing its
+/// filesystem (replicas or a handover with PostgreSQL metadata): the filesystem store answers
+/// whether a delete cuts no read anywhere from its `readers/`.
+async fn one_machine(room: &Arc<Room>) -> Store {
+    let room = Arc::clone(room);
+    Store::with(move |inner| {
+        Arc::new(Roomy {
+            inner,
+            room,
+            outlive: false,
+            every: true,
         })
     })
     .await
@@ -285,6 +318,72 @@ async fn on_a_single_node_short_of_room_orphans_go_whatever_their_age() {
     assert_eq!(s.metadata.orphaned_size().await.unwrap(), 0);
 }
 
+/// Processes sharing a filesystem on one machine: an open file outlives its unlink whichever of
+/// them unlinks it, and a read not yet open finds the blob gone and fetches it again, so the
+/// blob store says a delete cuts no read anywhere. Short of room the oldest orphans then go
+/// whatever their age, as on a single node, and only what a read here uses stays. The store is
+/// asked once the orphans are listed, a process silent for `orphan_grace_min` taken to be gone.
+#[tokio::test]
+async fn on_one_machine_short_of_room_orphans_go_whatever_their_age() {
+    let room = Room::new(1000, 0);
+    let s = one_machine(&room).await;
+    let past_min = orphan(&s, "past-min", 1, 30, mins(2)).await;
+    let within_min = orphan(&s, "within-min", 2, 30, Duration::from_secs(30)).await;
+    let read = orphan(&s, "read", 3, 30, Duration::from_secs(5)).await;
+    let just = orphan(&s, "just", 4, 30, Duration::ZERO).await;
+    let (reading, _) = s.fetcher.eviction_parts().pins.pin(None, Some(read)).await;
+
+    let none = limits(Vec::new(), None, 95);
+    let evictor = evictor_with(&s.fetcher, &s.metrics, &none, short_of_room()).await;
+    assert_eq!(evictor.pass().await.unwrap().deleted, 3);
+    assert!(!stored(&s, past_min).await);
+    assert!(
+        !stored(&s, within_min).await,
+        "younger than orphan_grace_min, and gone"
+    );
+    assert!(!stored(&s, just).await, "orphaned just now, and gone");
+    assert!(stored(&s, read).await, "in use here: kept");
+    assert!(
+        grace_in_effect(&s.metrics) < 60.0,
+        "the grace in effect went below orphan_grace_min"
+    );
+    assert_eq!(*room.asked.lock().unwrap(), [mins(1)]);
+    drop(reading);
+}
+
+/// A process on another kernel showed itself in the store's `readers/` (a replica on another
+/// machine over a network filesystem): a delete could cut its read, so orphans younger than
+/// `orphan_grace_min` stay, short of room or with a full disk. Once it has been silent past the
+/// floor and three heartbeats, they go.
+#[tokio::test]
+async fn another_kernel_reading_keeps_the_floor_until_it_falls_silent() {
+    let room = Room::new(1000, 0);
+    let s = one_machine(&room).await;
+    let past_min = orphan(&s, "past-min", 1, 30, mins(2)).await;
+    let within_min = orphan(&s, "within-min", 2, 30, Duration::from_secs(30)).await;
+    let other = s.dir.path().join("blobs/readers/another-kernel.1-2-3");
+    let marker = std::fs::File::create(&other).unwrap();
+
+    let none = limits(Vec::new(), None, 95);
+    let evictor = evictor_with(&s.fetcher, &s.metrics, &none, short_of_room()).await;
+    assert_eq!(evictor.pass().await.unwrap().deleted, 1);
+    assert!(!stored(&s, past_min).await);
+    assert!(
+        stored(&s, within_min).await,
+        "another kernel may read it: kept"
+    );
+    s.fetcher.eviction_parts().pins.disk_full();
+    assert_eq!(evictor.pass().await.unwrap().deleted, 0);
+    assert!(stored(&s, within_min).await, "not even for a full disk");
+
+    // Silent for the floor and three heartbeats: taken to be gone.
+    marker
+        .set_modified(SystemTime::now() - mins(1) - Duration::from_secs(31))
+        .unwrap();
+    assert_eq!(evictor.pass().await.unwrap().deleted, 1);
+    assert!(!stored(&s, within_min).await);
+}
+
 #[tokio::test]
 async fn with_room_no_orphan_goes_early() {
     // 100 bytes left of 1000: at the 10% mark, which is not below it.
@@ -434,6 +533,7 @@ async fn orphaned_hello_short_of_room() -> Orphaned {
                 inner: blob,
                 room: reported,
                 outlive: false,
+                every: false,
             });
             let gated: Arc<dyn MetadataStore> = Arc::new(Gated {
                 inner: metadata,
@@ -553,6 +653,7 @@ async fn reporting(room: &Arc<Room>) -> (Harness, super::Evictor) {
                 inner: blob,
                 room,
                 outlive: true,
+                every: false,
             });
             (blob, metadata)
         })),

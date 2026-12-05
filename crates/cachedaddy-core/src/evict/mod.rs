@@ -24,7 +24,9 @@
 //! the pin, the block, the blob's lease and `forget_orphan`, none of which depends on the grace.
 //! What does is a read on another replica, whose bounds derive from the shortest grace a sweep
 //! may use ([`settings::Eviction::grace_floor`]). A single process on a filesystem has no such
-//! read, so there the oldest orphans go whatever their age (`Inner::floor`).
+//! read, so there the oldest orphans go whatever their age (`Inner::floor`); nor do processes
+//! sharing a filesystem on one machine, which the blob store tells the sweep each time it would
+//! delete one younger than the floor ([`BlobStore::every_read_outlives_delete`]).
 
 mod policy;
 mod reconcile;
@@ -145,7 +147,8 @@ struct Inner {
     metrics: EvictionMetrics,
     settings: settings::Eviction,
     /// The shortest age at which an orphan may go short of room: `orphan_grace_min`, unless
-    /// nothing outside this process can be reading one (see [`Inner::floor`]).
+    /// nothing outside this process can be reading one (see [`Inner::floor`]), or the blob store
+    /// says, when asked, that a delete cuts no read anywhere.
     floor: Duration,
     config: Mutex<Arc<Config>>,
     /// One pass at a time.
@@ -597,11 +600,6 @@ impl Inner {
         }
     }
 
-    /// Deletes the blobs orphaned before the grace period that are still unreferenced and not
-    /// in use, here or on another replica; short of room, the oldest orphans past
-    /// `orphan_grace_min` too, until the shortfall is freed. Then, at most hourly, has the blob
-    /// store clean what crashed puts left. Only while this replica holds the sweep's lease:
-    /// another replica sweeping now skips it.
     /// The shortest age at which an orphan may go short of room. The grace keeps an orphan's
     /// bytes for reads this process cannot see: another replica's, or the old process's during
     /// a handover. Within the process pins cover every read. So with a metadata store one
@@ -609,7 +607,10 @@ impl Inner {
     /// delete (a filesystem), there is none to keep them for, and short of room any orphan
     /// nothing here uses may go: what orphans hold on the disk is then bounded by what is
     /// orphaned between two passes, not by `orphan_grace_min` of churn. Otherwise it is
-    /// `orphan_grace_min` (the configured grace if shorter).
+    /// `orphan_grace_min` (the configured grace if shorter), and an orphan younger goes only
+    /// when the blob store says, once the sweep has listed it, that a delete cuts no read in
+    /// any process ([`Inner::every_read_outlives_delete`]): processes sharing a filesystem on one
+    /// machine, with PostgreSQL metadata or during a handover.
     fn floor(
         settings: &settings::Eviction,
         metadata: &dyn MetadataStore,
@@ -622,6 +623,11 @@ impl Inner {
         }
     }
 
+    /// Deletes the blobs orphaned before the grace period that are still unreferenced and not
+    /// in use, here or on another replica; short of room, the oldest orphans past
+    /// `orphan_grace_min` too (younger ones as [`Inner::floor`] says), until the shortfall is
+    /// freed. Then, at most hourly, has the blob store clean what crashed puts left. Only while
+    /// this replica holds the sweep's lease: another replica sweeping now skips it.
     async fn sweep(&self, now: SystemTime, disk_full: bool) -> Result<Swept> {
         let Some(sweeping) = Holding::try_acquire(&self.coordinator, LeaseKey::Sweep).await? else {
             debug!("another replica is sweeping orphans; this pass leaves them to it");
@@ -691,12 +697,13 @@ impl Inner {
         short: Option<Short>,
     ) -> Result<Swept> {
         let grace = self.settings.orphan_grace.0;
-        let floor = self.floor;
-        // Orphans before `due` are past their full grace; short of room, those before `before`
-        // may go too, oldest first, until `need` bytes are freed.
+        // Orphans before `due` are past their full grace; short of room, those before `floor`
+        // may go too, oldest first, until `need` bytes are freed, and younger ones if the blob
+        // store says a delete cuts no read anywhere.
         let due = now.checked_sub(grace).unwrap_or(UNIX_EPOCH);
+        let floor = now.checked_sub(self.floor).unwrap_or(UNIX_EPOCH);
         let before = match short {
-            Some(_) => now.checked_sub(floor).unwrap_or(UNIX_EPOCH),
+            Some(_) => now,
             None => due,
         };
         let need = short.map_or(0, |short| short.bytes);
@@ -713,13 +720,17 @@ impl Inner {
                 }
             }
             let full = batch.len() == Victims::MAX;
+            // Asked after the listing: a process that started reading one of these before it
+            // was listed has shown itself by then.
+            let young = batch.iter().any(|orphan| orphan.orphaned_at > floor)
+                && self.every_read_outlives_delete().await;
             let mut forgotten = 0;
             for orphan in batch {
                 let digest = orphan.digest;
-                // Oldest first: once this one is within its grace and enough is freed, so is
-                // every one after it.
+                // Oldest first: once this one is within its grace and enough is freed, or younger
+                // than the floor while a delete may cut a read elsewhere, so is every one after it.
                 let within = orphan.orphaned_at >= due;
-                if within && swept.freed >= need {
+                if (within && swept.freed >= need) || (orphan.orphaned_at > floor && !young) {
                     break 'rounds;
                 }
                 if !sweeping.holds_for(LEASE_MARGIN) {
@@ -769,6 +780,22 @@ impl Inner {
         Ok(swept)
     }
 
+    /// Whether the blob store says a delete now cuts no read in any process
+    /// ([`BlobStore::every_read_outlives_delete`]), a process silent for the floor taken to be
+    /// gone. Always yes where the floor is already none.
+    async fn every_read_outlives_delete(&self) -> bool {
+        if self.floor.is_zero() {
+            return true;
+        }
+        match self.blob.every_read_outlives_delete(self.floor).await {
+            Ok(every) => every,
+            Err(error) => {
+                warn!(%error, "cannot tell whether another process may be reading the blob store; orphans younger than orphan_grace_min stay");
+                false
+            }
+        }
+    }
+
     /// Counts what a sweep deleted, early or not, and records the grace in effect: the
     /// configured one; after an early sweep, the age of the youngest orphan it deleted; short of
     /// room with nothing it could delete early, the shortest. Warns if it is still short.
@@ -780,7 +807,7 @@ impl Inner {
         }
         let in_effect = match (short, swept.youngest_early) {
             (Some(short), Some(youngest)) => {
-                let in_effect = now.duration_since(youngest).unwrap_or_default().max(floor);
+                let in_effect = now.duration_since(youngest).unwrap_or_default();
                 self.metrics
                     .early_sweeps
                     .add(1, &[KeyValue::new("trigger", short.trigger)]);

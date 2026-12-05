@@ -3,8 +3,9 @@ misses that fill the store and push eviction), some again (hits), a share sent c
 origin, and check every body byte for byte (content.py).
 
 Usage: drive.py <workers> <seconds> <MiB> <hit share> <chunked share> <out.csv>
-Environment: CHURN_ADDR (host:port of the cache), CHURN_HOST (the Host header), CHURN_RUN (a
-name that keeps this run's files apart from an earlier run's).
+Environment: CHURN_ADDR (host:port of the cache; several, comma-separated, for replicas: worker w
+uses the (w mod n)th), CHURN_HOST (the Host header), CHURN_RUN (a name that keeps this run's files
+apart from an earlier run's).
 Writes one line a request: worker, start, end, name, status, bytes, ok (1: whole and right).
 """
 
@@ -20,7 +21,7 @@ import content
 
 workers, seconds, mib = int(sys.argv[1]), float(sys.argv[2]), int(sys.argv[3])
 hit_share, chunked_share, out = float(sys.argv[4]), float(sys.argv[5]), sys.argv[6]
-addr, host, run = os.environ["CHURN_ADDR"], os.environ["CHURN_HOST"], os.environ.get("CHURN_RUN", "r")
+addrs, host, run = os.environ["CHURN_ADDR"].split(","), os.environ["CHURN_HOST"], os.environ.get("CHURN_RUN", "r")
 lock = threading.Lock()
 rows = []
 end_at = time.time() + seconds
@@ -68,7 +69,7 @@ def worker(w):
         start = time.time()
         try:
             if conn is None:
-                h, p = addr.rsplit(":", 1)
+                h, p = addrs[w % len(addrs)].rsplit(":", 1)
                 conn = http.client.HTTPConnection(h, int(p), timeout=120)
             status, got, ok = fetch(conn, name)
         except (OSError, http.client.HTTPException) as e:
