@@ -31,7 +31,7 @@
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
 # shellcheck disable=SC2016
 E2E_UNIT=${E2E_CRAN_UNIT:-cachedaddy-cran}
-E2E_ADMIN=${E2E_CRAN_ADMIN:-127.0.0.1:28201}
+E2E_ADMIN=${E2E_CRAN_ADMIN:-127.0.0.1:28250}
 # The run's logs and checks name the test machines: kept outside the repository.
 E2E_OUT=${E2E_OUT:-${TMPDIR:-/tmp}/cachedaddy-e2e-cran}
 # shellcheck source=lib.sh
@@ -40,7 +40,7 @@ E2E_OUT=${E2E_OUT:-${TMPDIR:-/tmp}/cachedaddy-e2e-cran}
 set +e
 
 E2E_BINARY=${E2E_BINARY:-cachedaddy/target/release/cachedaddy} # on the server, from its home
-PORT=${E2E_CRAN_PORT:-18201}
+PORT=${E2E_CRAN_PORT:-18250}
 HOST=${E2E_CRAN_HOST:-$E2E_SERVER_ADDR}
 BASE="http://$HOST:$PORT/cran"
 BIOC="http://$HOST:$PORT/bioc"

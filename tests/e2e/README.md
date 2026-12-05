@@ -21,7 +21,11 @@ The scripts run on an orchestrating machine and do all their work over SSH on tw
 The scripts for one ecosystem or feature each run their own unit (`cachedaddy-<name>`, with a
 system user of that name, `/etc/<unit>`, `/usr/local/lib/<unit>` and `/var/lib/<unit>`); their
 `stop` (npm.sh's `cleanup`) removes all of it (`uninstall_unit` in [lib.sh](lib.sh)), so a round
-leaves no stale units behind. The generic tests' `cachedaddy` unit is kept between runs.
+leaves no stale units behind. The generic tests' `cachedaddy` unit is kept between runs. Each unit
+has its own default ports, so scripts run side by side with no variable set: the gate's
+`lint:e2e-ports` ([scripts/e2e-ports.sh](../../scripts/e2e-ports.sh)) fails when two scripts of
+different units default to one port (the clashes that predate it are in
+[ports-allowlist](ports-allowlist), a list that only shrinks). A new script takes a free port.
 
 The orchestrating machine needs bash, ssh (key access, no prompts), scp, jq and coreutils. Both
 hosts need passwordless sudo, curl, jq, bc and nftables; the server also openssl, python3,
@@ -670,9 +674,8 @@ served, and `mix deps.get` of the lock to fail.
 
 ## The CRAN cache
 
-[cran.sh](cran.sh) runs on its own unit (`cachedaddy-cran`, plain HTTP on port 18201, admin on
-`127.0.0.1:28201`, data in `/var/lib/cachedaddy-cran`; the same defaults as hex.sh, so set
-`E2E_CRAN_PORT` and `E2E_CRAN_ADMIN` to run both at once): a `cran` cache with CRAN
+[cran.sh](cran.sh) runs on its own unit (`cachedaddy-cran`, plain HTTP on port 18250, admin on
+`127.0.0.1:28250`, data in `/var/lib/cachedaddy-cran`): a `cran` cache with CRAN
 (`E2E_CRAN_UPSTREAM`, cloud.r-project.org) at `/cran` and Bioconductor
 (`E2E_CRAN_BIOC_UPSTREAM`) at `/bioc`, every default. `client` installs R from the client's
 distribution (`E2E_CRAN_APT`: `r-base-core` and `r-base-dev`, under the client lock). The set is
@@ -764,8 +767,8 @@ by file name, which the cache answers 404, so brew falls back to ghcr.io (the do
 
 ## The Go vulnerability database cache
 
-[govulndb.sh](govulndb.sh) runs on its own unit (`cachedaddy-govulndb`, plain HTTP on port 18202,
-admin on `127.0.0.1:28202`, data in `/var/lib/cachedaddy-govulndb`): the `go-vulndb` preset of
+[govulndb.sh](govulndb.sh) runs on its own unit (`cachedaddy-govulndb`, plain HTTP on port 18252,
+admin on `127.0.0.1:28252`, data in `/var/lib/cachedaddy-govulndb`): the `go-vulndb` preset of
 `http` at `/govulndb`. `client` installs Go with mise and govulncheck (pinned, `go install
 golang.org/x/vuln/cmd/govulncheck@<version>`) on the client, and writes a small module that calls
 into a version of `golang.org/x/text` with known vulnerabilities. The variables `E2E_GOVULNDB_*`

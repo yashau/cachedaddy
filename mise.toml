@@ -550,6 +550,12 @@ description = "Fail if a Rust file is over 1000 lines"
 # Raw lines, comments and blanks included; scripts/loc-gate.sh says why.
 run = "scripts/loc-gate.sh"
 
+[tasks."lint:e2e-ports"]
+description = "Fail if two end-to-end scripts default to the same port"
+# Each script runs on the shared test server beside the others; scripts/e2e-ports.sh says how ports
+# are read, and tests/e2e/ports-allowlist holds the clashes that predate the check.
+run = "scripts/e2e-ports.sh"
+
 [tasks."audit"]
 description = "RustSec advisories against Cargo.lock (fetches the advisory database)"
 # A known vulnerability or warning (unmaintained, unsound, yanked) in any locked crate fails
@@ -611,8 +617,8 @@ echo "  git push origin $tag"
 # job runs exactly the tasks `mise run ci` runs locally and nothing is written out twice. A task
 # added to the gate goes into one of these groups (or stands beside them in `ci`), and CI runs it.
 [tasks."ci:lint"]
-description = "The gate's checks that build no Rust: formatting, workflows, the lock, manifests, the Dockerfile, OpenAPI, file size, the release script, the docs site (CI's lint job)"
-depends = ["fmt:check", "lint:actions", "lint:zizmor", "lint:pinact", "lint:lock", "lint:k8s", "lint:docker", "lint:openapi", "lint:loc", "test:release", "docs:lint"]
+description = "The gate's checks that build no Rust: formatting, workflows, the lock, manifests, the Dockerfile, OpenAPI, file size, e2e ports, the release script, the docs site (CI's lint job)"
+depends = ["fmt:check", "lint:actions", "lint:zizmor", "lint:pinact", "lint:lock", "lint:k8s", "lint:docker", "lint:openapi", "lint:loc", "lint:e2e-ports", "test:release", "docs:lint"]
 
 [tasks."ci:clippy"]
 description = "Clippy over the workspace and over each feature set (CI's clippy job)"
