@@ -13,6 +13,10 @@
 //! and `If-Range` did not match) carries on as the whole fetch when its validator and length are
 //! the first answer's, the bytes so far being the same; anything else that says the object
 //! changed fails the fetch, since clients already have bytes of the old one (R17).
+//!
+//! Below the blob store's disk's free-space floor the parts stop: the rest of the object, from
+//! the end of the contiguous prefix, is asked in one range and relayed to the waiting clients
+//! through memory as it arrives ([`super::tail`]), hashed as it passes; nothing is stored.
 
 use std::future::Future;
 use std::io;
@@ -30,8 +34,10 @@ use super::flight::Flight;
 use super::memory::Reservation;
 use super::spool::Spool;
 use super::stream::next;
+use super::tail::RELAY;
 use super::upstream::{Answer, Call, Failure};
 use super::{AbortOnDrop, FETCH_BUFFER, Hashes, Inner, Job};
+use crate::reserve::BelowFloor;
 use crate::settings;
 
 /// How many times one part is asked at most, its first try included.
@@ -209,6 +215,8 @@ impl Progress {
 
 /// Why a part gave up.
 enum PartError {
+    /// The blob store's disk fell below its free-space floor: the spool may not grow there.
+    BelowFloor,
     /// Answered `200`: the whole object, which may carry on as the fetch.
     Whole(Box<Answer>),
     /// The object is not the one the first answer named.
@@ -364,6 +372,7 @@ impl Inner {
             running.push(Box::pin(object.part(self, queued, None)));
             queued += 1;
         }
+        let mut below_floor = false;
         let mut published = 0u64;
         let mut publish = |to: u64| {
             if to > published {
@@ -395,6 +404,10 @@ impl Inner {
                     }
                 }
                 Event::Done(_, Err(PartError::Whole(answer))) => break Ok(Some(answer)),
+                Event::Done(_, Err(PartError::BelowFloor)) => {
+                    below_floor = true;
+                    break Ok(None);
+                }
                 Event::Done(_, Err(PartError::Changed(reason))) => {
                     warn!(cache = %route.name, key = %job.key.key, reason, "the object changed upstream during a fetch in parts; the fetch fails");
                     break Err(format!(
@@ -409,11 +422,65 @@ impl Inner {
         };
         // The parts still running are stopped; what they wrote is recorded.
         drop(running);
+        let (url, upstream) = (object.url.clone(), object.upstream);
         drop(object);
         while let Ok((index, len)) = landing.try_recv() {
             progress.record(index, len);
         }
         publish(progress.prefix());
+        if below_floor {
+            // The rest in one range, in order, relayed through memory and hashed as it passes,
+            // after the prefix already spooled.
+            drop(hashing);
+            let at = progress.prefix();
+            let mut hashes = spool
+                .fold(0, at, Hashes::new(expected, all), Hashes::update)
+                .await
+                .map_err(|error| {
+                    self.spool_failed(route, &error, "cannot read the spool back");
+                    format!("cannot read the spool: {error}")
+                })?;
+            let Some(reserved) = self.memory.reserve(RELAY).await else {
+                return Err("no room in the memory cap to relay the body".to_owned());
+            };
+            spool.relay(at, reserved);
+            self.abandoned(route, "spool");
+            let (landed, mut landing) = mpsc::unbounded_channel();
+            let rest = Object {
+                job,
+                shape,
+                spool,
+                url,
+                upstream,
+                progress: landed,
+            };
+            let mut relayed = at;
+            let ended = {
+                let mut fetched = Box::pin(rest.span(self, 0, (at, size), None, Some(&mut hashes)));
+                loop {
+                    tokio::select! {
+                        biased;
+                        Some((_, len)) = landing.recv() => {
+                            relayed += len;
+                            publish(relayed);
+                        }
+                        ended = &mut fetched => break ended,
+                    }
+                }
+            };
+            while let Ok((_, len)) = landing.try_recv() {
+                relayed += len;
+            }
+            publish(relayed);
+            return match ended {
+                Ok(()) => Ok((hashes, size)),
+                Err(PartError::Changed(reason) | PartError::Failed(reason)) => Err(reason),
+                Err(PartError::Whole(_)) => {
+                    Err("upstream answered the rest of the object whole".to_owned())
+                }
+                Err(PartError::BelowFloor) => Err(BelowFloor.to_string()),
+            };
+        }
         if let Some(whole) = ended? {
             // Another answer for the object as it was: carry on with it from byte 0, rewriting
             // the same bytes, and serve past the prefix as it passes it.
@@ -422,6 +489,10 @@ impl Inner {
                 return Err("the object changed upstream during the fetch".to_owned());
             }
             info!(cache = %route.name, key = %job.key.key, "upstream answered a part whole; fetching the rest whole");
+            // Hashed as it arrives, in order from byte 0: past the floor the spool's tail is in
+            // memory, which the hasher could not read back.
+            drop(hashing);
+            let mut hashes = Hashes::new(expected, all);
             let mut body = whole.into_stream(&self.metrics);
             let mut written = 0u64;
             while let Some(chunk) = next(&mut body).await {
@@ -433,12 +504,20 @@ impl Inner {
                 if written + len > size {
                     return Err(format!("more than the {size} bytes upstream declared"));
                 }
-                self.spool_write(spool, written, chunk)
-                    .await
-                    .map_err(|error| {
-                        self.spool_failed(route, &error, "cannot write the spool");
-                        format!("cannot spool: {error}")
-                    })?;
+                hashes.update(&chunk);
+                // The same bytes as the prefix spooled already: only what lies past it is
+                // written.
+                let have = progress.prefix();
+                if written + len > have {
+                    let skip = have.saturating_sub(written);
+                    let piece = chunk.slice(usize::try_from(skip).unwrap_or(0)..);
+                    self.stream_write(route, spool, written + skip, piece, true)
+                        .await
+                        .map_err(|error| {
+                            self.spool_failed(route, &error, "cannot write the spool");
+                            format!("cannot spool: {error}")
+                        })?;
+                }
                 written += len;
                 publish(written.max(progress.prefix()));
             }
@@ -447,6 +526,7 @@ impl Inner {
                     "{written} bytes arrived, not the {size} upstream declared"
                 ));
             }
+            return Ok((hashes, size));
         } else if progress.prefix() != size {
             return Err(format!(
                 "{} bytes arrived, not the {size} upstream declared",
@@ -466,22 +546,35 @@ impl Inner {
 }
 
 impl Object<'_> {
-    /// Fetches part `index`, beginning with `first` (the object's first answer, for part 0):
-    /// written to the spool at its offset as it arrives, each piece reported, and what is left
-    /// asked again after a failure or a short answer.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "each answer a part may get, and its body"
-    )]
+    /// Fetches part `index`, beginning with `first` (the object's first answer, for part 0).
     async fn part(
         &self,
         inner: &Inner,
         index: usize,
-        mut first: Option<Answer>,
+        first: Option<Answer>,
     ) -> Result<(), PartError> {
-        let route = &self.job.route;
         let start = self.shape.part * index as u64;
         let end = (start + self.shape.part).min(self.shape.size);
+        self.span(inner, index, (start, end), first, None).await
+    }
+
+    /// Fetches the bytes `start..end`, reported as part `index`, beginning with `first`:
+    /// written to the spool at their offset as they arrive, hashed into `hashes` if given (they
+    /// arrive in order), each piece reported, and what is left asked again after a failure or a
+    /// short answer.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "each answer a part may get, and its body"
+    )]
+    async fn span(
+        &self,
+        inner: &Inner,
+        index: usize,
+        (start, end): (u64, u64),
+        mut first: Option<Answer>,
+        mut hashes: Option<&mut Hashes>,
+    ) -> Result<(), PartError> {
+        let route = &self.job.route;
         let want = end - start;
         let request =
             self.job.plan.upstreams.get(self.upstream).ok_or_else(|| {
@@ -571,8 +664,14 @@ impl Object<'_> {
                     Some(Ok(chunk)) => {
                         let take = chunk.len().min(usize::try_from(want - got).unwrap_or(0));
                         let chunk = chunk.slice(..take);
+                        if let Some(hashes) = hashes.as_deref_mut() {
+                            hashes.update(&chunk);
+                        }
                         if let Err(error) = inner.spool_write(self.spool, start + got, chunk).await
                         {
+                            if BelowFloor::caused(&error) {
+                                return Err(PartError::BelowFloor);
+                            }
                             inner.spool_failed(route, &error, "cannot write the spool");
                             return Err(PartError::Failed(format!("cannot spool: {error}")));
                         }

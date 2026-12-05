@@ -48,3 +48,33 @@ async fn two_objects_that_check_each_other_never_wait_on_each_other() {
     );
     h.stop().await;
 }
+
+/// While admission is closed, misses are served uncached and their checksum documents read
+/// uncached beside them: the same objects are refused, or served, as when they are fetched.
+#[tokio::test]
+async fn served_uncached_an_object_never_waits_on_itself_either() {
+    let h = Harness::new().await;
+    h.fetcher.eviction_parts().pins.reserved.close();
+    for path in ["/cs/hello", "/cx/hello"] {
+        let reply = get(&h, path).await;
+        assert_eq!(reply.status, 500, "{path}: {reply:?}");
+    }
+    assert_eq!(
+        h.upstream.count("/hello"),
+        0,
+        "refused before it was fetched"
+    );
+    // `ca` reads `cb` beside it, uncached, whose read of `ca` is refused: `ca` is served.
+    let reply = get(&h, "/ca/hello").await;
+    assert_eq!(
+        (reply.status, reply.text().as_str()),
+        (200, "hello world"),
+        "{reply:?}"
+    );
+    assert_eq!(
+        h.metric("cachedaddy_passed_uncached_total"),
+        2,
+        "`ca`, `cb`"
+    );
+    h.stop().await;
+}

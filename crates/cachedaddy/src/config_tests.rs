@@ -49,6 +49,7 @@ low_water = 90
 orphan_grace = "20m"
 orphan_grace_min = "45s"
 free_space_low = "15GiB"
+free_space_min = "2%"
 capacity = "2TB"
 
 [stats]
