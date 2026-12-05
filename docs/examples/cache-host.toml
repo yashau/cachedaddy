@@ -50,11 +50,13 @@ allow = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "::1/12
 
 # Plain HTTP for apt alone (`listeners` on each cache below): apt verifies every repository's
 # signature itself, and machines that do not yet trust the certificate (a fresh install, a base
-# image) can still use the cache. Every other cache stays on HTTPS.
+# image) can still use the cache. Every other cache stays on HTTPS, and a plain-HTTP request for
+# one is sent there (308); a name the server does not serve stays 404.
 [[listener]]
 name = "http"
 address = "[::]:80"
 allow = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "::1/128"]
+redirect_to_https = true
 
 # Container images, at the root of their own name (dockerd's registry-mirrors and containerd's
 # hosts.toml ask for /v2/ there). Docker Hub is the default registry, so <name>/library/node and
