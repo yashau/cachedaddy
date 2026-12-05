@@ -462,10 +462,37 @@ refuses the unit's own upstream connections (an nftables rule on its user) past 
 runs `apk update` and `apk add` on the last good indexes; `stop` disables the unit, deletes its
 data and removes the images it pulled.
 
+## The Arch Linux (pacman) cache
+
+[arch.sh](arch.sh) runs on its own unit (`cachedaddy-arch`, plain HTTP on port 18251, admin on
+`127.0.0.1:28251`, data in `/var/lib/cachedaddy-arch`): one arch cache under `/arch`
+(`E2E_ARCH_PREFIX`) with an Arch Linux mirror's tree under `/archlinux` (`E2E_ARCH_UPSTREAM`, one
+URL or several mirrors separated by spaces), databases fresh for `E2E_ARCH_DATABASE_TTL` (300 s),
+and a `/signed` tree whose origin the `signed` step makes on the client (port
+`E2E_ARCH_ORIGIN_PORT`, 18253, which the server must reach; databases fresh for
+`E2E_ARCH_SIGNED_TTL`, 30 s). It needs `E2E_SERVER`, `E2E_CLIENT`, the binary (`E2E_BINARY`), nft
+on the server and podman on the client; `E2E_ARCH_*` at its top change the set, the image and the
+timings. About 200 MB from the internet:
+
+```sh
+./arch.sh setup install signed parallel stale stop
+```
+
+`install` is `pacman -Syu` of the set in Arch Linux containers, cold then warm (nothing upstream),
+every package fetched cold counted as verified against its sync database (the unit logs checksum
+verification at debug), the packages compared cold against warm and with the mirror's; `signed`
+starts an origin container that signs its repository's database with a key made at run time
+(`repo-add --sign`), has a client trusting that key refresh with `SigLevel = Required
+DatabaseRequired`, republishes, and refreshes again within and past the TTL, pacman verifying the
+signature each time; `parallel` empties the store and runs 16 containers' `pacman -Syu` at once,
+counting upstream fetches against the objects; `stale` refuses the unit's own upstream connections
+(an nftables rule on its user) past the database TTL and runs `pacman -Syu` on the last good
+databases; `stop` disables the unit, deletes its data and removes the images it pulled.
+
 ## The FreeBSD pkg cache
 
-[freebsd.sh](freebsd.sh) runs on its own unit (`cachedaddy-freebsd`, plain HTTP on port 18253,
-admin on `127.0.0.1:28253`, data in `/var/lib/cachedaddy-freebsd`): one freebsd cache with
+[freebsd.sh](freebsd.sh) runs on its own unit (`cachedaddy-freebsd`, plain HTTP on port 18257,
+admin on `127.0.0.1:28257`, data in `/var/lib/cachedaddy-freebsd`): one freebsd cache with
 `pkg.FreeBSD.org`'s tree under `/freebsd` (`E2E_FREEBSD_UPSTREAM`), its host as an alias for proxy
 mode, the catalogue fresh for `E2E_FREEBSD_INDEX_TTL` (420 s). The client is the real pkg, built
 for Linux on the client from its release tarball (`E2E_FREEBSD_PKG_VERSION`, 2.9.4, its SHA-256

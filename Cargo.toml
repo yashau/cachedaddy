@@ -42,6 +42,7 @@ cachedaddy-mirror = { path = "crates/cachedaddy-mirror" }
 cachedaddy-proto-actions = { path = "crates/cachedaddy-proto-actions" }
 cachedaddy-proto-apk = { path = "crates/cachedaddy-proto-apk" }
 cachedaddy-proto-apt = { path = "crates/cachedaddy-proto-apt" }
+cachedaddy-proto-arch = { path = "crates/cachedaddy-proto-arch" }
 cachedaddy-proto-composer = { path = "crates/cachedaddy-proto-composer" }
 cachedaddy-proto-conda = { path = "crates/cachedaddy-proto-conda" }
 cachedaddy-proto-cpan = { path = "crates/cachedaddy-proto-cpan" }
