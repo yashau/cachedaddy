@@ -52,6 +52,15 @@ spool is also what waiting clients read). Then:
   last 1024 opened for 30 s, so a hot object's hit costs no `open` or `fstat` (a sixth of a busy
   server's time on small files before); `delete` forgets an object's file at once, so its space
   is freed as soon as the readers that have it are done.
+  Each open store also shows itself in `<path>/readers/<kernel>.<id>`, an empty file named by the
+  kernel it runs on (`/proc/sys/kernel/random/boot_id`, which containers share with their host;
+  `unknown` elsewhere), touched every 10 s by the filesystem's own clock and removed when the
+  store closes. From it the store answers `every_read_outlives_delete`: yes when the directory
+  is on a local filesystem (ext2/3/4, XFS, Btrfs, tmpfs, ZFS, F2FS, bcachefs or overlayfs, by
+  `statfs`) and no file of another kernel was touched within the silence the sweep allows and
+  30 s. Then every process reading the store shares this kernel, where an open file outlives its
+  unlink whoever unlinks it, and the sweep may delete orphans of any age short of room
+  ([*Short of room*](/concepts/eviction/overview)). A file a day old is removed.
   Its probe checks that the objects directory is there; its room is the filesystem's
   (`statvfs`: its size, and what an unprivileged process can still write), so the spool and the
   metadata store on the same disk count too.

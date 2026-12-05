@@ -6,6 +6,9 @@
 //!   ([`Digest::object_key`]).
 //! - `tmp/`: puts in progress. Each open store has its own directory there, `tmp/<id>/`, held
 //!   by an exclusive lock on `tmp/<id>.lock` for as long as the store is open.
+//! - `readers/<kernel>.<id>`: each open store's sign that it may be reading, naming the kernel it
+//!   runs on, so a sweep can tell whether a delete could cut a read in any process sharing the
+//!   directory ([`readers`]).
 //!
 //! A put streams its body into a new file in the store's own temporary directory; checks its
 //! size (not its digest, which the core verified before the put: hashing it again would cost
@@ -47,6 +50,10 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio_util::io::ReaderStream;
+
+mod readers;
+
+use self::readers::Shown;
 
 /// The chunk size of a read through [`BlobStore::get`] (the core serves hits from
 /// [`BlobStore::open_local`] instead).
@@ -97,6 +104,8 @@ pub struct FsBlobStore {
     /// Objects kept open for [`BlobStore::open_local`], in [`STRIPES`] maps by the digest's
     /// first byte. Digests: 8 of their bytes.
     open: [Mutex<DigestMap<Opened>>; STRIPES],
+    /// This store's file in `readers/`.
+    shown: Arc<Shown>,
 }
 
 /// An object kept open.
@@ -131,15 +140,24 @@ impl FsBlobStore {
             fs::create_dir_all(&tmp_root)?;
             sweep(&tmp_root)?;
             let (tmp, lock) = claim_tmp(&tmp_root)?;
-            Ok(Self {
+            let id = tmp
+                .file_name()
+                .map_or_default(|id| id.to_string_lossy().into_owned());
+            let shown = Shown::show(&root, &id)?;
+            Ok((objects, tmp, lock, shown))
+        })
+        .await
+        .map(|(objects, tmp, lock, mut shown)| {
+            shown.beat();
+            Self {
                 objects,
                 tmp,
                 lock,
                 next_temp: AtomicU64::new(0),
                 open: std::array::from_fn(|_| Mutex::new(DigestMap::default())),
-            })
+                shown: Arc::new(shown),
+            }
         })
-        .await
     }
 
     fn path_of(&self, digest: Digest) -> PathBuf {
@@ -375,6 +393,13 @@ impl BlobStore for FsBlobStore {
     /// A read holds the object's file open, and an open file keeps its bytes after the unlink.
     fn open_reads_outlive_delete(&self) -> bool {
         true
+    }
+
+    /// Yes when every process that showed itself in `readers/` within `silent` (and three
+    /// heartbeats) runs on this kernel, and the directory is on a local filesystem ([`readers`]).
+    fn every_read_outlives_delete(&self, silent: Duration) -> BoxFuture<'_, Result<bool>> {
+        let shown = Arc::clone(&self.shown);
+        Box::pin(blocking(move || shown.one_kernel(silent)))
     }
 }
 

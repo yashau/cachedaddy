@@ -14,18 +14,22 @@
 //!   the client reached it, when they name a path the cache serves.
 //! - Anything else (roles, the `v1` API, search, uploads) is 404 without asking upstream. Only
 //!   GET and HEAD; a write is 405.
+//! - A minimum release age and a denylist: a page of a collection's versions is served without
+//!   the versions held, a held version's document and artefact are refused (`aged`).
 
+mod aged;
 mod config;
 mod describe;
 mod json;
 mod layout;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use cachedaddy_api::{
-    BoxFuture, Bytes, CacheKey, Checksum, ChecksumDocument, Class, Document, Error, Headers,
-    Method, Plan, Request, Result, UpstreamRequest, links,
+    Aged, Artefact, BoxFuture, Bytes, CacheKey, Checksum, ChecksumDocument, Class, Document, Error,
+    Headers, Listing, Method, Plan, Releases, Request, Result, Source, Sourced, UpstreamRequest,
+    links,
 };
 use cachedaddy_mirror::path;
 
@@ -116,6 +120,21 @@ impl Galaxy {
             .ok()
             .filter(|found| found.located.kind == Kind::Artifact)
     }
+}
+
+/// The path below the cache of the document of an artefact's version, which names its sha256
+/// and dates it.
+fn version_document(found: &Found<'_>) -> Option<String> {
+    let (_, detail) = found.located.artifact.as_ref()?;
+    let mut path = joined(&found.above, false);
+    path.push_str(&joined(detail, true));
+    Some(path)
+}
+
+/// A collection's name as the policies match it: `<namespace>.<name>`, in lowercase, as Galaxy
+/// writes every name.
+fn collection_name(name: &str) -> String {
+    name.to_ascii_lowercase()
 }
 
 /// A link of a document fetched for `request`, pointed at the cache: one on any of the
@@ -236,14 +255,9 @@ impl cachedaddy_api::Protocol for Galaxy {
     /// An artefact is checked against the sha256 its version's document names, read through
     /// the cache like a client's request for it.
     fn checksum_documents(&self, request: &Request, _plan: &Plan) -> Vec<ChecksumDocument> {
-        let Some(found) = self.artifact(request) else {
+        let Some(path) = self.artifact(request).as_ref().and_then(version_document) else {
             return Vec::new();
         };
-        let Some((_, detail)) = &found.located.artifact else {
-            return Vec::new();
-        };
-        let mut path = joined(&found.above, false);
-        path.push_str(&joined(detail, true));
         vec![ChecksumDocument {
             path,
             headers: Headers::new(),
@@ -287,6 +301,84 @@ impl cachedaddy_api::Protocol for Galaxy {
     /// Only an artefact; a document is rewritten whole.
     fn fetch_in_parts(&self, plan: &Plan) -> bool {
         matches!(plan.class, Class::Immutable) && !plan.rewrite
+    }
+
+    /// A page of a collection's versions and a version's document list versions; an artefact is
+    /// one version's, dated by its version's document.
+    fn aged(&self, request: &Request, _plan: &Plan) -> Option<Aged> {
+        if !matches!(request.method, Method::Get | Method::Head) {
+            return None;
+        }
+        let found = self.find(request).ok()?;
+        let package = collection_name(found.located.collection.as_deref()?);
+        match found.located.kind {
+            Kind::Listing | Kind::Version => Some(Aged::Listing(Listing {
+                package,
+                source: None,
+                view: String::new(),
+            })),
+            Kind::Artifact => {
+                let (file, _) = found.located.artifact.as_ref()?;
+                let (_, _, version) = layout::artifact_name(file)?;
+                Some(Aged::Artefact(Artefact {
+                    package,
+                    version: version.to_owned(),
+                    released: None,
+                    listing: Source::path(version_document(&found)?),
+                }))
+            }
+            Kind::Root | Kind::Collection => None,
+        }
+    }
+
+    /// Each version's `created_at`; a version without one it can read is held.
+    fn release_times(
+        &self,
+        request: &Request,
+        document: &Document,
+        _sources: &[Sourced],
+        _cutoff: SystemTime,
+    ) -> Result<Releases> {
+        let versions = match self.find(request)?.located.kind {
+            Kind::Version | Kind::Artifact => aged::version_times(&document.body)?,
+            _ => aged::page_times(&document.body)?,
+        };
+        Ok(Releases {
+            versions,
+            more: Vec::new(),
+        })
+    }
+
+    /// A page without its held versions; a held version's own document refused.
+    fn withhold(
+        &self,
+        request: &Request,
+        document: Document,
+        _sources: &[Sourced],
+        held: &[String],
+    ) -> Result<Document> {
+        if held.is_empty() {
+            return Ok(document);
+        }
+        match self.find(request)?.located.kind {
+            // The version the document names, which is what was dated, whatever its path says.
+            Kind::Version
+                if aged::version_times(&document.body)?
+                    .iter()
+                    .any(|(version, _)| held.contains(version)) =>
+            {
+                Err(Error::NotFound)
+            }
+            Kind::Listing => Ok(Document {
+                body: Bytes::from(aged::withhold_page(&document.body, held)?),
+                headers: document.headers,
+            }),
+            _ => Ok(document),
+        }
+    }
+
+    fn package_name(&self, name: &str) -> String {
+        collection_name(name)
     }
 }
 

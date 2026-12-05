@@ -43,10 +43,12 @@ async fn objects_live_at_their_object_key() {
         digest.object_key(),
         format!("sha256/{}/{}/{hex}", &hex[..2], &hex[2..4])
     );
-    // Nothing but the object and this store's lock: the temporary file is gone.
+    // Nothing but the object, this store's lock and its sign in `readers/`: the temporary file
+    // is gone.
     let left: Vec<String> = files(dir.path())
         .into_iter()
         .filter(|file| Path::new(file).extension().is_none_or(|ext| ext != "lock"))
+        .filter(|file| !file.starts_with("readers/"))
         .collect();
     assert_eq!(left, [digest.object_key()]);
 }

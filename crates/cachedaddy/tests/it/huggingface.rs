@@ -28,7 +28,7 @@ use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use tokio::net::{TcpListener, TcpStream};
 
-mod common;
+use crate::common;
 
 const COMMIT: &str = "1110a243fdf4706b3f48f1d95db1a4f5529b4d41";
 /// Weights in LFS, kept on the CDN.

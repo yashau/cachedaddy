@@ -115,11 +115,12 @@ run = "cargo test --workspace --locked"
 [tasks."test:docs"]
 description = "The tests that read README.md and the docs site's pages (part of test), and the site's build and lint"
 # What CI runs instead of the gate for a change to README.md or the site's pages and other
-# documentation alone (scripts/ci-scope.sh): crates/cachedaddy/tests/docs.rs is the only code
+# documentation alone (scripts/ci-scope.sh): crates/cachedaddy/tests/it/docs.rs is the only code
 # that reads them, and docs:lint builds the site and checks its pages and links. Across the
-# workspace, so cargo resolves features as the gate does and reuses the cached build.
+# workspace, so cargo resolves features as the gate does and reuses the cached build; the docs
+# module is in the binary crate's one test binary (`it`), selected by its path.
 depends = ["docs:lint"]
-run = "cargo test --workspace --locked --test docs"
+run = "cargo test --workspace --locked --test it docs::"
 
 # The documentation site in docs/: Nimbus (Astro) pages in docs/src/content/docs, dependencies
 # pinned in docs/package.json and docs/pnpm-lock.yaml, installed by pnpm. Vite+ (`vp`) runs the
@@ -403,7 +404,7 @@ description = "The PostgreSQL metadata store's and coordinator's tests against a
 # (see crates/cachedaddy-meta-pg/src/testing.rs). One PostgreSQL 18 (pinned in [tools]) on a
 # scratch directory, a throwaway password, loopback only, without fsync (nothing here needs to
 # survive a crash), gone with the job. Each test makes and drops a schema of its own. The
-# two-replica tests (crates/cachedaddy/tests/replicas.rs) need an S3 store too: one RustFS, as
+# two-replica tests (crates/cachedaddy/tests/it/replicas.rs) need an S3 store too: one RustFS, as
 # test:s3 starts it.
 wait_for = ["test", "test:s3"]
 run = """
@@ -445,12 +446,14 @@ echo "RustFS up with a bucket after $(( $(date +%s) - started ))s"
 # The PostgreSQL crates' integration tests (the conformance suites and their own), the binary's
 # (the dump commands) and the two-replica tests, selected across the workspace so cargo resolves
 # features as the gate did and reuses its build. The other conformance suites run again with them,
-# in under a second.
-PGHOST=127.0.0.1 PGPORT=5432 PGUSER=cachedaddy PGPASSWORD="$password" PGDATABASE=postgres \\
+# in under a second. The two-replica tests are a module of the binary crate's one test binary
+# (`it`), selected by their path, so the rest of it does not run again here.
+export PGHOST=127.0.0.1 PGPORT=5432 PGUSER=cachedaddy PGPASSWORD="$password" PGDATABASE=postgres \\
   CACHEDADDY_TEST_PG=1 CACHEDADDY_TEST_PG_TLS=disable \\
   CACHEDADDY_TEST_S3=1 CACHEDADDY_TEST_S3_ENDPOINT=http://127.0.0.1:9000 \\
-  CACHEDADDY_TEST_S3_BUCKET=cachedaddy-ci \\
-  cargo test --workspace --locked --test conformance --test pg --test replicas --bin cachedaddy
+  CACHEDADDY_TEST_S3_BUCKET=cachedaddy-ci
+cargo test --workspace --locked --test conformance --test pg --bin cachedaddy
+cargo test --workspace --locked --test it replicas::
 echo "test:pg took $(( $(date +%s) - started ))s"
 """
 
@@ -554,7 +557,7 @@ run = "hadolint Dockerfile"
 
 [tasks."lint:openapi"]
 description = "vacuum over the OpenAPI documents generated from the sample configuration"
-# The golden files of crates/cachedaddy/tests/docs.rs, which that test keeps equal to what the
+# The golden files of crates/cachedaddy/tests/it/docs.rs, which that test keeps equal to what the
 # code generates: errors fail (the OpenAPI 3.1 schema among them), warnings are reported.
 run = "vacuum lint --details --no-banner --fail-severity error crates/cachedaddy/tests/golden/openapi.json crates/cachedaddy/tests/golden/admin-openapi.json"
 
