@@ -14,11 +14,10 @@ astro.config.ts              # imports nimbus + defineNimbusConfig
 nimbus.json                  # records the last reviewed Nimbus package version
 src/
 ├── components.ts            # MDX globals — components every .mdx can use without an import
-├── components/              # AgentDirective, Header, Logo (the images in assets/), Render + ui/<slug>/
+├── components/              # AgentDirective, Header, Logo (the images in assets/) + ui/<slug>/
 ├── content/
-│   ├── docs/*.mdx
-│   └── partials/*.mdx       # referenced via <Render file="..." />
-├── content.config.ts        # registers docsCollection() + partialsCollection()
+│   └── docs/*.mdx
+├── content.config.ts        # registers docsCollection() + apiCollection()
 ├── layouts/                 # BaseLayout (NimbusHead), DocsLayout (sidebar/TOC/breadcrumbs)
 ├── lib/cn.ts                # Tailwind className merger
 ├── pages/
@@ -59,7 +58,7 @@ Content here. The page H1 comes from `title` — don't repeat it in the body.
 Rules:
 
 - **Components are PascalCase.** Register one in `src/components.ts` to use it in every `.mdx` without an import, or import it in the file that uses it. A pre-build validator catches unresolved names with a "did you mean" hint.
-- **Partials use `<Render file="..." />`.** Don't import `.mdx` directly. Shared content lives in `src/content/partials/<slug>.mdx`.
+- **Partials use `<Render file="..." />`.** Don't import `.mdx` directly. Shared content lives in `src/content/partials/<slug>.mdx`. This site has none yet, so it registers no partials collection and has no `Render` component (an empty collection makes the build warn, and `docs:build` fails on a warning): the first partial brings both back (see _New partial_).
 - **Icons use Nimbus's `Icon` + Phosphor.** `<Icon name="ph:<glyph>" class="w-4 h-4" />` from `@cloudflare/nimbus-docs/components/Icon.astro`. Glyphs: [phosphoricons.com](https://phosphoricons.com).
 - **Don't remove `<AgentDirective />` from `BaseLayout.astro`.** It points agents at `/llms.txt`.
 
@@ -68,7 +67,7 @@ Rules:
 | Goal                         | Action                                                                                                                                                                                                                                                                                                                                                                               |
 | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | New doc page                 | Create `src/content/docs/<slug>.mdx`. Sidebar picks it up.                                                                                                                                                                                                                                                                                                                           |
-| New partial                  | Create `src/content/partials/<slug>.mdx`. Use via `<Render file="<slug>" />`.                                                                                                                                                                                                                                                                                                        |
+| New partial                  | Create `src/content/partials/<slug>.mdx`. Use via `<Render file="<slug>" />`. The first one also registers `partials: defineCollection(partialsCollection())` in `src/content.config.ts` and restores the starter's `src/components/Render.astro` (`pnpm exec nimbus-docs diff src/components/Render.astro --apply`), registered in `src/components.ts`.                             |
 | UI from registry             | `pnpm exec nimbus-docs add <slug>`. Register in `src/components.ts` if used in MDX.                                                                                                                                                                                                                                                                                                  |
 | Feature recipe               | `pnpm exec nimbus-docs add <feature-slug> --print`. Prints the recipe for you to follow; it changes no files itself.                                                                                                                                                                                                                                                                 |
 | Check it builds              | `pnpm exec nimbus-docs check` — build-free preflight (env + structure + authoring + types). `--json` for an agent loop, `--fix` to repair what's safe.                                                                                                                                                                                                                               |

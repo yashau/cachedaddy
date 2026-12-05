@@ -8,7 +8,7 @@
 #   base       OS packages and mise (pinned, checksummed) on every host
 #   server     nginx (stopped), perf, the PostgreSQL client
 #   build      the C toolchain and sccache on the build host
-#   client     podman, maven and client/mise.toml's tools (node, python, pnpm, uv, oras, crane)
+#   client     podman, Docker, maven and client/mise.toml's tools (node, python, pnpm, uv, oras, crane)
 #   secrets    the lab's credentials and a test CA, made here once (LAB_STATE, mode 0600)
 #   backends   PostgreSQL and RustFS (backends/mise.toml), with those credentials
 #   connect    the credentials to the server (/etc/cachedaddy-test), then a TLS-checked psql and an

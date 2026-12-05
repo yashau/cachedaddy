@@ -47,6 +47,14 @@ not a package path is 404.
 | `PUT`/`POST` anything else (publish, login, `dist-tag add`, deprecate, unpublish's `PUT`) | 405 with `Allow: GET, HEAD` and `{"error": "unsupported: this npm cache is read-only: ..."}`, never asked upstream (R43) | | |
 | any other `/-/` path (whoami, tokens, orgs, teams, hooks, `/-/all`) | 404, never asked upstream | | |
 
+A rewritten document names the cache as the client reached it (each `dist.tarball`), so the core
+stores it under the key above plus `#base=` and that base URL:
+`/<name>#install-v1#base=https://npm.cache.example.org`. Each alias the cache answers on, and each
+non-default port, keeps its own copy, while spellings of one host (case, a trailing dot, the default
+port) share one (see [*Fetching, verifying and committing*](/concepts/fetcher/fetching)). Those are
+the keys the access log shows and a purge names ([*Purge a bad object*](/guides/purge)); tarballs
+and the other documents are stored under the key as the table has it.
+
 Writes are 405 rather than 400 for npm's own sake. npm-registry-fetch prints a failed request as
 `<status> <reason> - <METHOD> <url>`, then ` - <error>` when the body is JSON with an `error` (or
 `message`), and nothing of a plain-text body, so a refused `npm publish` reads `405 Method Not Allowed - PUT https://npm.cache.example.org/<name> - unsupported: this npm cache is read-only: ...`.

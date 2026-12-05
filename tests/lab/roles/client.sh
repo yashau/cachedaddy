@@ -1,12 +1,15 @@
 # shellcheck shell=bash
-# The client host, run as the SSH user (sudo for apt): Ubuntu's podman, maven and friends, and the
-# pinned tools of client/mise.toml (checksums in its mise.lock) for this user, activated in
-# ~/.bashrc. Expects client/mise.toml and mise.lock in $LAB_UPLOAD. Idempotent.
+# The client host, run as the SSH user (sudo for apt): Ubuntu's podman, Docker (for the Actions
+# runner's container jobs, tests/e2e/actions.sh), maven and friends, and the pinned tools of
+# client/mise.toml (checksums in its mise.lock) for this user, activated in ~/.bashrc. Expects client/mise.toml and mise.lock in $LAB_UPLOAD. Idempotent.
 # Remote snippets are single-quoted on purpose: they expand on the hosts.
 # shellcheck disable=SC2016
 set -euo pipefail
 sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get install -y -q --no-install-recommends podman uidmap slirp4netns passt \
-  maven default-jdk-headless python3-venv nginx-light >/dev/null
+  docker.io maven default-jdk-headless python3-venv nginx-light >/dev/null
+# Docker's daemon runs for the Actions runner's container jobs; actions.sh adds the runner's user to
+# the docker group.
+sudo systemctl enable --now -q docker
 # nginx is installed for tests that start their own (origins, comparisons): never the default site.
 sudo systemctl disable --now -q nginx 2>/dev/null || true
 
@@ -29,4 +32,4 @@ grep -q 'mise/shims' "$HOME/.bashrc" ||
 eval "$(mise activate bash --shims)"
 echo "client: node $(node --version), python $(python --version | cut -d' ' -f2), pnpm $(pnpm --version)," \
   "uv $(uv --version | cut -d' ' -f2), oras $(oras version | sed -n 's/^Version: *//p'), crane $(crane version)," \
-  "$(podman --version), maven $(mvn -B -v 2>/dev/null | sed -n '1s/Apache Maven \([^ ]*\).*/\1/p'), curl $(curl --version | sed -n '1s/curl \([^ ]*\).*/\1/p')"
+  "$(podman --version), $(docker --version | cut -d, -f1), maven $(mvn -B -v 2>/dev/null | sed -n '1s/Apache Maven \([^ ]*\).*/\1/p'), curl $(curl --version | sed -n '1s/curl \([^ ]*\).*/\1/p')"
