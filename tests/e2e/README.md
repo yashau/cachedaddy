@@ -873,6 +873,38 @@ upstream's artefacts byte for byte, that an artefact asked for before its versio
 verified against it (then a hit for a client, its `download_url` on the cache), and 404 outside
 the layout and 405 for a write without asking upstream; `stop` uninstalls the unit.
 
+## The Conan cache
+
+[conan.sh](conan.sh) runs on its own unit (`cachedaddy-conan`, plain HTTP on port 18259, admin on
+`127.0.0.1:28259`, data in `/var/lib/cachedaddy-conan`) with three conan caches: ConanCenter
+(`E2E_CONAN_UPSTREAM`) at `/conan` and, behind a `static` token made at run time, at
+`/conan-auth`; and at `/conan-local` a conan_server the script runs on the client (port 19259,
+reached from the server at `E2E_CLIENT_ADDR`), fresh for `E2E_CONAN_LOCAL_TTL` (30 s). It needs
+`E2E_SERVER`, `E2E_CLIENT` and the binary (`E2E_BINARY`); the client installs Conan and
+conan_server (`E2E_CONAN_VERSION`, pinned) from PyPI in a venv. Installs use a profile of settings
+ConanCenter builds binaries for (`E2E_CONAN_PROFILE`, GCC 13 on Linux x86_64) with
+`--build=never`, so nothing is compiled. About 30 MB from the internet:
+
+```sh
+./conan.sh setup client direct fresh cold warm list paths login update parallel stop
+```
+
+`direct` installs `E2E_CONAN_REQUIRES` (zlib by a version range, which Conan resolves with a
+search; spdlog, with fmt; openssl) straight from ConanCenter into an empty Conan home and records every package's
+reference with both revisions and a digest of its files; `cold` and `warm` install the same
+through the cache and must match, warm with nothing upstream. `list` compares `conan list` of a
+pattern, a recipe's revisions, a revision's binaries and a binary's revisions through the cache
+with ConanCenter's. `paths` checks with curl the ping's capabilities, that every file the cold run
+read equals upstream's and the SHA-256 upstream names, a HEAD, that two spellings of a search are
+one entry, and 404 for a missing recipe and a Conan 1 path (never asked upstream) and 405 for an
+upload. `login` checks that `/conan-auth` refuses Conan without credentials and works after
+`conan remote login` with the token. `update` uploads a header-only recipe to the conan_server,
+installs it through the cache, uploads a new revision, and expects `conan install --update` to
+keep the first revision until the cache's `latest` expires, and to get the second after.
+`parallel` empties the store and runs 16 installs at once under the client lock
+(`E2E_CLIENT_LOCK`), each resource fetched upstream once. `stop` uninstalls the unit, stops the
+conan_server and deletes the client's directory.
+
 ## The Go vulnerability database cache
 
 [govulndb.sh](govulndb.sh) runs on its own unit (`cachedaddy-govulndb`, plain HTTP on port 18252,

@@ -57,9 +57,8 @@ LOCAL_UPSTREAM=${E2E_CONAN_LOCAL_UPSTREAM:-http://$CLIENT_ADDR:$SERVER_PORT}
 LOCAL_TTL=${E2E_CONAN_LOCAL_TTL:-30}
 DIR=${E2E_CONAN_CLIENT_DIR:-e2e-conan} # on the client, under its home
 VERSION=${E2E_CONAN_VERSION:-2.34.0}
-# One reference per line, each installed by `--requires`.
-REQUIRES=${E2E_CONAN_REQUIRES:-'zlib/1.3.1
-fmt/12.1.0
+# One reference per line, each installed by `--requires`; a version range is resolved by a search.
+REQUIRES=${E2E_CONAN_REQUIRES:-'zlib/[>=1.3.1 <1.4]
 spdlog/1.16.0
 openssl/3.6.0'}
 # Settings ConanCenter builds binaries for (Linux, x86_64, GCC 13): `--build=never` then finds
