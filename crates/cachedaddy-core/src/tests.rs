@@ -11,6 +11,7 @@ mod ipv6;
 mod lifecycle;
 mod listeners;
 mod peers;
+mod redirect;
 mod routing;
 mod tls;
 

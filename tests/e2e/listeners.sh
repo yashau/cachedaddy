@@ -13,6 +13,10 @@
 #           no cache answers; over HTTPS they work.
 #   reload  `listeners = ["http", "https"]` for npm and SIGHUP: npm then answers over plain HTTP;
 #           the configuration put back and SIGHUP again: the 404 is back.
+#   redirect `redirect_to_https = true` on the plain listener and SIGHUP: apt still answers there;
+#           npm's name over plain HTTP is a 308 to the same URL on the TLS listener's port, for
+#           GET, HEAD and POST, which curl follows to npm's answer; an unknown name and an IP
+#           literal no cache serves stay 404 without a Location. Then the configuration put back.
 #   stop    uninstalls the unit (data, configuration, binary, user), removes the hosts line and
 #           the client's directory.
 # Needs sudo on both hosts, apt and npm on the client. Usage: listeners.sh <step>...
@@ -37,7 +41,8 @@ DEB=${E2E_LISTENERS_DEB:-hello}
 DIR=${E2E_LISTENERS_CLIENT_DIR:-e2e-listeners} # on the client, under its home
 MARK="# $E2E_UNIT"
 
-# The configuration, with npm's `listeners` as given.
+# The configuration, with npm's `listeners` as given, and `redirect_to_https` on the plain
+# listener when the second argument is `redirect`.
 config() {
   cat <<TOML
 [log]
@@ -58,6 +63,7 @@ path = "/var/lib/$E2E_UNIT/spool"
 [[listener]]
 name = "http"
 address = "0.0.0.0:$PORT"
+$([ "${2:-}" = redirect ] && echo "redirect_to_https = true")
 
 [[listener]]
 name = "https"
@@ -89,9 +95,9 @@ path = "/var/lib/$E2E_UNIT/metadata.redb"
 TOML
 }
 
-# Installs `config "$1"` as the unit's configuration; prints what check-config says of it.
+# Installs `config "$@"` as the unit's configuration; prints what check-config says of it.
 install_config() {
-  on_server "$E2E_UNIT" "$(config "$1" | base64 -w0)" <<'EOF'
+  on_server "$E2E_UNIT" "$(config "$@" | base64 -w0)" <<'EOF'
 set -eu
 unit=$1
 work=$(mktemp -p "$HOME")
@@ -253,6 +259,52 @@ EOF
     reply=$(fetch "https://$NPM_HOST:$TLS_PORT/$PACKAGE")
     grep -qx 200 <<<"$(head -1 <<<"$reply")"
     check $? "listeners: and still answers over HTTPS"
+    ;;
+
+  redirect)
+    install_config '["https"]' redirect | grep -Fx 'redirect_to_https = true' | sed 's/^/  /'
+    reload
+    # `<method> <url> [curl options...]`: the status, the Location and the body's first line.
+    asked() {
+      on_client "$DIR" "$@" <<'EOF'
+base=$HOME/$1 method=$2 url=$3; shift 3
+if [ "$method" = HEAD ]; then set -- -I "$@"; else set -- -X "$method" "$@"; fi
+code=$(curl -sS --cacert "$base/ca.pem" -o "$base/body" -D "$base/head" -w '%{http_code}' "$@" "$url")
+location=$(tr -d '\r' <"$base/head" | sed -n 's/^[Ll]ocation: //p' | tail -1)
+echo "$code ${location:--} $(head -c 120 "$base/body" | head -1)"
+EOF
+    }
+    apt=$(asked GET "http://$HOST:$PORT/ubuntu/dists/$SUITE/Release")
+    echo "  apt over plain HTTP: $apt"
+    [ "${apt%% *}" = 200 ]
+    check $? "listeners: with redirect_to_https, apt still answers over plain HTTP"
+    want="https://$NPM_HOST:$TLS_PORT/$PACKAGE?x=1"
+    ok=0
+    for method in GET HEAD POST; do
+      reply=$(asked "$method" "http://$NPM_HOST:$PORT/$PACKAGE?x=1")
+      echo "  $method npm over plain HTTP: $reply"
+      read -r code location _ <<<"$reply"
+      [ "$code" = 308 ] && [ "$location" = "$want" ] || ok=1
+    done
+    check "$ok" "listeners: npm's name over plain HTTP is a 308 to $want, method kept"
+    followed=$(asked GET "http://$NPM_HOST:$PORT/$PACKAGE" -L)
+    echo "  followed: $(cut -c1-80 <<<"$followed")"
+    [ "${followed%% *}" = 200 ] && grep -q '"name":"'"$PACKAGE"'"' <<<"$followed"
+    check $? "listeners: curl -L follows it to npm's answer over HTTPS"
+    ok=0
+    for host in nothing.listeners.example.test 192.0.2.1; do
+      reply=$(asked GET "http://$NPM_HOST:$PORT/$PACKAGE" -H "Host: $host")
+      echo "  Host $host: $reply"
+      read -r code location _ <<<"$reply"
+      [ "$code" = 404 ] && [ "$location" = - ] || ok=1
+    done
+    check "$ok" "listeners: an unknown name and an IP literal no cache serves stay 404, no Location"
+    install_config '["https"]' >/dev/null
+    reload
+    reply=$(asked GET "http://$NPM_HOST:$PORT/$PACKAGE")
+    echo "  redirect_to_https removed: $reply"
+    [ "${reply%% *}" = 404 ]
+    check $? "listeners: without it, npm over plain HTTP is 404 again"
     ;;
 
   stop)

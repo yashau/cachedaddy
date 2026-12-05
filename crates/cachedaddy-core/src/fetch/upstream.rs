@@ -981,6 +981,7 @@ pub(crate) mod ratelimit;
 mod redirect;
 mod token;
 
+pub(crate) use body::Upstream;
 use redirect::{
     Origin, Unfollowed, as_redirected, follow, is_redirect, method, origin, unbracketed,
 };

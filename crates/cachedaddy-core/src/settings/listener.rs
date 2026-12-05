@@ -41,6 +41,15 @@ pub struct Listener {
     /// TLS from certificate files or a certificate ACME keeps; plain HTTP if absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<Tls>,
+    /// On a plain-HTTP listener: a request no cache on it answers is answered `308` to the same
+    /// URL over HTTPS when a TLS listener serves that URL, else 404 as before (the docs, *TLS
+    /// and listeners*). Caches on the listener answer as ever.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub redirect_to_https: bool,
+    /// The port the redirect names; by default that of the TLS listener serving the URL, left
+    /// out of it when 443. For a TLS listener clients reach at another port (a port mapping).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub https_port: Option<u16>,
     /// Open connections at most; past it the listener stops accepting until one closes, so
     /// further clients wait in the kernel's backlog.
     #[serde(default = "default_max_connections")]
@@ -252,6 +261,8 @@ impl Listener {
             trusted_proxies: Vec::new(),
             forwarded_headers: ForwardedHeaders::default(),
             tls: None,
+            redirect_to_https: false,
+            https_port: None,
             max_connections: default_max_connections(),
             max_header_size: default_max_header_size(),
             header_timeout: default_header_timeout(),

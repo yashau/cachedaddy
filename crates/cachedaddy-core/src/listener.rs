@@ -85,6 +85,10 @@ pub(crate) struct Settings {
     pub(crate) trusted_proxies: Vec<AddrPrefix>,
     pub(crate) forwarded_headers: settings::ForwardedHeaders,
     pub(crate) tls: Option<Tls>,
+    /// `redirect_to_https`: a request no cache on this listener answers is redirected to a TLS
+    /// listener that serves it, at `https_port` when set.
+    pub(crate) redirect_to_https: bool,
+    pub(crate) https_port: Option<u16>,
     pub(crate) max_header_size: usize,
     pub(crate) header_timeout: Duration,
     pub(crate) body_timeout: Duration,
@@ -100,6 +104,8 @@ impl std::fmt::Debug for Settings {
             .field("trusted_proxies", &self.trusted_proxies)
             .field("forwarded_headers", &self.forwarded_headers)
             .field("tls", &self.tls.is_some())
+            .field("redirect_to_https", &self.redirect_to_https)
+            .field("https_port", &self.https_port)
             .field("max_header_size", &self.max_header_size)
             .field("header_timeout", &self.header_timeout)
             .field("body_timeout", &self.body_timeout)
@@ -167,6 +173,8 @@ impl Settings {
             trusted_proxies: listener.trusted_proxies.clone(),
             forwarded_headers: listener.forwarded_headers,
             tls,
+            redirect_to_https: listener.redirect_to_https,
+            https_port: listener.https_port,
             max_header_size: usize::try_from(listener.max_header_size.0).unwrap_or(usize::MAX),
             header_timeout: listener.header_timeout.0,
             body_timeout: listener.body_timeout.0,

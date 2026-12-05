@@ -18,6 +18,8 @@ A `[[listener]]` is a socket clients connect to. Caches answer on every listener
 | `trusted_proxies` | array of address prefixes | `[]` | Proxies whose forwarded headers are trusted for the client address and scheme. |
 | `forwarded_headers` | string | `"x-forwarded"` | The header family the trusted proxies set: `x-forwarded` (`X-Forwarded-For`, `-Proto`, `-Host`) or `forwarded` (RFC 7239). The other family is ignored. |
 | `tls` | table | none (plain HTTP) | TLS from certificate files or a certificate ACME keeps; see below. |
+| `redirect_to_https` | boolean | `false` | On a plain-HTTP listener: a request no cache on it answers gets `308` to the same URL over HTTPS when a TLS listener serves that URL; else 404 as before. Its own caches answer as ever. Refused on a TLS listener, and when no listener has `tls`. See [redirecting plain HTTP](/network/tls). |
+| `https_port` | integer | the TLS listener's port | The port the redirect names, for clients that reach HTTPS at another port than the listener binds. Only with `redirect_to_https`. 443 is left out of the URL. |
 | `max_connections` | integer | `1024` | Open connections at most; past it the listener stops accepting until one closes. At least 1. Restart to change on a kept listener. |
 | `max_header_size` | size | `"64KiB"` | The largest request head (request line and header fields; HTTP/2's header list). Larger gets 431. From 1 KiB to 1 MiB. |
 | `header_timeout` | duration | `"30s"` | How long a client has to send a whole request head; also the keep-alive idle limit for HTTP/1 and the TLS handshake limit. Longer than 0. |
@@ -41,6 +43,7 @@ A listener's `tls` takes either `cert` and `key`, or `certificate`, never both.
 
 - A cache that takes credentials (its `auth`, a `job_token`, or an `actions` cache) on a listener with neither `tls` nor `trusted_proxies` gets a warning: its credentials would cross the network in the clear.
 - Two listeners whose sockets would take the same connections (the same port, and the same address or a wildcard covering it) are refused.
+- `redirect_to_https` needs a plain-HTTP listener and at least one listener with `tls`; `https_port` needs `redirect_to_https`.
 
 ## Example
 
@@ -55,4 +58,11 @@ name = "internal-http"
 address = "0.0.0.0:8080"
 allow = ["10.0.0.0/8"]
 max_connections = 4096
+
+# Plain HTTP on :80 for the caches kept to it (their `listeners`); anything else is sent to
+# `public` with a 308, when `public` serves it.
+[[listener]]
+name = "http"
+address = "[::]:80"
+redirect_to_https = true
 ```
