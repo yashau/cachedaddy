@@ -22,7 +22,7 @@ type = "pypi"
 hosts = ["cache.example.org"]
 path_prefix = "/pytorch/cpu"
 upstream = "https://download.pytorch.org/whl/cpu/"
-file_hosts = ["download-r2.pytorch.org"]
+file_hosts = ["download-r2.pytorch.org", "files.pythonhosted.org"]
 
 [[cache]]
 name = "pytorch-cu128"
@@ -30,7 +30,7 @@ type = "pypi"
 hosts = ["cache.example.org"]
 path_prefix = "/pytorch/cu128"
 upstream = "https://download.pytorch.org/whl/cu128/"
-file_hosts = ["download-r2.pytorch.org"]
+file_hosts = ["download-r2.pytorch.org", "files.pythonhosted.org"]
 ```
 
 A client then names `https://cache.example.org/pytorch/cu128/simple` as its index.

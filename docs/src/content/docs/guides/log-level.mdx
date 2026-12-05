@@ -77,11 +77,12 @@ know where the permanent level lives.
    ```
 
 **Tip:** for detail from one part only, `level` also takes `tracing` filter directives, such as
-`info,cachedaddy::fetch=debug`. Send it URL-encoded:
+`info,cachedaddy_core::fetch=debug` (a target is a module's path, as each log line's `target`
+names it), in visible ASCII without spaces. Send it URL-encoded:
 
 ```sh
 curl -s -X POST -G -H "Authorization: Bearer $TOKEN" \
-  --data-urlencode 'level=info,cachedaddy::fetch=debug' --data-urlencode 'for=15m' \
+  --data-urlencode 'level=info,cachedaddy_core::fetch=debug' --data-urlencode 'for=15m' \
   http://127.0.0.1:9464/log-level
 ```
 
@@ -153,8 +154,8 @@ which ran out a second later:
 
 ```text
 {"timestamp":"2026-12-04T19:08:12.618800Z","level":"WARN","fields":{"message":"log level changed on request, until its time is up","level":"debug","was":"info","for":"30m","principal":"operator","client":"127.0.0.1"},"target":"cachedaddy_core::admin"}
-{"timestamp":"2026-12-04T19:08:12.624406Z","level":"WARN","fields":{"message":"log level changed on request, until its time is up","level":"info,cachedaddy::fetch=debug","was":"debug","for":"15m","principal":"operator","client":"127.0.0.1"},"target":"cachedaddy_core::admin"}
-{"timestamp":"2026-12-04T19:08:12.640265Z","level":"WARN","fields":{"message":"log level changed on request, until its time is up","level":"info","was":"info,cachedaddy::fetch=debug","for":"1s","principal":"operator","client":"127.0.0.1"},"target":"cachedaddy_core::admin"}
+{"timestamp":"2026-12-04T19:08:12.624406Z","level":"WARN","fields":{"message":"log level changed on request, until its time is up","level":"info,cachedaddy_core::fetch=debug","was":"debug","for":"15m","principal":"operator","client":"127.0.0.1"},"target":"cachedaddy_core::admin"}
+{"timestamp":"2026-12-04T19:08:12.640265Z","level":"WARN","fields":{"message":"log level changed on request, until its time is up","level":"info","was":"info,cachedaddy_core::fetch=debug","for":"1s","principal":"operator","client":"127.0.0.1"},"target":"cachedaddy_core::admin"}
 {"timestamp":"2026-12-04T19:08:13.640558Z","level":"WARN","fields":{"message":"log level back to the configured one: the temporary level's time is up","level":"info","was":"info"},"target":"cachedaddy_core::log_level"}
 ```
 

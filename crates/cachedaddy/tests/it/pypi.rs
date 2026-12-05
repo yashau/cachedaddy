@@ -842,7 +842,7 @@ fn check_config_accepts_the_example() {
         r#"index_paths = ["/simple"]"#,
         r#"upstream = "https://download.pytorch.org/whl/cpu""#,
         r#"upstream = "https://download.pytorch.org/whl/cu128""#,
-        r#"file_hosts = ["download-r2.pytorch.org"]"#,
+        r#"file_hosts = ["download-r2.pytorch.org", "files.pythonhosted.org"]"#,
         r#"upstream = "https://pypi.nvidia.com""#,
         r#"project_list_ttl = "1d""#,
     ] {
