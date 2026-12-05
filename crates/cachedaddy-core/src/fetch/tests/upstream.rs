@@ -214,6 +214,27 @@ pub(super) async fn upstream_answer(
                 reply(401, &[("www-authenticate", &challenge)], Body::empty())
             }
         }
+        // One repository's objects, each taking its own token: `tok-<name>`.
+        ["repo", name, _] => {
+            if headers
+                .get("authorization")
+                .is_some_and(|v| v.to_str().unwrap() == format!("Bearer tok-{name}"))
+            {
+                text(200, &[], &format!("{name} object"))
+            } else {
+                let challenge = format!(
+                    "Bearer realm=\"http://127.0.0.1:{port}/token-repo\",service=\"test\",scope=\"repo:{name}:pull\""
+                );
+                reply(401, &[("www-authenticate", &challenge)], Body::empty())
+            }
+        }
+        // A slow token endpoint, so that requests needing one token overlap on its fetch.
+        [token] if token.starts_with("token-repo?scope=repo:") => {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let scope = token.trim_start_matches("token-repo?scope=repo:");
+            let name = scope.trim_end_matches(":pull");
+            text(200, &[], &format!("tok-{name} 300"))
+        }
         // Refused whatever the token: a repository that does not exist, or is private.
         ["denied", status, ..] => {
             let challenge = format!(

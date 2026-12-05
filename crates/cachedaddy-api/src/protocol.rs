@@ -199,8 +199,13 @@ pub trait Protocol: Send + Sync + Debug {
     /// for it, or `None` to give up, which fails the fetch. The core sends it with the same
     /// hygiene as any upstream request, reads at most 64 KiB of its answer, passes that to
     /// [`Protocol::token`] and retries the original request once with `Authorization: Bearer
-    /// <token>`. A token is reused for the same challenge, and for requests of the same
-    /// [`Protocol::token_scope`], until shortly before it expires. The default gives up.
+    /// <token>`. A token is reused for the same token request, and for requests of the same
+    /// [`Protocol::token_scope`], until shortly before it expires; requests needing one token at
+    /// once share its fetch. For a request with a scope and no token held for it, the core also
+    /// asks for a token before sending it, handing this the challenge the upstream's origin last
+    /// sent less its `scope` (and `error`): a protocol that names the scope from `upstream`
+    /// when the challenge names none saves that request the `401` round trip. The default gives
+    /// up.
     fn token_request(
         &self,
         upstream: &UpstreamRequest,
