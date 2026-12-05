@@ -464,10 +464,10 @@ impl Handler for Fetcher {
         request: Request,
         plan: Plan,
     ) -> BoxFuture<'static, Result<Response>> {
+        // The future itself, boxed: a block around it would be a second copy of its whole state
+        // per request, moved when it is first polled.
         let inner = Arc::clone(&self.inner);
-        Box::pin(heavy::timed(&self.inner, async move {
-            inner.serve(route, request, plan).await
-        }))
+        Box::pin(heavy::timed(&self.inner, inner.serve(route, request, plan)))
     }
 
     /// Every fetch in flight finished: committed, refused or failed. A fetch runs on after its

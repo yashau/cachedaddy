@@ -392,7 +392,9 @@ async fn respond(
             body.sent_elsewhere(*sent.as_ref().unwrap_or(&0), complete);
             sent?;
         }
-        framing => send_body(io, watch, head, &mut body, framing).await?,
+        // Boxed: a hit never sends frame by frame, and in place this future made every
+        // request's state, copied as each is started, two fifths larger.
+        framing => Box::pin(send_body(io, watch, head, &mut body, framing)).await?,
     }
     Ok(keep_alive)
 }
