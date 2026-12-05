@@ -1,6 +1,7 @@
 //! One fetch per key in flight: its clients share one upstream request and its body, a failure
-//! reaches every waiter, the fetch outlives the clients that leave, and a request that missed a
-//! commit in progress is served from it.
+//! reaches every waiter, the fetch outlives the clients that leave, a request that missed a
+//! commit in progress is served from it, and a conditional one that joins a body still arriving
+//! is answered from its head.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -160,5 +161,51 @@ async fn a_request_that_missed_a_commit_in_progress_is_served_from_it() {
         1,
         "the key is fetched once"
     );
+    h.stop().await;
+}
+
+/// A conditional request that joins a fetch whose body is still arriving is answered 304 from
+/// the head when its validator matches, without waiting for the body or its commit; one that
+/// does not match gets the body.
+#[tokio::test]
+async fn a_conditional_request_joining_a_body_still_arriving_gets_304() {
+    let h = Harness::new().await;
+    let len: u64 = 1 << 20;
+    // `i`: served as stored; `g`: a compressible document, served in a coding the client takes.
+    for (fetches, prefix) in [(1, "i"), (2, "g")] {
+        let path = format!("/{prefix}/gated-tagged/{len}");
+        let mut first = h.send("GET", &path, &[]).await.into_body();
+        // The upstream stops halfway: the head is known, the body is not whole.
+        assert!(read_some(&mut first, 1).await > 0);
+        for conditional in [
+            ("if-none-match", "\"g1\""),
+            ("if-none-match", "W/\"g1\", \"other\""),
+            ("if-modified-since", "Sat, 01 Jan 2022 00:00:00 GMT"),
+        ] {
+            for method in ["GET", "HEAD"] {
+                let reply = h.send(method, &path, &[conditional]).await;
+                assert_eq!(reply.status(), 304, "{prefix} {method} {conditional:?}");
+                assert_eq!(reply.headers()["etag"], "\"g1\"");
+                assert!(reply.headers().get("content-length").is_none());
+                assert_eq!(Reply::read(reply).await.body.unwrap(), b"");
+            }
+        }
+        for conditional in [
+            ("if-none-match", "\"other\""),
+            ("if-modified-since", "Fri, 31 Dec 2021 00:00:00 GMT"),
+        ] {
+            let reply = h.send("GET", &path, &[conditional]).await;
+            assert_eq!(reply.status(), 200, "{prefix} {conditional:?}");
+        }
+        h.upstream.gate.add_permits(1);
+        let rest = http_body_util::BodyExt::collect(first).await.unwrap();
+        assert!(!rest.to_bytes().is_empty());
+        h.fetcher.idle().await;
+        assert_eq!(
+            h.upstream.count(&format!("/gated-tagged/{len}")),
+            fetches,
+            "{prefix}: every request joined the one fetch"
+        );
+    }
     h.stop().await;
 }

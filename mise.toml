@@ -565,7 +565,7 @@ run = "scripts/loc-gate.sh"
 [tasks."lint:e2e-ports"]
 description = "Fail if two end-to-end scripts default to the same port"
 # Each script runs on the shared test server beside the others; scripts/e2e-ports.sh says how ports
-# are read, and tests/e2e/ports-allowlist holds the clashes that predate the check.
+# are read.
 run = "scripts/e2e-ports.sh"
 
 [tasks."audit"]

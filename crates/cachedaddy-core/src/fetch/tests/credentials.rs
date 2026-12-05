@@ -277,3 +277,63 @@ async fn a_token_request_carries_the_protocols_own_credentials() {
     );
     h.stop().await;
 }
+
+/// Requests needing one token share one fetch of it, and once an origin's challenge is known a
+/// new repository's first requests fetch their token before they are sent, with no `401` round
+/// trip: one token request per repository, one upstream request per object.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_requests_share_one_token_fetch_and_skip_a_known_challenge() {
+    let h = Arc::new(Harness::new().await);
+    let together = |paths: Vec<String>| {
+        let h = Arc::clone(&h);
+        async move {
+            let clients: Vec<_> = paths
+                .into_iter()
+                .map(|path| {
+                    let h = Arc::clone(&h);
+                    tokio::spawn(async move { h.get(&path).await })
+                })
+                .collect();
+            for client in clients {
+                let reply = client.await.unwrap();
+                assert_eq!(reply.status, 200, "{reply:?}");
+            }
+        }
+    };
+    // A cold origin: every object meets the challenge, and they share one token fetch.
+    together((0..16).map(|i| format!("/i/repo/a/{i}")).collect()).await;
+    assert_eq!(h.upstream.count("/token-repo?scope=repo:a:pull"), 1);
+    for i in 0..16 {
+        assert_eq!(
+            h.upstream.count(&format!("/repo/a/{i}")),
+            2,
+            "a 401, then the object"
+        );
+    }
+    // The origin's challenge is known: eight new repositories, four objects each, at once.
+    let names = ["b", "c", "d", "e", "f", "g", "h", "k"];
+    together(
+        names
+            .iter()
+            .flat_map(|name| (0..4).map(move |i| format!("/i/repo/{name}/{i}")))
+            .collect(),
+    )
+    .await;
+    for name in names {
+        assert_eq!(
+            h.upstream
+                .count(&format!("/token-repo?scope=repo:{name}:pull")),
+            1,
+            "{name}: one token fetch"
+        );
+        for i in 0..4 {
+            let tries = h.upstream.seen(&format!("/repo/{name}/{i}"));
+            assert_eq!(tries.len(), 1, "{name}/{i}: no 401 round trip");
+            assert_eq!(
+                tries[0].headers["authorization"],
+                format!("Bearer tok-{name}").as_str()
+            );
+        }
+    }
+    Arc::into_inner(h).unwrap().stop().await;
+}
