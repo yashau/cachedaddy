@@ -23,7 +23,7 @@ Code comments cite the docs by section name: `(the docs, *Compression*)`.
   with build caching on (main saves, pull requests read), superseded runs on a pull request
   cancelled, and one aggregate job named `ci` as the required check (below). Releases are
   `release.yml`, from a CalVer tag only the owner pushes ([RELEASING.md](RELEASING.md)).
-  **Code scanning** is CodeQL's advanced setup, `codeql.yml` (Rust, the Python helpers in
+- **Code scanning** is CodeQL's advanced setup, `codeql.yml` (Rust, the Python helpers in
   `tests/`, the workflows; no build), on pull requests, pushes to main and once a week, with
   test-only code left out by `.github/codeql/codeql-config.yml`. It is not a gate task and `ci`
   does not require it: alerts are triaged in code scanning (a test-only one is dismissed as used
