@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The size gate (`mise run lint:loc`): no Rust source file may have more than LIMIT lines, so that
+# The size gate (proof only) (`mise run lint:loc`): no Rust source file may have more than LIMIT lines, so that
 # files stay small enough to read and review, and parallel branches rarely edit the same one.
 #
 #   scripts/loc-gate.sh
