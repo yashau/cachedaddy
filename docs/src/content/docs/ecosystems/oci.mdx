@@ -61,7 +61,9 @@ manifest `GET`s (a tag and a platform's manifest each), the revalidations only `
 `GET` of the challenge's realm with `service` and each `scope` (the repository's pull scope when
 the challenge names none), read as `token` or `access_token` with `expires_in` (60 s when
 absent, as the token specification says); the token is held per registry, repository and
-account (`token_scope`) and tried first. A registry's `username` and `password` go to its token
+account (`token_scope`) and tried first. Requests needing one token at once share its fetch, and
+once a registry has challenged, a new repository's token is fetched for its pull scope before its
+first request, with no `401` round trip. A registry's `username` and `password` go to its token
 endpoint only (never to the registry or a redirect), over HTTPS, or in plain HTTP to the
 registry's own origin. Clients are anonymous (R42): podman and crane ping `/v2/` first, and
 neither they nor containerd ask a registry that answers `200` there for a token.
