@@ -58,7 +58,7 @@ run):
 
 | File | Holds |
 |---|---|
-| `meta.json` | this checkout's commit and whether it had changes; the server binary's version and commit (`~/cachedaddy/COMMIT`, written by the lab's build); the script and its arguments; every `E2E_*` and `LOAD_*` variable (none secret); per host: OS, kernel, CPU model, count and flags, memory, tool versions |
+| `meta.json` | this checkout's commit and whether it had changes; the server binary's version and commit (`~/cachedaddy/COMMIT`, written by the lab's build); the script and its arguments; every `E2E_*` and `LOAD_*` variable (none secret); per host: OS, kernel, CPU model, count and flags, memory, tool versions (`python`: the one the helpers run on, the repository's pin through uv, with its executable) |
 | `config.toml` | cachedaddy's configuration for the run |
 | `results.txt` | the table the script printed |
 | `results.jsonl` | one JSON object per measurement (each script's header names the fields) |

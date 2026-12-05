@@ -5,8 +5,8 @@
 #   setup     installs the binary as unit E2E_GALAXY_UNIT with its own user, configuration
 #             (galaxy.ansible.com at /galaxy, every default) and data directory; plain HTTP on
 #             E2E_GALAXY_PORT; starts it on an empty store.
-#   client    python3-venv from the client's distribution, then ansible-core E2E_GALAXY_ANSIBLE
-#             in a venv, under the client lock.
+#   client    ansible-core E2E_GALAXY_ANSIBLE in a venv of the client's pinned Python (mise's,
+#             tests/lab's client), under the client lock.
 #   direct    ansible-galaxy collection install of E2E_GALAXY_COLLECTIONS from E2E_GALAXY_UPSTREAM
 #             itself into an empty directory: the sha256 of every installed file is what the
 #             cached runs must equal.
@@ -46,7 +46,6 @@ HOST=${E2E_GALAXY_HOST:-$E2E_SERVER_ADDR}
 SERVER="http://$HOST:$PORT/galaxy/"
 UPSTREAM=${E2E_GALAXY_UPSTREAM:-https://galaxy.ansible.com}
 DIR=${E2E_GALAXY_CLIENT_DIR:-e2e-galaxy} # on the client, under its home
-APT=${E2E_GALAXY_APT:-python3-venv}
 ANSIBLE=${E2E_GALAXY_ANSIBLE:-ansible-core==2.22.1}
 # The collections installed; their dependencies come along (community.docker needs
 # community.library_inventory_filtering_v1). About 2 MB of artefacts, 20 MB installed.
@@ -261,18 +260,19 @@ EOF
     ;;
 
   client)
-    on_client "$DIR" "$APT" "$ANSIBLE" "$CLIENT_LOCK" <<'EOF'
+    on_client "$DIR" "$ANSIBLE" "$CLIENT_LOCK" <<'EOF'
 set -euo pipefail
-base=$HOME/$1 apt=$2 ansible=$3 lock=$4
-# shellcheck disable=SC2086 # the package list splits on purpose
-flock "$lock" sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $apt curl jq bc >/dev/null
+base=$HOME/$1 ansible=$2 lock=$3
+flock "$lock" sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl jq bc >/dev/null
+# The client's pinned Python (its mise configuration), never the distribution's.
+python=$(mise which python3)
 mkdir -p "$base"
 if [ ! -x "$base/venv/bin/ansible-galaxy" ] || ! "$base/venv/bin/pip" show -q "${ansible%%==*}" >/dev/null 2>&1 ||
   [ "$("$base/venv/bin/pip" show "${ansible%%==*}" | sed -n 's/^Version: //p')" != "${ansible##*==}" ]; then
-  python3 -m venv "$base/venv"
+  "$python" -m venv --clear "$base/venv"
   flock "$lock" "$base/venv/bin/pip" install -q "$ansible"
 fi
-echo "  $("$base/venv/bin/ansible-galaxy" --version | head -1); $(python3 --version)"
+echo "  $("$base/venv/bin/ansible-galaxy" --version | head -1); $("$base/venv/bin/python" --version)"
 EOF
     check $? "galaxy: $ANSIBLE installed on the client"
     ;;

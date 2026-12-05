@@ -938,9 +938,9 @@ on `127.0.0.1:28256`, data in `/var/lib/cachedaddy-galaxy`): one galaxy cache wi
 galaxy.ansible.com (`E2E_GALAXY_UPSTREAM`) under `/galaxy`, every default, and a second below
 `/held` with a minimum release age (`E2E_GALAXY_HELD_DAYS`, 10) and a denylist entry
 (`E2E_GALAXY_DENY`, `community.general:10.0.0`). It needs `E2E_SERVER`,
-`E2E_CLIENT` and the binary (`E2E_BINARY`); the client installs python3-venv from its
-distribution and ansible-core (`E2E_GALAXY_ANSIBLE`, pinned) from PyPI in a venv. `E2E_GALAXY_*` at
-its top change the collection set, the parallel count and the client lock. About 15 MB from the
+`E2E_CLIENT` and the binary (`E2E_BINARY`); the client installs ansible-core
+(`E2E_GALAXY_ANSIBLE`, pinned) from PyPI in a venv of its pinned Python (mise's, as
+[tests/lab](../lab/README.md) installs it). `E2E_GALAXY_*` at its top change the collection set, the parallel count and the client lock. About 15 MB from the
 internet (the artefacts are about 2 MB a set):
 
 ```sh
