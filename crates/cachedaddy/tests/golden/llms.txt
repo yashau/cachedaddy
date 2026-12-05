@@ -44,6 +44,10 @@ Artefacts are verified against the digests their ecosystem publishes and never a
     "https://repo.anaconda.com" = ["https://cache.example.org/anaconda"]
     ```
 
+- **arch**: Arch Linux pacman repository mirror, at `https://cache.example.org/arch/`
+  - Credentials: none needed.
+  - pacman, in `/etc/pacman.d/mirrorlist`: `Server = https://cache.example.org/arch/archlinux/$repo/os/$arch`
+
 - **conda**: conda channels, at `https://cache.example.org/conda/`
   - Credentials: none needed.
   - conda, mamba, micromamba, in `.condarc`: `channel_alias: https://cache.example.org/conda`
@@ -211,6 +215,7 @@ Artefacts are verified against the digests their ecosystem publishes and never a
 - [API reference](https://cache.example.org/openapi): the same document as a page
 - [OCI registry mirror](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/oci.mdx): its layout, freshness and every client's settings
 - [conda channels](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/conda.mdx): its layout, freshness and every client's settings
+- [Arch Linux pacman repository mirror](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/arch.mdx): its layout, freshness and every client's settings
 - [CPAN mirror](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/cpan.mdx): its layout, freshness and every client's settings
 - [CRAN repository mirror (R packages)](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/cran.mdx): its layout, freshness and every client's settings
 - [git server mirror (read-only, with Git LFS)](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/git.mdx): its layout, freshness and every client's settings

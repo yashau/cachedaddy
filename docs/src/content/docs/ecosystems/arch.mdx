@@ -1,0 +1,112 @@
+---
+title: "Arch Linux"
+description: "A mirror by path of pacman repository trees for Arch Linux and other pacman distributions."
+sidebar:
+  order: 24
+---
+
+`cachedaddy-proto-arch`, `type = "arch"`: a mirror by path of any number of pacman repository
+trees (an Arch Linux mirror's, Arch Linux ARM's, a derivative's or a vendor's), each under its
+own path below the cache, with its own upstream mirrors and path allowlist. A tree is any
+directory at or above repositories: an Arch Linux mirror's root holds every repository (`core`,
+`extra`, `multilib`, the testing ones) as `<repo>/os/<arch>/`. It shares with apt the repository
+paths, upstream lists, allowlist patterns, the path's one spelling and proxy-mode matching (crate
+`cachedaddy-mirror`; see *apt*). Pure configuration and classification; the core does
+revalidation, stale on failure, coalescing, negative caching and verification.
+[examples/arch.toml](https://github.com/yashau/cachedaddy/blob/main/docs/examples/arch.toml) is a complete configuration, checked by `check-config` in
+the tests.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `database_ttl` | `2m` | how long a sync database (`<repo>.db`, `<repo>.files`), and anything else the allowlist admits but packages and signatures, is fresh |
+| `negative_ttl` | `1m` | how long an upstream 404 or 410 is remembered (most repositories publish no database signature, and pacman asks for one on every refresh); the core's `fetch.negative_ttl` overrides it |
+| `[[cache.repository]]` | at least one | a tree: |
+| &nbsp;&nbsp;`path` | required | where it is served below the cache: `/archlinux`, or `/`; segments of letters, digits and `-._~+` |
+| &nbsp;&nbsp;`upstream` | required | the tree's root, `http` or `https`, no query, fragment or credentials; or a list of mirrors, tried in order on a connect error, a timeout or a 5xx |
+| &nbsp;&nbsp;`paths` | `["/**/*.db", "/**/*.db.sig", "/**/*.files", "/**/*.files.sig", "/**/*.pkg.tar*"]` | patterns below the tree it serves (as apt's); anything else (ISO images, `lastupdate`, `lastsync`, the `.db.tar.gz` names the databases link to) is 404 without asking upstream. `["/core/**", "/extra/**"]` serves two repositories |
+| &nbsp;&nbsp;`database_ttl` | the cache's | this tree's |
+
+**Requests** are read as apt's (*apt*, Requests): GET and HEAD only (a write is 405), the path in
+one spelling (an epoch's `:` and a `+` arrive encoded or not), the longest repository `path`
+wins, a directory is 404, the query is dropped.
+
+| Path below the tree | Class |
+|---|---|
+| `…/<repo>.db`, `…/<repo>.files` (and `<repo>.db.tar.<ext>`, when the allowlist admits it) | mutable, `database_ttl` |
+| `…/<repo>.db.sig`, `…/<repo>.files.sig` | planned from the database beside it, one per database (below) |
+| `…/<name>-<version>-<release>-<arch>.pkg.tar.<ext>` | immutable, verified against its database's `%SHA256SUM%` (below) |
+| `…/<package file>.sig` | immutable |
+| anything else the allowlist admits | mutable, `database_ttl` |
+
+The key is the tree's `path` plus the path below it; each upstream gets its base plus the path
+below, `+` and `~` encoded. The stats group is the tree (`archlinux`), and for a package and
+its signature the package's name (`archlinux/python-pip`), the file name less its last three
+`-` separated fields (version, release, architecture, none of which holds a `-`). No document is
+rewritten or synthesised.
+
+**Database signatures.** pacman downloads `<Server>/<repo>.db`, then, when its `SigLevel` checks
+databases, `<Server>/<repo>.db.sig` (optional with `DatabaseOptional`: a 404 is fine). A
+signature must sign the exact database the client holds, so the cache never pairs a database with
+another one's signature: a database signature is planned from the database the cache serves now
+(a dependent plan, see [*Plugins*](/concepts/plugins)) and stored under that database's SHA-256. While the
+cached database is fresh, the client gets the pair it was fetched with; past the TTL, the new
+database and its own signature; when upstream fails, the last good database and its signature;
+when only the signature fails upstream, no signature rather than the old one (the client then
+reports the error and can refresh again). Arch Linux's own repositories sign no database (their
+`.db.sig` is 404); `repo-add --sign` writes one for a custom repository.
+
+**Packages, and how they are verified.** Every package is immutable: a repository never
+publishes two contents under one file name (a rebuild bumps the release). Each package's entry in
+its repository's sync database (a tar archive of `<name>-<version>-<release>/desc` files,
+gzip-compressed by `repo-add` by default, or zstd) gives its `%FILENAME%` and `%SHA256SUM%`. On
+a package's miss, the cache reads the `<repo>.db` beside it, the copy it holds (never fetching
+one for this), decoding the archive as a stream only as far as that package's `desc`, and
+verifies the package against that SHA-256 before storing it: a mismatch is never stored, and the
+client gets a cut body. The repository's name is not in one place in a path (`<repo>/os/<arch>`
+on Arch Linux's mirrors, `<arch>/<repo>` on Arch Linux ARM's), so each directory above the
+package names a candidate `<directory>.db` beside it, nearest first, and the cached one is read.
+A package the cached database does not list (a newer one than the database the cache holds), or
+with no database cached, is stored unverified; pacman checks each package's SHA-256 against its
+own copy of the database, and its signature (`<file>.sig`, or the database's `%PGPSIG%`), against
+its keyring. A package's `.sig` is stored as fetched: nothing names its digest.
+
+**Consistency.** pacman reads every repository's database, then packages by file name. A package
+is immutable, so any database a client holds finds its packages while the mirror keeps them, and
+the only bond to keep is a database's signature (above). pacman asks for a database again with
+`If-Modified-Since` (the time of its own copy): the cache answers 304 from the copy it holds while
+it is fresh, as for any client. pacman gives up on a transfer that sends nothing for 10 seconds;
+the cache streams a miss to the client as it arrives, so a large package's first bytes come at
+upstream's pace.
+
+**Clients**, with only the mirror changed (the cache at `cache.example.org` under `/arch`, a
+tree `/archlinux` of an Arch Linux mirror):
+
+| Client | Setting |
+|---|---|
+| pacman, `/etc/pacman.d/mirrorlist` | `Server = https://cache.example.org/arch/archlinux/$repo/os/$arch` as the only (or first) line |
+| pacman, packages only | `CacheServer = https://cache.example.org/arch/archlinux/$repo/os/$arch` in a repository's section of `/etc/pacman.conf`: pacman tries it first for packages, never for databases, and moves on to its `Server`s on any error |
+| a Dockerfile (`archlinux` image) | `RUN echo 'Server = https://cache.example.org/arch/archlinux/$repo/os/$arch' > /etc/pacman.d/mirrorlist` |
+| Arch Linux ARM | a tree for `http://mirror.archlinuxarm.org` (`/archlinuxarm`), and `Server = https://cache.example.org/arch/archlinuxarm/$arch/$repo` |
+| a custom or vendor repository | a tree for its server, and that repository's `Server =` pointed at the cache's path for it |
+| as a proxy | `http_proxy=http://cache.example.org/` (a cache with `path_prefix = "/"`) with `http://` servers of the configured upstream hosts, listed in the cache's `hosts`: matched against the upstreams' own paths, as apt's proxy mode; `https://` servers cannot go through it (`CONNECT` is 405) |
+| over plain HTTP | `http://` in the `Server` line: pacman checks every package's signature against its keyring, so HTTP is safe |
+
+**Choices.** `database_ttl` defaults to two minutes, as apt's `release_ttl`: a burst of `pacman
+-Sy`s asks upstream once, and an update shows two minutes late at most. The default `paths` serve
+what pacman asks for and nothing else. A package is verified only against a database the cache
+already holds, never one fetched for it: pacman reads the database first, so it nearly always
+does, and a cold package never waits on a database of tens of megabytes. The `.files` databases
+(`pacman -Fy`) are cached like `.db` but never read.
+
+**Checked** on 2026-12-05: pacman's source (libalpm `be_sync.c`: the database `<repo>` plus
+`.db` or `.files`, its signature downloaded when the `SigLevel` has `Database`, optional with
+`DatabaseOptional`; `dload.c`: `If-Modified-Since` with the local database's time unless forced,
+`<url>.sig` beside a file, resuming a `.part` with a range, a 10 second low-speed limit of 1
+byte per second; `sync.c`: a package's `.sig` fetched when the package `SigLevel` asks for
+signatures; `_alpm_sync_db_read`: `%FILENAME%`, `%SHA256SUM%`, `%PGPSIG%` in each `desc`);
+`pacman.conf(5)` (`Server` with `$repo` and `$arch`; `CacheServer` tried first, for packages and
+signatures only, never databases); `repo-add` (a `bsdtar` archive per database, compressed as its
+name says, `<repo>.db` linked to `<repo>.db.tar.gz`, signatures for both names with `--sign`); an
+Arch Linux mirror (`core.db` gzip, 128 KiB; `extra.db` 8.7 MiB; `extra.files` 50 MiB;
+`core.db.sig` 404; an `ETag` and `Last-Modified` on each database); pacman in the `archlinux`
+image on the test VMs.

@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use cachedaddy_api::{Document, Error, Released, Request, Result, Sourced};
+use cachedaddy_api::{Class, Document, Error, Released, Request, Result, Sourced};
 
 use super::{MAX_ROUNDS, MAX_SOURCES, Read, SOURCES_AT_ONCE, bad_times, cacheable, source_request};
 use crate::fetch::{Inner, Lookup};
@@ -98,9 +98,27 @@ impl Inner {
     }
 
     /// A further document for release times: served to the fetcher, read whole; `None` when
-    /// upstream does not have it. [`Error::Invalid`] when it cannot be had otherwise.
+    /// upstream does not have it. [`Error::Invalid`] when it cannot be had otherwise. One whose
+    /// own path is in another document ([`Class::Dependent`]: a `NuGet` package's registration,
+    /// whose URL the feed's service index gives) is planned from that one first; a document
+    /// that names none is as one upstream does not have.
     async fn source(self: Arc<Self>, route: &Arc<Route>, request: Request) -> Result<Option<Read>> {
         let plan = route.protocol.classify(&request)?;
+        let plan = if plan.class == Class::Dependent {
+            match self.resolve(route, &request).await {
+                Ok(Ok(plan)) => plan,
+                Ok(Err(answer)) => {
+                    return Err(Error::Invalid(format!(
+                        "the document it depends on was answered {}",
+                        answer.status()
+                    )));
+                }
+                Err(Error::NotFound) => return Ok(None),
+                Err(error) => return Err(error),
+            }
+        } else {
+            plan
+        };
         cacheable(&request, &plan)?;
         let path = request.path.clone();
         let response = Arc::clone(&self)

@@ -16,12 +16,16 @@ tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
 
 # nuget.org, every default: its search hosts below nuget.org are served too, the service index
 # fresh for an hour, version lists and registrations for 10 minutes, packages kept and verified
-# by the SHA-512 nuget.org's storage names.
+# by the SHA-512 nuget.org's storage names. Versions published in the last three days (each
+# dated by its registration's `published`) are held back: left out of version lists and
+# registrations, their packages refused; so is a version on the denylist (403).
 [[cache]]
 name = "nuget"
 type = "nuget"
 hosts = ["cache.example.org"]
 path_prefix = "/nuget"
+min_age = { age = "3d" }
+deny = ["Example.Compromised@1.2.3"]
 
 # A private feed with the cache's own credentials, sent to the feed's origin only; set them from
 # the environment as CACHEDADDY_CACHE__NUGET_PRIVATE__FETCH__HEADERS__AUTHORIZATION (`Basic
