@@ -56,6 +56,11 @@ state = {"throttle": None, "slow": None, "forwarded": 0, "throttled": 0, "slowed
 opener = urllib.request.build_opener()
 
 
+def one_line(text):
+    """The text with CR and LF removed, so it can be sent as (part of) one field."""
+    return str(text).replace("\r", "").replace("\n", "")
+
+
 def until(seconds):
     return time.monotonic() + float(seconds)
 
@@ -70,7 +75,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def reply(self, status, body=b"", fields=()):
         self.send_response(status)
         for name, value in fields:
-            self.send_header(name, value)
+            self.send_header(one_line(name), one_line(value))
         self.send_header("content-length", str(len(body)))
         self.end_headers()
         if self.command != "HEAD":
@@ -149,9 +154,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if name == "content-length":
                     continue
                 for value in answer.headers.get_all(name) or []:
-                    self.send_header(name, value)
+                    self.send_header(name, one_line(value))
             if body_length is not None:
-                self.send_header("content-length", body_length)
+                self.send_header("content-length", one_line(body_length))
             else:
                 self.send_header("transfer-encoding", "chunked")
             self.end_headers()

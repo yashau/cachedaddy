@@ -139,7 +139,8 @@ sidebar:
 - **CI** (GitHub-hosted runners, free for the public repository). `ci.yml` runs the gate and the
   server-backed suites on every pull request and every push to main, as parallel jobs that each
   run a group of the gate's tasks (the groups `mise run ci` is composed of): `lint` (`ci:lint`:
-  rustfmt and the linters that build nothing), `audit`, `clippy` (`ci:clippy`: `lint` and
+  rustfmt, the linters that build nothing, and the tests of the scripts and of the end-to-end
+  harness's Python helpers, run by uv on the Python `tests/e2e/.python-version` pins), `audit`, `clippy` (`ci:clippy`: `lint` and
   `lint:features`) and `test` (`cargo test`), plus `servers` (`ci:servers`: `test:s3`, then
   `test:pg`, with `test:acme` beside them, each starting its own servers), `miri` (`test:miri`
   in four parallel shards, `proto-a`, `proto-b`, `core` and `bin`, when the change touches library

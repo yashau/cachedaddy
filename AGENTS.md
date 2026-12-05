@@ -63,7 +63,9 @@ workflow linters `lint:actions` (actionlint, with shellcheck), `lint:zizmor` and
 every tool's version in `mise.toml` with a URL and checksum for each platform), `lint:k8s` (kubeconform and `helm lint` over the
 Kubernetes manifests in `docs/examples` and the Helm chart), `lint:docker` (hadolint over the
 `Dockerfile`), `lint:openapi` (vacuum over the generated OpenAPI golden files), `lint:e2e-ports` (no two `tests/e2e` scripts default to one port,
-`scripts/e2e-ports.sh`), `lint:loc` (file
+`scripts/e2e-ports.sh`), `test:e2e-helpers` (the unit tests of the e2e scripts' Python helper
+servers, `tests/e2e/helpers_test.py`, run by uv, which mise pins, on the Python that
+`tests/e2e/.python-version` pins; standard library only), `lint:loc` (file
 size, below), `docs:lint` (the docs site built, `nimbus-docs lint` over its pages with
 internal links checked, and `vp check` over its own code), and `audit` (cargo audit over `Cargo.lock`: a known vulnerability or warning fails,
 ignores go in `.cargo/audit.toml` with their reason and a revisit date; it fetches the advisory
