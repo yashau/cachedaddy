@@ -169,23 +169,47 @@ description = "The pure unit tests under Miri, which reports undefined behaviour
 # activated for this task only, so `cargo` stays stable everywhere else. Strict provenance also
 # fails integer-to-pointer casts. No -Zmiri-disable-isolation: nothing here reads the clock, files
 # or the network.
+# The set is split into four shards of about equal interpretation time (protocol crates A and B,
+# core, the binary), which CI runs as parallel jobs: `mise run test:miri <shard>` runs one, and
+# with no shard all four run one after the other. The two protocol halves are balanced by their
+# measured time under Miri; a new protocol crate joins the lighter one.
 tools = { rust = "nightly-2026-09-29" }
 env = { MIRIFLAGS = "-Zmiri-strict-provenance" }
+usage = '''
+arg "[shard]" default="all" help="One shard (proto-a, proto-b, core or bin), or all of them" {
+  choices "all" "proto-a" "proto-b" "core" "bin"
+}
+'''
 run = """
 set -eu
+shard="{{ usage.shard }}"
 started=$(date +%s)
-cargo miri test --locked --lib -p cachedaddy-api \\
-  -p cachedaddy-mirror -p cachedaddy-proto-actions -p cachedaddy-proto-apk -p cachedaddy-proto-apt -p cachedaddy-proto-git -p cachedaddy-proto-http -p cachedaddy-proto-maven \\
-  -p cachedaddy-proto-npm -p cachedaddy-proto-oci -p cachedaddy-proto-pypi -p cachedaddy-proto-rpm \\
-  -p cachedaddy-proto-go -p cachedaddy-proto-crates -p cachedaddy-proto-composer -p cachedaddy-proto-tuf -p cachedaddy-proto-helm -p cachedaddy-proto-huggingface -p cachedaddy-proto-rubygems -p cachedaddy-proto-nuget -p cachedaddy-proto-terraform \\
-  -p cachedaddy-proto-conda -p cachedaddy-proto-pub -p cachedaddy-proto-hex -p cachedaddy-proto-swift
-echo "test:miri: api and protocol crates done at $(( $(date +%s) - started ))s"
-cargo miri test --locked --lib -p cachedaddy-core -- \\
-  forwarded:: docs::html::tests:: docs::schema::tests:: evict::policy:: fetch::range:: fetch::coding:: fetch::hygiene:: fetch::memory:: fetch::hold::tests:: fetch::upstream::ratelimit:: fetch::upstream::budget::tests:: \\
-  fetch::upstream::tests:: route:: router:: pins:: net:: linger:: stats:: auth::tests:: replica::tests:: min_age::tests:: deny::tests::
-echo "test:miri: core done at $(( $(date +%s) - started ))s"
-cargo miri test --locked --lib -p cachedaddy -- config_tests:: overrides::
-echo "test:miri took $(( $(date +%s) - started ))s"
+want() { [ "$shard" = all ] || [ "$shard" = "$1" ]; }
+done_at() { echo "test:miri: $1 done at $(( $(date +%s) - started ))s"; }
+if want proto-a; then
+  cargo miri test --locked --lib -p cachedaddy-mirror \\
+    -p cachedaddy-proto-actions -p cachedaddy-proto-apk -p cachedaddy-proto-apt -p cachedaddy-proto-conda \\
+    -p cachedaddy-proto-crates -p cachedaddy-proto-git -p cachedaddy-proto-maven -p cachedaddy-proto-npm \\
+    -p cachedaddy-proto-oci -p cachedaddy-proto-rpm -p cachedaddy-proto-swift -p cachedaddy-proto-tuf
+  done_at proto-a
+fi
+if want proto-b; then
+  cargo miri test --locked --lib -p cachedaddy-api \\
+    -p cachedaddy-proto-composer -p cachedaddy-proto-go -p cachedaddy-proto-helm -p cachedaddy-proto-hex \\
+    -p cachedaddy-proto-http -p cachedaddy-proto-huggingface -p cachedaddy-proto-nuget -p cachedaddy-proto-pub \\
+    -p cachedaddy-proto-pypi -p cachedaddy-proto-rubygems -p cachedaddy-proto-terraform
+  done_at proto-b
+fi
+if want core; then
+  cargo miri test --locked --lib -p cachedaddy-core -- \\
+    forwarded:: docs::html::tests:: docs::schema::tests:: evict::policy:: fetch::range:: fetch::coding:: fetch::hygiene:: fetch::memory:: fetch::hold::tests:: fetch::upstream::ratelimit:: fetch::upstream::budget::tests:: \\
+    fetch::upstream::tests:: route:: router:: pins:: net:: linger:: stats:: auth::tests:: replica::tests:: min_age::tests:: deny::tests::
+  done_at core
+fi
+if want bin; then
+  cargo miri test --locked --lib -p cachedaddy -- config_tests:: overrides::
+  done_at bin
+fi
 """
 
 [tasks."fuzz:build"]

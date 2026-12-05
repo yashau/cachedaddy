@@ -1,20 +1,23 @@
 name: Miri
 
-# Undefined-behaviour check of the pure unit tests (`mise run test:miri`), apart from the gate so
-# the gate stays fast. Miri interprets the tests, 10 to 100 times slower than native.
+# Undefined-behaviour check of the pure unit tests (`mise run test:miri`), apart from the local
+# gate so the gate stays fast. Miri interprets the tests, 10 to 100 times slower than native.
 #
-# Runs once a day on main, and by hand (workflow_dispatch: `gh workflow run miri.yml --ref
-# <branch>` checks a branch before it merges); never on pull requests or pushes. Warm, with every
-# compilation cached, it still took about five minutes (run 46255194656), nearly all of it Miri
-# interpreting the tests, which no cache shortens: on every pull request and every main push that
-# was most of the month's Actions minutes. The workspace forbids unsafe code, so what Miri can
-# find is UB in dependencies' unsafe code (and in how this code uses them) and in the pure logic;
-# a daily run catches it within a day of the merge. A scheduled run on a main that has not moved
-# since the last run on main that tested it stops at its first step. GitHub may drop a schedule (the
-# first one, on 2026-11-30, was never created), so ci.yml dispatches this workflow on a push to
-# main when its last run on main is over 26 hours old. Not a required check (the
-# ruleset requires `ci` alone). A failure on main opens (or comments on) the issue "Miri failed on
-# main", assigned to FAILURE_ISSUE_ASSIGNEE; the next run on main that tests and passes closes it.
+# Pull requests and pushes run it in ci.yml (its `miri` job, required through `ci`) when the change
+# can move what it runs: library code, the manifests and lockfiles, the toolchain pins. In one job
+# the set took about 19 minutes (run 47404759485), two of them the build and the rest Miri
+# interpreting the tests, which no cache shortens, so both workflows run it as four parallel shards
+# (`mise run test:miri <shard>`), with the same build caches. This workflow runs it as well once a
+# day on main, and by hand (workflow_dispatch: `gh workflow run miri.yml --ref <branch>`): the daily
+# run catches what no change of this repository moved, such as a new nightly's Miri finding UB the
+# old one missed in the same code. The workspace forbids unsafe code, so what Miri can find is UB in
+# dependencies' unsafe code (and in how this code uses them) and in the pure logic. A scheduled run
+# on a main that has not moved since the last run on main that tested it stops at its first step.
+# GitHub may drop a schedule (the first one, on 2026-11-30, was never created), so housekeeping.yml
+# dispatches this workflow on a push to main when its last run on main is over 26 hours old. Not a
+# required check itself (the ruleset requires `ci` alone). A failure on main opens (or comments on)
+# the issue "Miri failed on main", assigned to FAILURE_ISSUE_ASSIGNEE; the next run on main that
+# tests and passes closes it.
 on:
   # 02:37 UTC: off the hour, and outside 06:00-09:00 Pacific, when scheduled runs start late.
   schedule:
@@ -33,6 +36,9 @@ env:
   # The same pin as ci.yml; see the comment there.
   PINNED_MISE_VERSION: "2026.11.14"
   CARGO_INCREMENTAL: "0"
+  # As in ci.yml, so that rust-cache, which hashes the Cargo environment into its key, gives this
+  # workflow and ci.yml's miri job the same build cache.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
   # `mise run` installs every missing tool in mise.toml before it runs a task, though this job
@@ -43,18 +49,17 @@ env:
   FAILURE_ISSUE_ASSIGNEE: yashau
 
 jobs:
-  miri:
-    name: miri
+  changed:
+    name: changed
     runs-on: ubuntu-24.04
-    # Miri is slow and a runaway test would sit on a runner for six hours.
-    timeout-minutes: 30
+    timeout-minutes: 5
     outputs:
-      # Whether the tests ran: a run that stopped at the skip check tested nothing.
-      ran: ${{ steps.changed.outputs.run }}
+      # Whether the tests run: a run that stops at the skip check tests nothing.
+      run: ${{ steps.changed.outputs.run }}
     steps:
       # Before anything is installed: a scheduled run on a commit that a run on main already
-      # tested (scheduled, or dispatched by ci.yml's overdue check or by hand; passed or failed)
-      # has nothing new to check. A failure stays reported in its issue until a new commit
+      # tested (scheduled, or dispatched by housekeeping.yml's overdue check or by hand; passed or
+      # failed) has nothing new to check. A failure stays reported in its issue until a new commit
       # passes, rather than being run again, and commented on, every day. A run by hand always
       # runs.
       - id: changed
@@ -74,12 +79,24 @@ jobs:
             fi
           fi
           echo "run=$run" >> "$GITHUB_OUTPUT"
+
+  # Every shard, as in ci.yml's miri job: the whole set.
+  miri:
+    name: miri (${{ matrix.shard }})
+    needs: changed
+    if: needs.changed.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    # Miri is slow and a runaway test would sit on a runner for six hours.
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [proto-a, proto-b, core, bin]
+    steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: steps.changed.outputs.run == 'true'
         with:
           persist-credentials: false
       - uses: jdx/mise-action@d5574b52816a478f9d4e6529a3f6ff17a8a36785 # v5.2.8
-        if: steps.changed.outputs.run == 'true'
         with:
           version: ${{ env.PINNED_MISE_VERSION }}
           # Only the Rust toolchains (stable and the pinned nightly with miri), not the other
@@ -92,44 +109,42 @@ jobs:
       # Only the pinned toolchains may be in the build cache's key (see the script): the image's
       # own stable changes it with every new image.
       - run: scripts/ci-rust-toolchains.sh
-        if: steps.changed.outputs.run == 'true'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: steps.changed.outputs.run == 'true'
         with:
-          shared-key: miri
+          shared-key: miri-${{ matrix.shard }}
           # Only main (the scheduled run) writes the cache; a run by hand on a branch reads it.
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # The Miri sysroot (the standard library built for Miri), keyed on the toolchain pin so it
       # is rebuilt only when the nightly moves. rust-cache does not cover it. Restored everywhere,
-      # saved only on main, right after it is built.
+      # saved only on main, right after it is built, by one shard (the four would race).
       - id: sysroot
-        if: steps.changed.outputs.run == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/miri
           key: miri-sysroot-${{ runner.os }}-${{ hashFiles('mise.lock') }}
       - run: mise run miri:setup
-        if: steps.changed.outputs.run == 'true' && steps.sysroot.outputs.cache-hit != 'true'
+        if: steps.sysroot.outputs.cache-hit != 'true'
       - if: >-
-          steps.changed.outputs.run == 'true' && steps.sysroot.outputs.cache-hit != 'true'
-          && github.ref == 'refs/heads/main'
+          steps.sysroot.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+          && matrix.shard == 'core'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/miri
           key: ${{ steps.sysroot.outputs.cache-primary-key }}
-      - run: mise run test:miri
-        if: steps.changed.outputs.run == 'true'
+      - run: mise run test:miri "$SHARD"
+        env:
+          SHARD: ${{ matrix.shard }}
 
   # A failure on main opens or comments on the issue "Miri failed on main"; a run on main that
   # tested and passed closes it (one that stopped at the skip check tested nothing, so it does
   # not). Runs elsewhere report nothing. The only job with `issues: write`.
   report:
     name: report
-    needs: miri
+    needs: [changed, miri]
     if: >-
       always() && github.ref == 'refs/heads/main'
-      && (needs.miri.result == 'failure'
-        || (needs.miri.result == 'success' && needs.miri.outputs.ran == 'true'))
+      && (needs.changed.result == 'failure' || needs.miri.result == 'failure'
+        || (needs.miri.result == 'success' && needs.changed.outputs.run == 'true'))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -144,7 +159,7 @@ jobs:
           sparse-checkout-cone-mode: false
       - run: scripts/ci-issue.sh "$OUTCOME" "Miri failed on main"
         env:
-          OUTCOME: ${{ needs.miri.result }}
+          OUTCOME: ${{ needs.changed.result == 'failure' && 'failure' || needs.miri.result }}
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}

@@ -12,8 +12,10 @@ use tokio::time::Instant;
 
 use crate::settings::AuthFailures;
 
-/// The most client addresses whose refused credentials are remembered at once.
-const TRACKED: usize = 4096;
+/// The most client addresses whose refused credentials are remembered at once. Under Miri, which
+/// runs only the tests, a small bound: filling the real one took its test over four minutes of
+/// interpretation, and the forgetting is the same at any size.
+const TRACKED: usize = if cfg!(miri) { 64 } else { 4096 };
 
 /// The credential in an `Authorization` value: `Basic` (user and password), `Bearer` (a token),
 /// or a token with no scheme word, as cargo sends one. `None` for a value that is none of these:
