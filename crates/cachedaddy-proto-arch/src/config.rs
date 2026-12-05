@@ -207,6 +207,7 @@ mod tests {
             "[[repository]]\npath = '/u'\nupstream = 'http://x.test'\npaths = ['core']",
             "[[repository]]\npath = '/u'\nupstream = 'http://x.test'\nindex_ttl = '1m'",
             &format!("{ONE}\nttl = '1m'"),
+            &format!("ttl = '1m'\n{ONE}"),
         ] {
             assert!(parse(text).is_err(), "{text:?} was accepted");
         }
