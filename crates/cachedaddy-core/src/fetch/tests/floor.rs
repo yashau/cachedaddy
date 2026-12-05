@@ -27,11 +27,11 @@ async fn read_on(body: &mut Incoming, into: &mut Vec<u8>, bytes: Option<usize>) 
 #[tokio::test]
 async fn below_the_floor_a_fill_under_way_reaches_every_client_whole() {
     let h = Harness::new().await;
-    // Long enough that what is left after the late client joins is more than the connections'
-    // buffers hold: the fill is still under way when it joins.
+    // Upstream waits at three quarters of the way too, so the fill is still under way when the
+    // late client comes, however much the connections' buffers hold.
     let len: u64 = 48 << 20;
     let whole = usize::try_from(len).unwrap();
-    let path = format!("/i/gated/{len}");
+    let path = format!("/i/gated-twice/{len}");
     let mut first = h.send("GET", &path, &[]).await.into_body();
     let mut second = h.send("GET", &path, &[]).await.into_body();
     let (mut a, mut b) = (Vec::new(), Vec::new());
@@ -41,16 +41,20 @@ async fn below_the_floor_a_fill_under_way_reaches_every_client_whole() {
         read_on(&mut second, &mut b, Some(half))
     );
     h.fetcher.eviction_parts().pins.reserved.set_floor(50, true);
-    // One permit for the fill's second half, one for the late client's own fetch.
-    h.upstream.gate.add_permits(2);
+    // The fill goes on to three quarters of the way.
+    h.upstream.gate.add_permits(1);
     // Both read on past what the tail may hold, so what they passed is dropped.
     let on = whole / 2 + 2 * usize::try_from(RELAY).unwrap() - half;
     tokio::join!(
         read_on(&mut first, &mut a, Some(on)),
         read_on(&mut second, &mut b, Some(on))
     );
-    // Read whole while the others wait: it does not wait on the fill.
-    let late = Reply::read(h.send("GET", &path, &[]).await).await;
+    // The late client comes while the fill waits upstream. Then one permit for the fill's last
+    // quarter, two for the late client's own fetch, which is read whole while the others wait:
+    // it does not wait on the fill.
+    let late = h.send("GET", &path, &[]).await;
+    h.upstream.gate.add_permits(3);
+    let late = Reply::read(late).await;
     assert!(
         late.body.unwrap() == data(len),
         "the late client's, uncached"
@@ -74,7 +78,7 @@ async fn below_the_floor_a_fill_under_way_reaches_every_client_whole() {
     assert_eq!(h.metric("cachedaddy_writes_abandoned_total"), 1);
     assert_eq!(h.metric("cachedaddy_passed_uncached_total"), 1);
     assert_eq!(
-        h.upstream.count(&format!("/gated/{len}")),
+        h.upstream.count(&format!("/gated-twice/{len}")),
         2,
         "the fill, and the late client's own"
     );
