@@ -35,6 +35,15 @@ pub fn filter(level: &str) -> Result<String, String> {
         }
         _ => level,
     };
+    // `tracing`'s directive parser slices each directive at positions it found in a trimmed
+    // copy, so whitespace misplaces the slice and a character beyond ASCII next to it panics.
+    // Directives are ASCII words and punctuation; refuse anything else before it gets there.
+    if let Some(c) = directives.chars().find(|c| !c.is_ascii_graphic()) {
+        return Err(format!(
+            "not a level: `tracing` filter directives hold only visible ASCII characters, not \
+             {c:?}"
+        ));
+    }
     EnvFilter::try_new(directives).map_err(|error| {
         format!(
             "not a level ({}) or `tracing` filter directives: {error}",
@@ -222,6 +231,42 @@ mod tests {
                 .unwrap_err()
                 .contains("not a level")
         );
+    }
+
+    #[test]
+    fn directives_beyond_visible_ascii_are_refused_before_tracing_parses_them() {
+        // The `config` fuzz target's crash: `tracing`'s parser panicked on the BOM after a
+        // directive that starts with a space.
+        let crash = "dLLLLLLLLLfilesystem blobs, tde rbeme reference is design.ECTIONS\u{feff}=10";
+        assert!(filter(crash).unwrap_err().contains("visible ASCII"));
+        // Its second find: a bare word with spaces, then the BOM before a `[`.
+        let crash = "debue token can, so the cache is limited to the s on one node: \
+                     filesystem(<cache>/<repo>.git/info/lfs), so nothing else is set on the \
+                     client.\u{feff}[listener]]";
+        assert!(filter(crash).unwrap_err().contains("visible ASCII"));
+        // Any character beyond ASCII next to where the parser slices, after any whitespace:
+        // two, three and four bytes long, before `=`, `[`, `{` and `,`.
+        for c in ['\u{e9}', '\u{feff}', '\u{1f600}'] {
+            for after in ["=debug", "[s]", "[s{f}]", ",info"] {
+                for before in [" ", "\t", "\u{a0}", ""] {
+                    let level = format!("info,{before}ab{c}{after}");
+                    assert!(
+                        filter(&level).unwrap_err().contains("visible ASCII"),
+                        "{level:?}"
+                    );
+                }
+            }
+        }
+        for level in [
+            "info, cachedaddy=debug",
+            "info,caf\u{e9}=debug",
+            "info,a=debug\t",
+        ] {
+            assert!(
+                filter(level).unwrap_err().contains("visible ASCII"),
+                "{level:?}"
+            );
+        }
     }
 
     fn recording() -> (Arc<LogLevel>, Arc<Mutex<Vec<String>>>) {
