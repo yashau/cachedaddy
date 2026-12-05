@@ -51,6 +51,12 @@ async fn upstream_404s_and_410s_are_remembered() {
     assert_eq!(h.upstream.count("/missing"), 1);
     assert_eq!(h.upstream.count("/gone"), 1);
     assert_eq!(h.metric("cachedaddy_negative_hits_total"), 4);
+    let stats = h.metrics.stats.totals("test");
+    assert_eq!(
+        (stats.upstream_requests, stats.upstream_not_found),
+        (2, 2),
+        "each answer counted once, the remembered ones not again"
+    );
     h.stop().await;
 
     let mut setup = Setup::default();
@@ -63,6 +69,11 @@ async fn upstream_404s_and_410s_are_remembered() {
         2,
         "a zero TTL remembers nothing"
     );
+    assert_eq!(
+        h.metrics.stats.totals("test").upstream_not_found,
+        2,
+        "counted whether or not remembered"
+    );
     h.stop().await;
 }
 
@@ -71,6 +82,11 @@ async fn redirects_are_followed_within_the_hop_limit_and_the_allowlist() {
     let h = Harness::new().await;
     assert_eq!(h.get("/i/redirect/5").await.text(), "landed");
     assert_eq!(h.upstream.count("/redirect/0"), 1);
+    assert_eq!(
+        h.metrics.stats.totals("test").upstream_requests,
+        6,
+        "each hop is an upstream request"
+    );
     let too_many = h.get("/i/redirect/6").await;
     assert_eq!(too_many.status, 502);
     assert!(
