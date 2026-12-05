@@ -606,3 +606,5 @@ impl cachedaddy_api::Protocol for Npm {
 
 #[cfg(test)]
 mod tests;
+
+// Timing only, not for merge.
