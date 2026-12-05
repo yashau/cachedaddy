@@ -272,7 +272,12 @@ impl Cache {
             cache: CacheName::new("chef").unwrap(),
             key: CacheKey::new(key),
         };
-        let entry = self.instances.metadata.get_entry(key.clone()).await.unwrap();
+        let entry = self
+            .instances
+            .metadata
+            .get_entry(key.clone())
+            .await
+            .unwrap();
         assert!(entry.is_some(), "{key:?} was never committed");
     }
 
