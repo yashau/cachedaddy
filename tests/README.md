@@ -56,5 +56,5 @@ the lab 13, the end-to-end smoke 1.5, the short CI-shaped load 6, the big transf
 | The end-to-end scripts' own downloads (Envoy, crane, ...) | at the top of each script, with its SHA-256 |
 | The load tests' inputs (an npm lockfile, the images and release archives fetched) | [tests/load/ci-load](load/ci-load) and the variables at the top of each script |
 
-Ubuntu's own packages (nginx, perf, podman, curl, BIND, unbound, tayga) follow the release's updates; every load run
+Ubuntu's own packages (nginx, perf, podman, Docker, curl, BIND, unbound, tayga) follow the release's updates; every load run
 records their versions in its `meta.json`.

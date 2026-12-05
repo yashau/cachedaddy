@@ -10,7 +10,7 @@ repository and a few virtual machines or cloud instances can run every test we r
 | Role | Runs | Installs |
 |---|---|---|
 | server | cachedaddy (each test's own systemd unit), origins and the nginx comparison | nginx (stopped; tests start their own), perf, the PostgreSQL client, inferno (flame graphs) |
-| client | the clients and the load | podman, Maven, a JDK, nginx (for origins), and [client/mise.toml](client/mise.toml): Node.js, Python, pnpm, uv, ORAS, crane |
+| client | the clients and the load | podman, Docker (the Actions runner's container jobs), Maven, a JDK, nginx (for origins), and [client/mise.toml](client/mise.toml): Node.js, Python, pnpm, uv, ORAS, crane |
 | backends | PostgreSQL and the S3 store, for the tests of those stores | [backends/mise.toml](backends/mise.toml): PostgreSQL and RustFS, the releases CI tests against, as systemd services |
 | build | builds cachedaddy (the server, unless named) | the C toolchain the crates' build scripts use, sccache as a service, the repository's own mise tools (Rust) |
 | acme (optional, on the backends host) | an ACME CA with DNS-01, for [tests/e2e/acme.sh](../e2e/acme.sh) | [roles/acme.sh](roles/acme.sh): BIND 9 authoritative for `LAB_ACME_ZONE` (default `example.test`; `cache.<zone>` and `*.cache.<zone>` point at the server), whose `_acme-challenge.cache` is a CNAME into the zone `acme.<zone>`, which takes RFC 2136 updates of TXT records signed with the TSIG key `lab-acme` and nothing else; unbound on port 5300 resolving through BIND; Pebble ([acme/mise.toml](acme/mise.toml)) as the service `lab-pebble` on ports 14000 (ACME) and 15000 (its roots), over TLS with the backends host's lab certificate, validating through unbound and issuing certificates that last `LAB_ACME_VALIDITY` seconds (default 300, so renewals come within a test) |
@@ -100,7 +100,7 @@ by it). Nothing secret is in this repository; delete
 | Node.js, Python, pnpm, uv, ORAS, crane | 26.13.1, 3.15.1, 12.25.0, 0.13.11, 1.4.0, 0.22.0 | [client/mise.toml](client/mise.toml) and its lock |
 | Pebble | 2.10.3 | [acme/mise.toml](acme/mise.toml) and its lock (= CI's `test:acme`) |
 | k3s | v1.34.13+k3s1 | [versions.sh](versions.sh), the installer by SHA-256 (it checks the binary against the release's checksums) |
-| nginx, perf, podman, Maven, curl, OpenSSL, BIND 9, unbound, tayga | Ubuntu 26.04's archive | the run's `meta.json` records them (the roles print BIND's and unbound's) |
+| nginx, perf, podman, Docker, Maven, curl, OpenSSL, BIND 9, unbound, tayga | Ubuntu 26.04's archive | the run's `meta.json` records them (the roles print BIND's and unbound's) |
 
 The OS packages come from Ubuntu's archive and its security updates, so they move within the
 release; each load run records the versions it used. Run `mise lock` in `client/`, `backends/` or
