@@ -33,14 +33,14 @@
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
 # shellcheck disable=SC2016
 E2E_UNIT=${E2E_STATS_UNIT:-cachedaddy-stats}
-E2E_ADMIN=${E2E_STATS_ADMIN:-127.0.0.1:28152}
+E2E_ADMIN=${E2E_STATS_ADMIN:-127.0.0.1:28266}
 # shellcheck source=lib.sh
 . "$(dirname "$0")/lib.sh"
 # A failed step is recorded as a FAIL by `check`, and the run goes on.
 set +e
 
 E2E_BINARY=${E2E_BINARY:-cachedaddy/target/release/cachedaddy} # on the server, from its home
-PORT=${E2E_STATS_PORT:-18152}
+PORT=${E2E_STATS_PORT:-18266}
 HOST=${E2E_STATS_HOST:-$E2E_SERVER_ADDR}
 BASE="http://$HOST:$PORT"
 # The client's address as the server sees it, the named client `client`.
