@@ -83,15 +83,9 @@ parallel jobs (`mise run test:miri <shard>`: `proto-a`, `proto-b`, `core`, `bin`
 all four). A new protocol crate joins the lighter protocol shard. There is no scheduled Miri
 run: the nightly is date-pinned, so an unchanged main has nothing new to find, and a new nightly
 arrives only through a pin change, which runs Miri in its pull request. `.github/workflows/miri.yml`
-runs every shard by hand on any branch: `gh workflow run miri.yml --ref <branch>`.
-GitHub may drop a schedule, so `housekeeping.yml`, on a push to main, dispatches each
-scheduled workflow whose last run on main is overdue (a new scheduled workflow is added to its
-list). **Where scheduled failures surface:** a failed run of a scheduled workflow on main opens
-an issue titled "<Workflow> failed on main" (label `ci-failure`, assigned to the workflow's
-`FAILURE_ISSUE_ASSIGNEE`), comments on it while it stays open, and the next passing run on main
-closes it (`scripts/ci-issue.sh`, from each workflow's `report` job). Look there, not only at the
-Actions tab. A branch can be checked before its pull request with
-`gh workflow run miri.yml --ref <branch>`, or locally. Miri covers the `--lib`
+runs every shard by hand on any branch: `gh workflow run miri.yml --ref <branch>`, or run it
+locally. No workflow runs on a schedule, so a failure shows on the pull request or push that
+caused it. Miri covers the `--lib`
 tests of `cachedaddy-api` and of the protocol crates the task lists (a new protocol crate is
 added there), plus an allow-list of pure modules of `cachedaddy-core` and of the binary's
 configuration tests; Miri cannot run sockets, files, C libraries or the clock. A test that
@@ -105,21 +99,26 @@ needs the nightly): `mise run fuzz:build` builds them all, `mise run fuzz:run <t
 at a time and fails if any crashes. Seeds are in `fuzz/seeds/<target>/` (written for the purpose,
 never third-party data). **The corpus** (only inputs libFuzzer derived from the seeds) is
 committed as one deterministic archive, `fuzz/corpus.tar.zst` (about 1.5 MB, some 27,000 inputs):
-both tasks unpack it into `fuzz/corpus/<target>/` when that is missing, and runs grow it there
+the tasks unpack it into `fuzz/corpus/<target>/` when that is missing, and runs grow it there
 (delete `fuzz/corpus` to start again from the archive). `mise run fuzz:corpus:pack` packs it again,
-the same bytes for the same corpus. CI's weekly run uploads its repacked corpus as the
+the same bytes for the same corpus. **In CI** (ci.yml's `fuzz` job, required through `ci`) a
+change that can reach a target (`scripts/ci-scope.sh`: a protocol crate its own target and
+`config`, a shared crate the targets of the crates using it, core, the plugin API, `fuzz/`, the
+lockfiles or the pins every target) runs `mise run fuzz:check`: every target replays the
+committed corpus and seeds, adding no input, so a crash there is a regression; then the targets
+reached are fuzzed for 60 s each, two at a time, within a budget of 600 target-seconds (at
+least 10 s each). The corpus grows only by hand: a long run on a test machine, or `gh workflow run
+fuzz.yml --ref <branch> -f seconds=<n>` (`fuzz:all`), which uploads its repacked corpus as the
 `fuzz-corpus` artifact when it differs, with the command that takes it in the run's summary. A
-maintainer commits a new archive only now and then, not weekly: when coverage has grown a lot (a
-long run on a test machine, a new target) or a run found a crash. Each refresh adds about 1.5 MB to
+maintainer commits a new archive only now and then: when coverage has grown a lot (a long run, a
+new target) or a run found a crash. Each refresh adds about 1.5 MB to
 the history. **A crash** is written to `fuzz/artifacts/<target>/`, and libFuzzer
 prints the panic. Replay it with `target/x86_64-unknown-linux-gnu/release/<target> <file>`, fix
 it, and add the input as a unit test in the crate it broke, seen to fail first. On the
 development machine run a target for a few seconds at most, to see that it works. The build is
 large (several GB in `target/x86_64-unknown-linux-gnu`), so `cargo clean` afterwards. Longer
-runs (10 to 30 minutes per target) go on a test machine. `.github/workflows/fuzz.yml` runs every
-target for 60 s weekly on main, and by hand with `gh workflow run fuzz.yml --ref <branch> -f
-seconds=<n>`. A crash there fails the run, uploads the inputs as the `fuzz-artifacts` artifact,
-and opens "Fuzzing failed on main". A protocol plugin gets a target as `fuzz_targets/proto_<name>.rs`,
+runs (10 to 30 minutes per target) go on a test machine. A crash in CI or in `fuzz.yml` fails
+the run and uploads the inputs as the `fuzz-artifacts` artifact. A protocol plugin gets a target as `fuzz_targets/proto_<name>.rs`,
 with the hosts its configuration may send requests to; a new parser of untrusted input gets one
 too.
 The binary crate's in-process tests are one test binary, `crates/cachedaddy/tests/it/` (linking
