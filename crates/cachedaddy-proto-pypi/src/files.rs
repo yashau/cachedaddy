@@ -198,15 +198,18 @@ fn visible(text: &str) -> bool {
     text.bytes().all(|b| b.is_ascii_graphic())
 }
 
-/// The project a distribution's filename names, normalised, for the stats group: a wheel's name
-/// is everything before its first `-` (PEP 427 escapes `-` in it), an sdist's everything before
-/// its last (`<name>-<version>.tar.gz`).
+/// The project a distribution's filename names, normalised, for the stats group: a wheel's or an
+/// egg's name is everything before its first `-` (PEP 427 escapes `-` in it), an sdist's
+/// everything before its last (`<name>-<version>.tar.gz`).
 pub(crate) fn project_of(filename: &str) -> Option<String> {
     let name = filename
         .strip_suffix(".metadata")
         .or_else(|| filename.strip_suffix(".asc"))
         .unwrap_or(filename);
-    let project = if let Some(wheel) = name.strip_suffix(".whl") {
+    let project = if let Some(wheel) = name
+        .strip_suffix(".whl")
+        .or_else(|| name.strip_suffix(".egg"))
+    {
         wheel.split('-').next()?
     } else {
         name.rsplit_once('-')?.0
@@ -373,6 +376,10 @@ mod tests {
         assert_eq!(
             project_of("torch-2.5.1%2Bcpu-cp312-cp312-linux_x86_64.whl.metadata").as_deref(),
             Some("torch")
+        );
+        assert_eq!(
+            project_of("my_pkg-2.0-py3.12.egg").as_deref(),
+            Some("my-pkg")
         );
         assert_eq!(project_of("nodash.zip"), None);
     }

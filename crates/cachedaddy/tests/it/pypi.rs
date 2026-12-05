@@ -27,6 +27,8 @@ use hyper_util::rt::TokioIo;
 use sha2::{Digest as _, Sha256};
 use tokio::net::{TcpListener, TcpStream};
 
+mod legacy;
+
 // ---------------------------------------------------------------------------------------------
 // The fake index.
 
@@ -40,6 +42,7 @@ const HOUR: Duration = Duration::from_secs(3600);
 const WHEEL: &[u8] = b"a wheel's bytes";
 const METADATA: &[u8] = b"Metadata-Version: 2.1\nName: six\nVersion: 1.0\n";
 const SDIST: &[u8] = b"an sdist's bytes";
+const TORCH: &[u8] = b"a local version's wheel";
 
 fn sha256(bytes: &[u8]) -> String {
     cachedaddy_api::Digest::from_bytes(Sha256::digest(bytes).into()).to_string()
@@ -180,6 +183,16 @@ async fn answer(
             reply(200, &[], SDIST)
         }
         "/packages/bad-1.0.tar.gz" => reply(200, &[], "tampered"),
+        // A local version's `+`, quoted in the link as the PyTorch index quotes it.
+        "/simple/torch/" => reply(
+            200,
+            &[("content-type", "text/html")],
+            format!(
+                "<a href=\"/whl/torch-2.0%2Bcpu-cp312-cp312-linux_x86_64.whl#sha256={}\">torch-2.0+cpu-cp312-cp312-linux_x86_64.whl</a>",
+                sha256(TORCH)
+            ),
+        ),
+        "/whl/torch-2.0%2Bcpu-cp312-cp312-linux_x86_64.whl" => reply(200, &[], TORCH),
         // A CDN whose second node lags: serials 10, then 9, then 11.
         "/simple/lagging/" => {
             let n = state
@@ -825,6 +838,7 @@ fn check_config_accepts_the_example() {
         r#"upstream = "https://pypi.org/simple""#,
         r#"file_hosts = ["files.pythonhosted.org"]"#,
         r#"index_paths = ["/simple", "/index"]"#,
+        r#"legacy_files = ["project"]"#,
         r#"index_paths = ["/simple"]"#,
         r#"upstream = "https://download.pytorch.org/whl/cpu""#,
         r#"upstream = "https://download.pytorch.org/whl/cu128""#,

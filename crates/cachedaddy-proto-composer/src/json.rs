@@ -16,18 +16,24 @@ pub struct Dist {
     pub kind: Option<String>,
     /// `dist.shasum`, if given and not empty.
     pub shasum: Option<String>,
+    /// The version's `version_normalized`, or its `version` when it has none.
+    pub version: Option<String>,
 }
 
 /// Only what the lookup reads; serde skips the rest of each version unbuilt.
 #[derive(Deserialize)]
 struct Metadata {
-    packages: HashMap<String, Vec<Version>>,
+    packages: HashMap<String, Vec<Entry>>,
 }
 
 #[derive(Deserialize)]
-struct Version {
+struct Entry {
     #[serde(default)]
     dist: Option<Value>,
+    #[serde(default)]
+    version: Option<Value>,
+    #[serde(default)]
+    version_normalized: Option<Value>,
 }
 
 /// The `dist` of the first version of `package` (compared without case) whose
@@ -35,7 +41,8 @@ struct Version {
 ///
 /// A minified file (`"minified": "composer/2.0"`, Composer's `MetadataMinifier`) leaves a key
 /// out of a version when its value is the version before's, so a version may have no `dist` of
-/// its own; it then has the same reference as the version before, which is found first.
+/// its own; it then has the same reference as the version before, which is found first. Its
+/// version is its own: no two versions share one, so each lists it.
 ///
 /// # Errors
 ///
@@ -63,10 +70,14 @@ pub fn find(document: &[u8], package: &str, reference: &str) -> Result<Option<Di
                 .filter(|value| !value.is_empty())
                 .map(str::to_owned)
         };
+        let named = [&version.version_normalized, &version.version]
+            .into_iter()
+            .find_map(|named| named.as_ref()?.as_str().filter(|text| !text.is_empty()));
         return Ok(Some(Dist {
             url: url.to_owned(),
             kind: text("type"),
             shasum: text("shasum"),
+            version: named.map(str::to_owned),
         }));
     }
     Ok(None)
@@ -90,6 +101,7 @@ mod tests {
                 url: format!("https://x/{A}"),
                 kind: Some("tar".to_owned()),
                 shasum: Some("abc".to_owned()),
+                version: Some("1.0.0".to_owned()),
             })
         );
         let b = find(doc.as_bytes(), "A/B", B).unwrap().unwrap();

@@ -1,0 +1,7 @@
+GET /simple/torch-2.15.0%2Bcpu-cp314-cp314-manylinux_2_28_x86_64.whl
+--
+
+--
+content-type: application/vnd.pypi.simple.v1+json
+
+{"meta":{"api-version":"1.1"},"name":"torch","files":[{"filename":"torch-2.15.0+cpu-cp314-cp314-manylinux_2_28_x86_64.whl","url":"https://cache.example.org/prefix/files/https/files.pythonhosted.org/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/-/whl/cpu/torch-2.15.0%2Bcpu-cp314-cp314-manylinux_2_28_x86_64.whl","hashes":{"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}]}
