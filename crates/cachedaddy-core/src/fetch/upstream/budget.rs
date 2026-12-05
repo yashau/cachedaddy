@@ -12,9 +12,14 @@
 //! too, in leases taken from the store ([`shared`]); each process counts its own besides, which
 //! is all a single node does, and what a replica falls back on while the store does not answer.
 //! Concurrent requests are counted in each process alone.
+//!
+//! While the upstream's own rate-limit fields, read off a recent answer to a request the budget
+//! covers, still speak ([`reading`]), they decide in place of the budget's `requests` per
+//! window, in both directions; the budget decides when none do.
 
 #[cfg(test)]
 mod fleet_tests;
+mod reading;
 mod shared;
 
 use std::collections::HashMap;
@@ -25,7 +30,9 @@ use cachedaddy_api::Budget;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
+use self::reading::{Reading, Verdict};
 use self::shared::{Fleet, Lease, Ledger, Shared};
+use super::ratelimit::Signal;
 
 /// How many slots a window is counted in. A request leaves the count once its slot is wholly
 /// older than the window, so a budget comes back at most a sixteenth of a window late.
@@ -131,10 +138,13 @@ struct Pace {
     concurrent: Option<Arc<Semaphore>>,
     /// The key the fleet counts it under, and this replica's lease of it.
     lease: (String, tokio::sync::Mutex<Lease>),
+    /// What the upstream's fields last said, while it may still speak.
+    reading: Mutex<Option<Reading>>,
 }
 
 /// A budget's share taken for one request: the concurrent slot it holds until dropped (with the
-/// answer's body), and the requests left in its window.
+/// answer's body), and the requests left in its window (`None` while the upstream's fields
+/// decide, which report their own).
 #[derive(Debug, Default)]
 pub(crate) struct Taken {
     pub(crate) slot: Option<OwnedSemaphorePermit>,
@@ -183,14 +193,35 @@ impl Budgets {
                 .concurrent
                 .map(|n| Arc::new(Semaphore::new(usize::try_from(n.max(1)).unwrap_or(1)))),
             lease: (key(budget), tokio::sync::Mutex::default()),
+            reading: Mutex::new(None),
         });
         paces.insert(budget.clone(), Arc::clone(&pace));
         pace
     }
 
+    /// Keeps what `signal`, read off an answer to a request `budget` covers, says of the
+    /// upstream's limit: while fresh, it decides in place of the budget's window ([`reading`]).
+    /// One that names no reset and no window leaves the last reading as it was.
+    pub(crate) fn heard(&self, budget: &Budget, signal: &Signal, probe: Duration) {
+        if budget.requests.is_none() {
+            return;
+        }
+        if let Some(reading) = Reading::of(signal, Instant::now(), probe) {
+            let pace = self.pace(budget);
+            *pace.reading.lock().unwrap_or_else(PoisonError::into_inner) = Some(reading);
+        }
+    }
+
     /// Takes a share of `budget` for one request, waiting for it at most `wait`; or, if it
-    /// would take longer, how long until the budget may have room again.
-    pub(crate) async fn take(&self, budget: &Budget, wait: Duration) -> Result<Taken, Duration> {
+    /// would take longer, how long until the budget may have room again. While the upstream's
+    /// fields speak, they decide in place of its `requests` per window, one request per `probe`
+    /// asking again once they say none are left.
+    pub(crate) async fn take(
+        &self,
+        budget: &Budget,
+        wait: Duration,
+        probe: Duration,
+    ) -> Result<Taken, Duration> {
         let pace = self.pace(budget);
         let deadline = Instant::now() + wait;
         let mut taken = Taken::default();
@@ -207,6 +238,21 @@ impl Budgets {
                 }
             };
             taken.slot = Some(permit);
+        }
+        loop {
+            let now = Instant::now();
+            let verdict = pace
+                .reading
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_mut()
+                .map_or(Verdict::Budget, |reading| reading.decide(now, probe));
+            match verdict {
+                Verdict::Go => return Ok(taken),
+                Verdict::Budget => break,
+                Verdict::Wait(delay) if now + delay > deadline => return Err(delay),
+                Verdict::Wait(delay) => tokio::time::sleep(delay).await,
+            }
         }
         if let (Some(fleet), Some(figures)) = (&self.fleet, budget.requests) {
             match fleet
@@ -254,7 +300,7 @@ mod tests {
 
     use cachedaddy_api::Budget;
 
-    use super::{Budgets, CONCURRENT_RETRY, SLOTS, Window};
+    use super::{Budgets, CONCURRENT_RETRY, SLOTS, Signal, Window};
 
     #[test]
     fn a_window_never_holds_more_than_its_limit() {
@@ -323,11 +369,28 @@ mod tests {
         let budgets = Budgets::default();
         let per_second = budget(Some((2, Duration::from_secs(1))), None);
         let wait = Duration::from_secs(2);
-        assert_eq!(budgets.take(&per_second, wait).await.unwrap().left, Some(1));
-        assert_eq!(budgets.take(&per_second, wait).await.unwrap().left, Some(0));
+        assert_eq!(
+            budgets
+                .take(&per_second, wait, Duration::from_mins(1))
+                .await
+                .unwrap()
+                .left,
+            Some(1)
+        );
+        assert_eq!(
+            budgets
+                .take(&per_second, wait, Duration::from_mins(1))
+                .await
+                .unwrap()
+                .left,
+            Some(0)
+        );
         // The third waits about a second, within `wait`.
         let started = tokio::time::Instant::now();
-        budgets.take(&per_second, wait).await.unwrap();
+        budgets
+            .take(&per_second, wait, Duration::from_mins(1))
+            .await
+            .unwrap();
         let waited = started.elapsed();
         assert!(
             waited >= Duration::from_secs(1) && waited < Duration::from_millis(1100),
@@ -335,12 +398,58 @@ mod tests {
         );
         // An hourly budget is not waited for.
         let hourly = budget(Some((1, Duration::from_hours(1))), None);
-        budgets.take(&hourly, wait).await.unwrap();
-        let until = budgets.take(&hourly, wait).await.unwrap_err();
+        budgets
+            .take(&hourly, wait, Duration::from_mins(1))
+            .await
+            .unwrap();
+        let until = budgets
+            .take(&hourly, wait, Duration::from_mins(1))
+            .await
+            .unwrap_err();
         assert!(until > Duration::from_mins(59), "{until:?}");
         // The same scope with other figures is another budget.
         let other = budget(Some((5, Duration::from_hours(1))), None);
-        assert!(budgets.take(&other, wait).await.is_ok());
+        assert!(
+            budgets
+                .take(&other, wait, Duration::from_mins(1))
+                .await
+                .is_ok()
+        );
+    }
+
+    fn docker(remaining: u64) -> Signal {
+        Signal {
+            remaining,
+            limit: Some(100),
+            reset: None,
+            window: Some(Duration::from_hours(6)),
+            field: "ratelimit-remaining",
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[cfg_attr(miri, ignore = "tokio's timer")]
+    async fn the_upstreams_fields_decide_while_fresh_and_the_budget_after() {
+        let budgets = Budgets::default();
+        let two = budget(Some((2, Duration::from_hours(6))), None);
+        let (wait, probe) = (Duration::ZERO, Duration::from_mins(1));
+        // Fields that say more is left than the budget allows: they decide, both spent alike.
+        budgets.heard(&two, &docker(1459), probe);
+        for _ in 0..5 {
+            let taken = budgets.take(&two, wait, probe).await.unwrap();
+            assert_eq!(taken.left, None, "the fields report their own");
+        }
+        // Fields that say none is left hold, though the budget has room.
+        budgets.heard(&two, &docker(0), probe);
+        assert_eq!(budgets.take(&two, wait, probe).await.unwrap_err(), probe);
+        // Without fields, or once they are stale, the budget decides, unspent by the above.
+        tokio::time::advance(Duration::from_hours(6)).await;
+        assert_eq!(budgets.take(&two, wait, probe).await.unwrap().left, Some(1));
+        assert_eq!(budgets.take(&two, wait, probe).await.unwrap().left, Some(0));
+        assert!(budgets.take(&two, wait, probe).await.is_err());
+        // A fresh reading lifts a spent budget.
+        budgets.heard(&two, &docker(7), probe);
+        assert!(budgets.take(&two, wait, probe).await.is_ok());
     }
 
     #[tokio::test(start_paused = true)]
@@ -349,13 +458,22 @@ mod tests {
         let budgets = Budgets::default();
         let two = budget(None, Some(2));
         let wait = Duration::from_millis(500);
-        let first = budgets.take(&two, wait).await.unwrap();
-        let _second = budgets.take(&two, wait).await.unwrap();
+        let first = budgets
+            .take(&two, wait, Duration::from_mins(1))
+            .await
+            .unwrap();
+        let _second = budgets
+            .take(&two, wait, Duration::from_mins(1))
+            .await
+            .unwrap();
         assert!(first.slot.is_some());
         // A third waits `wait`, then is told to come back.
         let started = tokio::time::Instant::now();
         assert_eq!(
-            budgets.take(&two, wait).await.unwrap_err(),
+            budgets
+                .take(&two, wait, Duration::from_mins(1))
+                .await
+                .unwrap_err(),
             CONCURRENT_RETRY
         );
         assert_eq!(started.elapsed(), wait);
@@ -364,7 +482,12 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
             drop(first);
         });
-        assert!(budgets.take(&two, wait).await.is_ok());
+        assert!(
+            budgets
+                .take(&two, wait, Duration::from_mins(1))
+                .await
+                .is_ok()
+        );
         later.await.unwrap();
     }
 }
