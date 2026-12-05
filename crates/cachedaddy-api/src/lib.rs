@@ -21,6 +21,7 @@
 
 mod auth;
 mod blob;
+pub mod clock;
 mod config;
 mod coordination;
 mod describe;

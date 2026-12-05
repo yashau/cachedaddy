@@ -54,6 +54,7 @@ pub(crate) mod tests;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
 
@@ -258,6 +259,9 @@ struct Inner {
     client: Client,
     memory: Arc<Memory>,
     flights: Mutex<HashMap<EntryKey, Arc<Flight>>>,
+    /// How many fetches `flights` holds, set under its lock whenever it changes: a lookup that
+    /// finds none in flight (a hit, mostly) need not take the lock (see [`Inner::in_flight`]).
+    flying: AtomicUsize,
     /// Told each time a fetch leaves `flights`.
     left: watch::Sender<()>,
     /// The documents being read whole for requests planned from them ([`dependent`]).
@@ -323,6 +327,7 @@ impl Fetcher {
             client,
             memory,
             flights: Mutex::new(HashMap::new()),
+            flying: AtomicUsize::new(0),
             left: watch::Sender::new(()),
             dependencies: dependent::Reads::default(),
             waits: waits::Waits::default(),
@@ -461,10 +466,10 @@ impl Handler for Fetcher {
         request: Request,
         plan: Plan,
     ) -> BoxFuture<'static, Result<Response>> {
+        // The future itself, boxed: a block around it would be a second copy of its whole state
+        // per request, moved when it is first polled.
         let inner = Arc::clone(&self.inner);
-        Box::pin(heavy::timed(&self.inner, async move {
-            inner.serve(route, request, plan).await
-        }))
+        Box::pin(heavy::timed(&self.inner, inner.serve(route, request, plan)))
     }
 
     /// Every fetch in flight finished: committed, refused or failed. A fetch runs on after its

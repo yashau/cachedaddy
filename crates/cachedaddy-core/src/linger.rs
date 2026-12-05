@@ -41,6 +41,7 @@ use tokio::time::{Instant, Sleep};
 use tracing::debug;
 
 use crate::listener::{Phase, Watch};
+use cachedaddy_api::clock::Coarse;
 
 /// How often a waiting connection looks at its send queue again.
 const POLL: Duration = Duration::from_millis(10);
@@ -53,7 +54,9 @@ pub(crate) struct Linger {
     /// The listener's phase: the wait is only for a drain.
     phase: Watch,
     /// When bytes were last written: a table read before then is too old to say none are left.
-    written: std::time::Instant,
+    /// By the coarse clock (noted on every write): a table read within the same tick counts as
+    /// older, and is read again.
+    written: Coarse,
     state: State,
 }
 
@@ -63,7 +66,7 @@ enum State {
         socket: Socket,
         /// When the queue was last looked at (first, when the write side was shut down): each
         /// look reads a table newer than that.
-        checked: std::time::Instant,
+        checked: Coarse,
         /// The smallest queue seen, and when it was seen.
         least: u64,
         since: Instant,
@@ -78,7 +81,7 @@ impl Linger {
             stream,
             stall,
             phase,
-            written: std::time::Instant::now(),
+            written: Coarse::now(),
             state: State::Open,
         }
     }
@@ -110,7 +113,7 @@ impl Linger {
 
     fn wrote<T>(&mut self, result: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
         if let Poll::Ready(Ok(_)) = result {
-            self.written = std::time::Instant::now();
+            self.written = Coarse::now();
         }
         result
     }
@@ -174,7 +177,7 @@ impl AsyncWrite for Linger {
                     this.state = match (socket, queued) {
                         (Some(socket), Some(Queued::Bytes(least))) if least > 0 => State::Waiting {
                             socket,
-                            checked: std::time::Instant::now(),
+                            checked: Coarse::now(),
                             least,
                             since: Instant::now(),
                             tick: Box::pin(tokio::time::sleep(POLL)),
@@ -192,7 +195,7 @@ impl AsyncWrite for Linger {
                     ready!(tick.as_mut().poll(cx));
                     let now = Instant::now();
                     let queued = socket.queued(*checked);
-                    *checked = std::time::Instant::now();
+                    *checked = Coarse::now();
                     match queued {
                         Queued::Bytes(0) | Queued::Gone | Queued::Unknown => {
                             debug!(
@@ -265,7 +268,7 @@ impl Socket {
     }
 
     /// The queue, from a table read after `after`.
-    fn queued(&self, after: std::time::Instant) -> Queued {
+    fn queued(&self, after: Coarse) -> Queued {
         match snapshot(self.v6, after) {
             Some(table) => table
                 .get(&self.inode)
@@ -281,8 +284,8 @@ type Table = Arc<HashMap<u64, u64>>;
 /// table whose read began after `after`. The last table read is shared: connections waiting
 /// together (polling every [`POLL`]) mostly reuse one read, and idle connections closing together
 /// at the start of a drain, whose last write is older than any of them, reuse the first.
-fn snapshot(v6: bool, after: std::time::Instant) -> Option<Table> {
-    static CACHE: Mutex<[Option<(std::time::Instant, Table)>; 2]> = Mutex::new([None, None]);
+fn snapshot(v6: bool, after: Coarse) -> Option<Table> {
+    static CACHE: Mutex<[Option<(Coarse, Table)>; 2]> = Mutex::new([None, None]);
     let slot = usize::from(v6);
     {
         let cache = CACHE
@@ -294,7 +297,7 @@ fn snapshot(v6: bool, after: std::time::Instant) -> Option<Table> {
             return Some(Arc::clone(table));
         }
     }
-    let began = std::time::Instant::now();
+    let began = Coarse::now();
     let path = if v6 {
         "/proc/self/net/tcp6"
     } else {
