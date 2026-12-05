@@ -373,6 +373,32 @@ fn a_version_document_links_its_artefact_and_itself_through_the_cache() {
 }
 
 #[test]
+fn a_document_keeps_every_byte_but_its_links_and_a_default_port_is_the_servers() {
+    let document = format!(
+        "{{\n  \"version\" : \"10.0.0\",\n  \"size\": 2.50e3,\n  \"download_url\": \
+         \"https://galaxy.ansible.com:443{PUBLISHED}/artifacts/community-general-10.0.0.tar.gz\",\n  \
+         \"urls\": [\"https://galaxy.ansible.com{PUBLISHED}/\"]\n}}\n"
+    );
+    let out = galaxy()
+        .rewrite(
+            &get("/galaxy/api/v3/collections/community/general/versions/10.0.0/"),
+            Document {
+                headers: Headers::new(),
+                body: Bytes::from(document),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(out.body.to_vec()).unwrap(),
+        format!(
+            "{{\n  \"version\" : \"10.0.0\",\n  \"size\": 2.50e3,\n  \"download_url\": \
+             \"{BASE}/galaxy{PUBLISHED}/artifacts/community-general-10.0.0.tar.gz\",\n  \
+             \"urls\": [\"https://galaxy.ansible.com{PUBLISHED}/\"]\n}}\n"
+        )
+    );
+}
+
+#[test]
 fn paging_links_on_the_servers_host_are_pointed_at_the_cache() {
     let page = json!({
         "meta": {"count": 251},

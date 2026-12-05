@@ -31,6 +31,7 @@ mod error;
 mod eviction;
 mod export;
 mod factory;
+pub mod links;
 mod metadata;
 mod min_age;
 mod names;
