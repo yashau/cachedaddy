@@ -732,6 +732,32 @@ source archive's URL alone; `bottle-domain` shows that `HOMEBREW_BOTTLE_DOMAIN` 
 by file name, which the cache answers 404, so brew falls back to ghcr.io (the docs, *Homebrew*).
 `stop` also empties the client's prefix of formulae.
 
+## The CPAN cache
+
+[cpan.sh](cpan.sh) runs on its own unit (`cachedaddy-cpan`, plain HTTP on port 18254, admin on
+`127.0.0.1:28254`, data in `/var/lib/cachedaddy-cpan`): one cpan cache with CPAN's tree
+(`E2E_CPAN_UPSTREAM`, `https://www.cpan.org`) under `/cpan`, every default. It needs
+`E2E_SERVER`, `E2E_CLIENT` and the binary (`E2E_BINARY`); the client installs cpanminus,
+Module::Signature, make and gcc from its distribution. `E2E_CPAN_*` at its top change the module
+set, the author whose `CHECKSUMS` is checked, the parallel count and the client lock. About 50 MB
+from the internet:
+
+```sh
+./cpan.sh setup client direct fresh install parallel cpm extras stop
+```
+
+`direct` installs the set (`E2E_CPAN_MODULES`, pure-Perl modules with about 20 distributions
+between them) with `cpanm --from` CPAN itself into an empty local::lib, saving every
+distribution: their sha256 is the reference. `install` runs `cpanm --from <cache> --verify`, with
+proxies at a closed port so cpanm reaches only the cache, cold then warm (nothing upstream), each
+module loaded and the distributions equal to the direct run's; `parallel` empties the store and
+runs 16 `cpanm --verify` at once, counting one upstream fetch per path; `cpm` empties the store,
+installs cpm through the cache and runs `cpm install --resolver 02packages,<cache>` of the set,
+its archives equal to the direct run's, then reads an author's `CHECKSUMS` (which neither client
+asked for) as a hit, since the cache fetched it to verify that author's distributions; `extras`
+compares the indexes and a `CHECKSUMS` with upstream's byte for byte and checks 404 outside the
+layout and 405 for a write without asking upstream; `stop` uninstalls the unit.
+
 ## The Go vulnerability database cache
 
 [govulndb.sh](govulndb.sh) runs on its own unit (`cachedaddy-govulndb`, plain HTTP on port 18202,

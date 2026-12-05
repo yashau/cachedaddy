@@ -607,6 +607,196 @@
         ]
       }
     },
+    "/cpan/authors/id/{author}/CHECKSUMS": {
+      "get": {
+        "operationId": "cpan-1-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "author",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "An author directory's checksums; `{author}` is `M/MI/MIYAGAWA`",
+        "tags": [
+          "cpan"
+        ]
+      },
+      "head": {
+        "operationId": "cpan-1-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "author",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "An author directory's checksums; `{author}` is `M/MI/MIYAGAWA`",
+        "tags": [
+          "cpan"
+        ]
+      }
+    },
+    "/cpan/authors/id/{author}/{file}": {
+      "get": {
+        "operationId": "cpan-2-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "author",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "file",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A distribution, kept once fetched and verified against its `CHECKSUMS`",
+        "tags": [
+          "cpan"
+        ]
+      },
+      "head": {
+        "operationId": "cpan-2-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "author",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "file",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A distribution, kept once fetched and verified against its `CHECKSUMS`",
+        "tags": [
+          "cpan"
+        ]
+      }
+    },
+    "/cpan/modules/{index}": {
+      "get": {
+        "operationId": "cpan-0-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "index",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "An index such as `02packages.details.txt.gz`, fresh for a few minutes",
+        "tags": [
+          "cpan"
+        ]
+      },
+      "head": {
+        "operationId": "cpan-0-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "index",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "An index such as `02packages.details.txt.gz`, fresh for a few minutes",
+        "tags": [
+          "cpan"
+        ]
+      }
+    },
     "/github-releases/{part}/{part2}/releases/download/{path3}": {
       "get": {
         "operationId": "github-releases-0-get",
@@ -5548,6 +5738,14 @@
         "url": "https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/conda.mdx"
       },
       "name": "conda"
+    },
+    {
+      "description": "The CPAN mirror cache at `https://cache.example.org/cpan/`. No credentials needed.",
+      "externalDocs": {
+        "description": "CPAN mirror: layout, freshness and every client's settings",
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/cpan.mdx"
+      },
+      "name": "cpan"
     },
     {
       "description": "The git server mirror (read-only, with Git LFS) cache at `https://cache.example.org/github/`. No credentials needed.",

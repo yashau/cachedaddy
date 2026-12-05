@@ -29,6 +29,7 @@ cachedaddy-proto-actions.workspace = true
 cachedaddy-proto-apt.workspace = true
 cachedaddy-proto-composer.workspace = true
 cachedaddy-proto-conda.workspace = true
+cachedaddy-proto-cpan.workspace = true
 cachedaddy-proto-crates.workspace = true
 cachedaddy-proto-git.workspace = true
 cachedaddy-proto-go.workspace = true
@@ -127,6 +128,13 @@ bench = false
 [[bin]]
 name = "proto_conda"
 path = "fuzz_targets/proto_conda.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proto_cpan"
+path = "fuzz_targets/proto_cpan.rs"
 test = false
 doc = false
 bench = false
