@@ -31,6 +31,7 @@ configuration, checked by `check-config` in the tests.
 | `.../search/<scheme>/<authority><path>[?<query>]` | passed through, never stored | `<scheme>://<authority><path>[?<query>]` |
 | `.../vulnerabilities/<scheme>/<authority><path>.json` | mutable (`metadata_ttl`), rewritten, compressible | as above |
 | `.../data/<scheme>/<authority><path>.json` | mutable (`metadata_ttl`), compressible | as above |
+| `GET`/`HEAD /registration-of/<id>` | the package's registration index, planned from the service index (below) | the hive's `<id>/index.json` |
 | any method to `/publish` or below it | 405 | |
 | any other method | 405 | |
 | anything else (a host neither the index's nor in `resource_hosts`, a query outside search, `..`) | 404 | |
@@ -93,6 +94,35 @@ the .NET 8 SDK, on Linux (`DOTNET_NUGET_SIGNATURE_VERIFICATION`; Microsoft's "Nu
 verification"), and `packages.lock.json` records each package's SHA-512 (`contentHash`), which a locked restore
 checks.
 
+**Minimum release age and denylist.** See [*Minimum release age*](/concepts/min-age) and
+[*Version denylist*](/concepts/denylist). A restore resolves from the flat container's version
+list, which names no times; a version's time is its registration leaf's `catalogEntry.published`.
+So a version list is dated by its package's registration index and the pages it links (nuget.org
+inlines fewer than 128 versions, and links the pages of a package with more), fetched through the
+cache as further documents. The registration's URL is not predictable from the version list's
+(the service index names the hive), so the cache reads it through `/registration-of/<id>`,
+planned from the service index (`Class::Dependent`) as the hive's own `<id>/index.json`: the same
+entry a client's request for it reads, and served to a client that asks for it as that index. The
+SemVer 2.0.0 hive (`RegistrationsBaseUrl/3.6.0`) is chosen when the feed names one, since only it
+lists every version; otherwise `/Versioned`, `/3.4.0`, the release candidates' and the plain one,
+in that order.
+- *Listings:* a version list is served without the held and denied versions, written again as
+  JSON. A registration index and a page are dated by their own leaves, and served without the
+  held leaves, each page's and index's `count` made again and an inlined page left empty dropped;
+  a page's `lower` and `upper` are kept. A registration leaf document is not filtered.
+- *Artefacts:* a held version's `.nupkg`, `.nuspec` and README are 404, dated by the version list
+  beside them; a denied version's are 403, without asking upstream.
+- *Undated versions are held:* one the registration does not list yet (the flat container is
+  usually updated first), one whose `published` is not a time, and an unlisted one, whose
+  `published` the feed sets to 1900 (Microsoft's docs). A restore pinned to an unlisted version
+  then fails under a minimum release age: exempt the package, or give it an age of `0ms`. A feed
+  whose service index names no registration hive the cache fetches from dates no version, so
+  everything of it is held.
+- *Names:* package IDs without case (`Newtonsoft.Json` is `newtonsoft.json`), versions in NuGet's
+  normal form, as the flat container writes them: lowercase, without build metadata, each number
+  without leading zeros, a fourth number of 0 dropped and missing ones added (`deny =
+  ["Newtonsoft.Json@13.0.3.0"]` denies `13.0.3`).
+
 **Search.** Search and autocomplete are passed through, never stored: their answers depend on a
 query and change constantly. Their results name registration URLs (`registration`, each version's
 `@id`), which are not rewritten, so Visual Studio's package details after a search read the feed
@@ -151,7 +181,12 @@ file and every package's SHA-512 equal a restore straight from nuget.org, and no
 went through the cache). Sixteen parallel cold restores, each with its own packages folder and
 HTTP cache, wrote the same lock file in 24.5 s and fetched each of the 71 objects upstream once
 (138 requests joined a fetch under way). `dotnet list package --outdated`, `dotnet package search`
-and `dotnet nuget add source` worked through the cache; `dotnet nuget push` got 405.
+and `dotnet nuget add source` worked through the cache; `dotnet nuget push` got 405. With a 3-day
+`min_age` and `deny = ["Newtonsoft.Json@13.0.2"]` (2026-12-05): AWSSDK.S3 4.1.4, published within
+the three days, was left out of its version list (dated through its registration's 25 linked
+pages, 1,586 versions); a restore of `Version="*"` resolved 4.1.3.1, a pin of 4.1.4 failed with
+NU1102 and its `.nupkg` was 404; Newtonsoft.Json 13.0.2's `.nupkg` was 403 and a pin of it failed
+with NU1102.
 
 **Checked against:** Microsoft's NuGet Server API reference (learn.microsoft.com/nuget/api): the
 overview (resources and which are required, redirects, the methods), the service index

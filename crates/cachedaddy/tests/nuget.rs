@@ -3,7 +3,8 @@
 //! the fetcher and the server; against a fake v3 feed on 127.0.0.1 inside the test, whose
 //! service index puts search on another host (here `localhost`), whose registration hive answers
 //! gzip-coded as nuget.org's does, and whose package storage names each package's SHA-512 in
-//! `x-ms-meta-sha512` (one of them wrongly). No other network.
+//! `x-ms-meta-sha512` (one of them wrongly), and whose `fresh` package has a version too new for
+//! a minimum release age and one on a denylist. No other network.
 #![cfg(all(feature = "proto-nuget", feature = "blob-fs", feature = "meta-redb"))]
 
 use std::convert::Infallible;
@@ -116,6 +117,28 @@ fn registration(port: u16) -> String {
     )
 }
 
+/// The registration index of `fresh`: 1.0.0 old, 2.0.0 published after any test runs, 3.0.0 old
+/// (and denied by the test's configuration).
+fn fresh_registration(port: u16) -> String {
+    let own = format!("http://127.0.0.1:{port}");
+    let leaf = |version: &str, published: &str| {
+        format!(
+            r#"{{"@id":"{own}/v3/registration-gz/fresh/{version}.json","catalogEntry":{{"id":"Fresh","version":"{version}","published":"{published}","listed":true}},"packageContent":"{own}/v3-flatcontainer/fresh/{version}/fresh.{version}.nupkg"}}"#
+        )
+    };
+    format!(
+        r#"{{"@id":"{own}/v3/registration-gz/fresh/index.json","count":1,"items":[{{"@id":"{own}/v3/registration-gz/fresh/index.json#page/1.0.0/3.0.0","count":3,"items":[{},{},{}],"lower":"1.0.0","upper":"3.0.0"}}]}}"#,
+        leaf("1.0.0", "2020-01-01T00:00:00+00:00"),
+        leaf("2.0.0", "2999-01-01T00:00:00+00:00"),
+        leaf("3.0.0", "2020-02-01T00:00:00+00:00"),
+    )
+}
+
+/// A `fresh` package's bytes.
+fn fresh(version: &str) -> Vec<u8> {
+    format!("fresh {version}, a zip archive\n").into_bytes()
+}
+
 fn answer(state: &Upstream, request: &http::Request<Incoming>) -> http::Response<Full<Bytes>> {
     let target = request
         .uri()
@@ -160,6 +183,21 @@ fn answer(state: &Upstream, request: &http::Request<Incoming>) -> http::Response
             &[package, ("x-ms-meta-SHA512", &sha512(LIE))],
             b"other bytes\n".to_vec(),
         ),
+        "/v3/registration-gz/fresh/index.json" => reply(
+            200,
+            &[json, ("content-encoding", "gzip")],
+            gzip(fresh_registration(port).as_bytes()),
+        ),
+        "/v3-flatcontainer/fresh/index.json" => reply(
+            200,
+            &[json],
+            br#"{"versions":["1.0.0","2.0.0","3.0.0"]}"#.to_vec(),
+        ),
+        t if t.starts_with("/v3-flatcontainer/fresh/") && t.contains("/fresh.") => {
+            let version = t.split('/').nth(3).unwrap();
+            let body = fresh(version);
+            reply(200, &[package, ("x-ms-meta-SHA512", &sha512(&body))], body)
+        }
         "/v3-flatcontainer/demo/1.0.0/demo.nuspec" => {
             reply(200, &[("content-type", "text/xml")], NUSPEC.to_vec())
         }
@@ -221,6 +259,11 @@ impl Reply {
 
 impl Cache {
     async fn start() -> Self {
+        Self::start_with("").await
+    }
+
+    /// A cache with `extra` settings of its own.
+    async fn start_with(extra: &str) -> Self {
         let (upstream_address, upstream) = start_upstream().await;
         let scratch = tempfile::tempdir().unwrap();
         let text = format!(
@@ -243,6 +286,7 @@ impl Cache {
             upstream = "http://{upstream_address}/v3/index.json"
             resource_hosts = ["localhost"]
             fetch = {{ headers = {{ authorization = "Bearer feed-token" }} }}
+            {extra}
 
             [blob]
             type = "fs"
@@ -563,6 +607,71 @@ async fn a_restore_goes_through_the_cache_and_packages_are_kept_and_verified() {
     ] {
         assert_eq!(cache.get(target).await.status, 404, "{target}");
     }
+    cache.stop().await;
+}
+
+#[tokio::test]
+async fn a_minimum_release_age_and_the_denylist_hold_versions_back() {
+    let cache = Cache::start_with(
+        r#"min_age = { age = "3d" }
+            deny = ["Fresh@3.0"]"#,
+    )
+    .await;
+    let port = cache.port;
+    let flat = format!("/flat/http/127.0.0.1:{port}/v3-flatcontainer/fresh");
+    let hive = format!("/registration/http/127.0.0.1:{port}/v3/registration-gz/fresh");
+
+    // The version list as restore reads it: dated by the registration, which the service index
+    // names; 2.0.0 is too new, 3.0.0 denied.
+    for _ in 0..2 {
+        let versions = cache.get(&format!("{flat}/index.json")).await;
+        assert_eq!(versions.status, 200, "{}", versions.text());
+        assert_eq!(versions.body, br#"{"versions":["1.0.0"]}"#);
+    }
+    // The registration, as other commands read it, filtered the same way.
+    let registration = cache.get(&format!("{hive}/index.json")).await;
+    assert_eq!(registration.status, 200, "{}", registration.text());
+    let registration: serde_json::Value = serde_json::from_slice(&registration.body).unwrap();
+    let page = &registration["items"][0];
+    assert_eq!(page["count"], 1);
+    assert_eq!(page["items"][0]["catalogEntry"]["version"], "1.0.0");
+    assert_eq!(
+        page["items"][0]["packageContent"],
+        format!("http://nuget.test/nuget{flat}/1.0.0/fresh.1.0.0.nupkg")
+    );
+    // Each document fetched once.
+    for target in [
+        "/v3/index.json",
+        "/v3/registration-gz/fresh/index.json",
+        "/v3-flatcontainer/fresh/index.json",
+    ] {
+        assert_eq!(cache.upstream.requests(target).len(), 1, "{target}");
+    }
+
+    // A held version's package is 404, a denied one's 403; neither asked upstream.
+    let held = cache.get(&format!("{flat}/2.0.0/fresh.2.0.0.nupkg")).await;
+    assert_eq!(held.status, 404, "{}", held.text());
+    assert!(held.text().contains("min_age"), "{}", held.text());
+    let nuspec = cache.get(&format!("{flat}/2.0.0/fresh.nuspec")).await;
+    assert_eq!(nuspec.status, 404, "{}", nuspec.text());
+    let denied = cache.get(&format!("{flat}/3.0.0/fresh.3.0.0.nupkg")).await;
+    assert_eq!(denied.status, 403, "{}", denied.text());
+    assert!(denied.text().contains("denylist"), "{}", denied.text());
+    for version in ["2.0.0", "3.0.0"] {
+        assert!(
+            cache
+                .upstream
+                .requests(&format!(
+                    "/v3-flatcontainer/fresh/{version}/fresh.{version}.nupkg"
+                ))
+                .is_empty(),
+            "{version}"
+        );
+    }
+    // An old one is served.
+    let served = cache.get(&format!("{flat}/1.0.0/fresh.1.0.0.nupkg")).await;
+    assert_eq!(served.status, 200, "{}", served.text());
+    assert_eq!(served.body, fresh("1.0.0"));
     cache.stop().await;
 }
 
