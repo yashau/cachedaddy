@@ -105,7 +105,7 @@ eviction, and writes a metric point and a JSON access line.</sub>
 
 ## 📈 Built for ops
 
-- 🔍 Debug logging for half an hour without a restart: `POST /log-level?level=debug&for=30m`, then it reverts by itself.
+- 🔍 Need debug logging for just an hour, without a restart? `POST /log-level?level=debug&for=1h`, and it reverts by itself.
 - 🧾 One JSON access line per request, naming the cache entry served and when it was fetched.
 - 🗑️ A bad object, or everything under a prefix, purged at once, safely beside readers and replicas.
 - 🔄 Configuration reloaded on SIGHUP; the binary swapped with `serve --handover`, no connection refused.
