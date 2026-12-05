@@ -321,7 +321,7 @@ listeners = ["https"]
 max_size = "10GiB"
 max_idle = "30d"
 
-# Ansible collections from galaxy.ansible.com:
+# Ansible Galaxy collections:
 # ansible-galaxy collection install --server https://galaxy.cache.example.org/galaxy/ community.general.
 [[cache]]
 name = "galaxy"
