@@ -101,6 +101,26 @@ Large files and the mix meet the 80% target; small files do not yet. TLS was lef
 comparison: on that CPU model nginx's OpenSSL takes a slow AES-GCM path, so a lead there says more
 about the CPU than about either server.
 
+Where a small hit's CPU goes, from a profile of every process on the 4 CPUs (`profile.sh` with
+`LOAD_PROFILE_CPUS`), 32 clients of warm 10 KiB hits: nginx about 23 µs per request (8 in user
+space, 15 in the kernel), cachedaddy about 31 (19 in user space, 11 in the kernel: it makes half
+nginx's system calls). The user-space part is spread thin: the fetcher's lookup and pins, the
+router, the access line and its metric point, reading and parsing the head, the runtime's
+scheduling and I/O driver, each 7 to 12% of the server's samples, with no single function above
+2%. On one CPU the same load costs 24 µs per request, 85% of nginx's rate: a saturated thread
+finds many connections ready at each wake-up, where 4 CPUs at a third busy each sleep and wake
+for nearly every request (0.9 context switches per request, nginx's 0.5). Serving each
+connection on one of a thread per CPU, each with a runtime of its own, as nginx's workers do,
+was tried: it traded the scheduler's work-stealing for more I/O driver wake-ups and measured
+the same within the rounds' spread, so it was not kept. What was kept trims the per-request
+work: the clocks of a connection's timers read the kernel's coarse clock (a precise read is
+about 100 ns on a VM's clock source), the filesystem store's open files are kept in 16 maps
+with a lock each rather than one, a fetch looks for a flight to join without a lock when none
+is in flight, and a hit's futures are copied fewer times (a future is copied whole into its box
+and into its caller's state; memmove was 4% of the server's samples). A warm 10 KiB hit went
+from 39,231 to 38,653 instructions under Cachegrind; the ten rounds after it are within their
+spread of those before it.
+
 [tests/load/pinned.sh](https://github.com/yashau/cachedaddy/blob/main/tests/load/pinned.sh) measures small hits on one host, nginx and
 cachedaddy each a unit pinned to the same 4 CPUs and the curl clients on others, rounds
 alternating, with the instructions and cycles per request from `perf stat`. On a 32-CPU build VM
