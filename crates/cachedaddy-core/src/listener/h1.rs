@@ -711,13 +711,14 @@ fn encode_head(
     head
 }
 
-/// Calls `then` with the `date` field's value: now, formatted once a second per thread.
+/// Calls `then` with the `date` field's value: now, by the coarse wall clock (a second's
+/// field needs no finer one), formatted once a second per thread.
 fn with_date(then: impl FnOnce(&[u8])) {
     use std::cell::RefCell;
     thread_local! {
         static CACHED: RefCell<(u64, String)> = const { RefCell::new((0, String::new())) };
     }
-    let now = SystemTime::now();
+    let now = cachedaddy_api::clock::wall();
     let second = now
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |since| since.as_secs());

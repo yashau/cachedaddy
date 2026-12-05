@@ -37,6 +37,7 @@ use crate::handler::Response;
 use crate::linger::Linger;
 use crate::net::{AddrPrefix, allowed};
 use crate::settings::{self, KeyExchange, TlsSource};
+use cachedaddy_api::clock::Coarse;
 
 /// A listener's TLS: the acceptor, and its handshakes' counters.
 #[derive(Clone)]
@@ -687,8 +688,8 @@ async fn drive(conn: impl Graceful, phase: &Watch, peer: SocketAddr) {
 struct IdleIo<T> {
     inner: T,
     timeout: Duration,
-    /// When bytes last moved.
-    moved: Instant,
+    /// When bytes last moved, by the coarse clock: noted on every read and write.
+    moved: Coarse,
     timer: Pin<Box<Sleep>>,
 }
 
@@ -697,26 +698,28 @@ impl<T> IdleIo<T> {
         Self {
             inner,
             timeout,
-            moved: Instant::now(),
+            moved: Coarse::now(),
             timer: Box::pin(tokio::time::sleep(timeout)),
         }
     }
 
     fn moved(&mut self) {
-        self.moved = Instant::now();
+        self.moved = Coarse::now();
     }
 
     fn expired<R>(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<R>> {
         loop {
             ready!(self.timer.as_mut().poll(cx));
-            let deadline = self.moved + self.timeout;
-            if Instant::now() >= deadline {
+            let idle = self.moved.elapsed();
+            if idle >= self.timeout {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "the connection was idle too long",
                 )));
             }
-            self.timer.as_mut().reset(deadline);
+            self.timer
+                .as_mut()
+                .reset(Instant::now() + self.timeout.saturating_sub(idle));
         }
     }
 }
