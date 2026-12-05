@@ -17,10 +17,10 @@ pub const DEFAULT_UPSTREAM: &str = "https://rubygems.org";
 pub const DEFAULT_INDEX_TTL: Duration = Duration::from_mins(1);
 
 /// How long the files that list every gem are fresh: `/versions` (24 MB on RubyGems.org,
-/// appended to with each release), `/names` and the Marshal indexes. Each revalidation that
-/// finds `/versions` changed fetches it whole, so this bounds that traffic: five minutes is at
-/// most a dozen fetches an hour, however many clients ask. A version released since is seen by
-/// Bundler at most this late, through `/versions`.
+/// appended to with each release), `/names` and the Marshal indexes. A revalidation of
+/// `/versions` fetches only what was appended to it (the whole file after a rewrite); five
+/// minutes is at most a dozen an hour, however many clients ask. A version released since is
+/// seen by Bundler at most this late, through `/versions`.
 pub const DEFAULT_FULL_INDEX_TTL: Duration = Duration::from_mins(5);
 
 /// How long an upstream 404 or 410 is remembered.

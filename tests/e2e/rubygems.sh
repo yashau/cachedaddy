@@ -20,6 +20,11 @@
 #             its own Bundler home and path: upstream fetches counted against the objects fetched.
 #   revalidate one Bundler home installing twice: the second asks /versions from its copy's size
 #             with its ETag (a range or 304), and its info files only where their MD5 changed.
+#   append    the unit restarted with a short full_index_ttl (E2E_RUBYGEMS_APPEND_TTL): /versions
+#             fetched whole, then, once RubyGems.org's has grown, revalidated by what was appended
+#             to it: the access line's result `appended`, a few KB from upstream instead of the
+#             whole file, the new copy starting with the old and matching its own Repr-Digest.
+#             The unit is then restarted with the defaults.
 #   gem       RubyGems itself: `gem sources --add` with the cache, then `gem install` of a gem
 #             through it, equal to the gem RubyGems.org serves.
 #   extras    /versions by range with the whole file's Repr-Digest, a gem against its info file's
@@ -56,6 +61,7 @@ PARALLEL=${E2E_RUBYGEMS_PARALLEL:-16}
 JOBS=${E2E_RUBYGEMS_JOBS:-4} # bundle install --jobs
 # A gem released often, for `minage`: its newest version is likely younger than three days.
 YOUNG=${E2E_RUBYGEMS_YOUNG:-aws-sdk-core}
+APPEND_TTL=${E2E_RUBYGEMS_APPEND_TTL:-10s}
 DATA=/var/lib/$E2E_UNIT
 
 upstream_fetches() { # upstream requests so far
@@ -71,12 +77,12 @@ upstream_bytes() { # upstream bytes so far
   metrics | metric_sum cachedaddy_upstream_bytes_bytes_total 'cache="rubygems"'
 }
 
-# Writes the unit's configuration, with `[min_age]` when the argument is an age, and (re)starts
-# it on its store.
-configure() { # [<age>]
-  on_server "$E2E_UNIT" "$PORT" "$E2E_ADMIN" "$HOST" "${1:-}" <<'EOF'
+# Writes the unit's configuration, with `[min_age]` when the first argument is an age and the
+# second's settings in the cache, and (re)starts it on its store.
+configure() { # [<age>] [<cache settings>]
+  on_server "$E2E_UNIT" "$PORT" "$E2E_ADMIN" "$HOST" "${1:-}" "${2:-}" <<'EOF'
 set -eu
-unit=$1 port=$2 admin=$3 host=$4 age=$5
+unit=$1 port=$2 admin=$3 host=$4 age=$5 extra=$6
 user=$unit
 config=$(mktemp -p "$HOME")
 cat >"$config" <<TOML
@@ -104,6 +110,7 @@ name = "rubygems"
 type = "rubygems"
 hosts = ["$host"]
 path_prefix = "/rubygems"
+$extra
 
 [blob]
 type = "fs"
@@ -463,6 +470,60 @@ EOF
     check $? "rubygems: /versions by range and ETag, a gem's checksum, a missing gem, writes refused"
     after=$(upstream_fetches)
     echo "  upstream requests: $((after - before))"
+    ;;
+
+  append)
+    configure "" "full_index_ttl = \"$APPEND_TTL\""
+    since=$(server_now)
+    bytes=$(upstream_bytes)
+    on_client "$DIR" "$BASE" <<'EOF'
+set -euo pipefail
+base=$HOME/$1 cache=$2
+cd "$base"
+curl -fsS -o versions.old "$cache/versions"
+echo "  /versions through the cache: $(stat -c %s versions.old) bytes"
+EOF
+    check $? "rubygems: /versions fetched whole"
+    whole=$(($(upstream_bytes) - bytes))
+    echo "  upstream bytes for the first fetch: $whole"
+    # Wait for RubyGems.org's /versions to grow past the copy (a release, usually within minutes).
+    on_client "$DIR" <<'EOF'
+set -euo pipefail
+cd "$HOME/$1"
+size=$(stat -c %s versions.old)
+for _ in $(seq 1 120); do
+  now=$(curl -fsS -o /dev/null -w '%{size_download}' -H "Range: bytes=$((size - 1))-" https://rubygems.org/versions)
+  if [ "$now" -gt 1 ]; then echo "  RubyGems.org's /versions grew by $((now - 1)) bytes"; exit 0; fi
+  sleep 10
+done
+echo "  RubyGems.org's /versions did not grow in 20 minutes"; exit 1
+EOF
+    check $? "rubygems: RubyGems.org's /versions appended to"
+    sleep "${APPEND_TTL%s}"
+    bytes=$(upstream_bytes)
+    on_client "$DIR" "$BASE" <<'EOF'
+set -euo pipefail
+base=$HOME/$1 cache=$2
+cd "$base"
+curl -fsS -D versions.head -o versions.new "$cache/versions"
+old=$(stat -c %s versions.old) new=$(stat -c %s versions.new)
+digest=$(sed -n 's/^repr-digest: *//Ip' versions.head | tr -d '\r')
+mine=$(openssl dgst -sha256 -binary versions.new | base64)
+echo "  /versions through the cache: $new bytes (was $old), Repr-Digest $digest"
+fail=0
+[ "$new" -gt "$old" ] || fail=1
+cmp -s versions.old <(head -c "$old" versions.new) || { echo "  the new copy does not start with the old"; fail=1; }
+case $digest in *"$mine"*) ;; *) echo "  the Repr-Digest is not the new copy's SHA-256 ($mine)"; fail=1 ;; esac
+rm -f versions.old versions.new versions.head
+exit "$fail"
+EOF
+    check $? "rubygems: the revalidated /versions is the old copy with the rest appended, its digest its own"
+    appended=$(($(upstream_bytes) - bytes))
+    results=$(access_since "$since" | jq -r 'select(.cache == "rubygems" and .path == "/rubygems/versions") | .result' | tr '\n' ' ')
+    echo "  upstream bytes for the revalidation: $appended (the first fetch: $whole); access results: $results"
+    grep -qw appended <<<"$results" && [ "$appended" -lt 1048576 ] && [ "$whole" -gt 1048576 ]
+    check $? "rubygems: /versions revalidated by its tail, under 1 MB from upstream"
+    configure
     ;;
 
   minage)
