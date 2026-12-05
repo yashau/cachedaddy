@@ -6360,6 +6360,26 @@
         ]
       }
     },
+    "/swift/login": {
+      "post": {
+        "operationId": "swift-6-post",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Answers 200 to a client whose credentials the cache's auth schemes allow (`swift package-registry login`)",
+        "tags": [
+          "swift"
+        ]
+      }
+    },
     "/swift/{scope}/{name}": {
       "get": {
         "operationId": "swift-0-get",

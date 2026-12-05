@@ -759,10 +759,14 @@ upstream's, and checks the 404s and the 405 that never reach upstream.
 
 ## The Swift package registry cache
 
-[swift.sh](swift.sh) runs on its own unit (`cachedaddy-swift`, plain HTTP on port 18202, admin on
-`127.0.0.1:28202`, data in `/var/lib/cachedaddy-swift`): a `swift` cache of a public registry that
-needs no account (`E2E_SWIFT_UPSTREAM`, Tuist's) at `/swift`, following its archives' redirects to
-its storage (`E2E_SWIFT_STORAGE`). `client` installs the Swift toolchain (`E2E_SWIFT_VERSION`,
+[swift.sh](swift.sh) runs on its own unit (`cachedaddy-swift`, HTTPS on port 18202 with a test CA,
+admin on `127.0.0.1:28202`, data in `/var/lib/cachedaddy-swift`): a `swift` cache of a public
+registry that needs no account (`E2E_SWIFT_UPSTREAM`, Tuist's) at `/swift`, following its archives'
+redirects to its storage (`E2E_SWIFT_STORAGE`), and the same at `/swift-auth` behind a `static`
+auth scheme whose token `setup` makes for the run (only its digest goes to the server). SwiftPM on
+Linux trusts only the system's certificate store and logs in over HTTPS only, so `setup` puts the
+test CA in the client's (`/usr/local/share/ca-certificates`, which needs sudo there) and `stop`
+takes it out. `client` installs the Swift toolchain (`E2E_SWIFT_VERSION`,
 6.4.3) from swift.org, its signature checked with swift.org's keys, and writes a project naming
 swift-argument-parser, swift-log, swift-collections and swift-algorithms by registry identifier.
 The variables `E2E_SWIFT_*` at its top change the port, the packages, the releases `extras`
@@ -770,7 +774,7 @@ checks and the parallel run. About 1.1 GB from the internet, nearly all of it th
 packages are a few MB a round:
 
 ```sh
-./swift.sh setup client direct fresh cold warm build scm parallel extras stop
+./swift.sh setup client direct fresh cold warm build scm parallel extras login stop
 ```
 
 Every resolve has its own SwiftPM configuration, security and cache paths (`--config-path`,
@@ -781,15 +785,22 @@ runs with `--replace-scm-with-registry`, so swift-numerics, which
 swift-algorithms names by its source URL, is looked up through `/identifiers` and comes from the
 registry too, and no run clones a repository. `direct` resolves straight from the registry; `cold`
 (no `Package.resolved`) and `warm` (the direct run's) resolve through the cache, set with
-`swift package-registry set --global --allow-insecure-http`, and compare `Package.resolved` and the
+`swift package-registry set --global`, and compare `Package.resolved` and the
 checksums SwiftPM records for each archive and manifest (its fingerprints) with the direct run's;
 the warm run must make no upstream request. `build` builds and runs the warm resolve's project.
 `scm` resolves a package named only by its source URL. `parallel` runs 16 cold resolves at once on
 an empty store and expects each object fetched upstream once (an archive is two requests: the
 registry's redirect, and its storage). `extras` checks the API version, the release URLs and an
 alternate manifest's `Link` naming the cache, a release's checksum against its archive both ways,
-a `swift-version` manifest the registry redirects, another API version (400), a write and a login
-(405), `/availability` and a missing package's remembered 404. `build` and `parallel` hold the
+a `swift-version` manifest the registry redirects, another API version (400), a write (405), a
+login the anonymous cache answers itself (200), `/availability` and a missing package's remembered
+404. `login`, against `/swift-auth` with its own netrc file (`--netrc-file`): a resolve without
+credentials is refused (401); `swift package-registry login` with a wrong token fails (401), with
+the run's token as a user and password (`Basic`) and as a token (`Bearer`) succeeds and saves it;
+the resolve then writes the direct run's `Package.resolved` and checksums. SwiftPM 6.4.3 on Linux
+often aborts as it exits after a successful login (Foundation's `_MultiHandle deallocated with
+non-zero retain count`, also against a plain HTTPS server that answers 200), so a login is judged
+by the credentials it saved, its exit status printed. `build` and `parallel` hold the
 client lock `E2E_SWIFT_CLIENT_LOCK` (`/tmp/cachedaddy-client.lock`).
 
 ## The Homebrew caches

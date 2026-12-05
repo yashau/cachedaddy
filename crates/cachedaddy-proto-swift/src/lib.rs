@@ -22,8 +22,12 @@
 //! Scopes and names are case-insensitive, so the key holds them in lowercase and the upstream
 //! request as the client spelled them. Every answer keeps the registry's `Content-Version`
 //! (which `SwiftPM` requires on its JSON answers), its signature fields and its `Digest`; errors
-//! the cache answers itself are problem details with `Content-Version: 1`. Writes (`swift
-//! package-registry publish`, a login) are 405, never asked upstream; any other path is 404.
+//! the cache answers itself are problem details with `Content-Version: 1`. A login (`POST
+//! /login`, or a `POST` to the cache's root, where `swift package-registry login` posts for a
+//! URL with a path) is answered 200 by the cache itself: the core admits a request only once the
+//! cache's auth schemes allowed its credentials, so one that reaches the protocol holds good ones.
+//! Writes (`swift package-registry publish`) are 405, never asked upstream; any other path is
+//! 404.
 
 mod config;
 mod describe;
@@ -147,17 +151,7 @@ impl Swift {
             ),
             Target::Manifest(..) => (Class::Immutable, ACCEPT_SWIFT, true),
             Target::Archive(..) => (Class::Immutable, ACCEPT_ZIP, false),
-            Target::Availability => {
-                return Ok(Plan {
-                    key: CacheKey::new("/availability"),
-                    class: Class::Synthesised,
-                    upstreams: Vec::new(),
-                    expected_digest: None,
-                    rewrite: false,
-                    group: None,
-                    fresh_after: Vec::new(),
-                });
-            }
+            Target::Availability => return Ok(synthesised("/availability")),
         };
         let mut headers = Headers::new();
         headers.append("accept", accept);
@@ -191,6 +185,19 @@ const fn package_of<'a, 'b>(target: &'b Target<'a>) -> Option<&'b Package<'a>> {
         | Target::Manifest(package, _)
         | Target::Archive(package, _) => Some(package),
         Target::Identifiers | Target::Availability => None,
+    }
+}
+
+/// A request the cache answers itself, never asking upstream.
+fn synthesised(key: &str) -> Plan {
+    Plan {
+        key: CacheKey::new(key),
+        class: Class::Synthesised,
+        upstreams: Vec::new(),
+        expected_digest: None,
+        rewrite: false,
+        group: None,
+        fresh_after: Vec::new(),
     }
 }
 
@@ -298,6 +305,9 @@ impl cachedaddy_api::Protocol for Swift {
     }
 
     fn classify(&self, request: &Request) -> Result<Plan> {
+        if request.method == Method::Post && path::is_login(&request.path) {
+            return Ok(synthesised("/login"));
+        }
         if !matches!(request.method, Method::Get | Method::Head) {
             return Err(read_only());
         }
@@ -307,17 +317,23 @@ impl cachedaddy_api::Protocol for Swift {
     }
 
     /// `/availability`: the cache answers for itself, since it serves what it holds while the
-    /// registry is away.
+    /// registry is away. A login: 200, since the core runs a request only once the cache's auth
+    /// schemes allowed its credentials (refused ones get 401 first), and a cache without auth
+    /// schemes admits everyone.
     fn synthesise(&self, request: &Request) -> Result<Document> {
+        let empty = || {
+            let mut headers = Headers::new();
+            headers.append("content-version", "1");
+            Ok(Document {
+                headers,
+                body: Bytes::new(),
+            })
+        };
+        if request.method == Method::Post && path::is_login(&request.path) {
+            return empty();
+        }
         match path::target(&request.path)? {
-            Target::Availability => {
-                let mut headers = Headers::new();
-                headers.append("content-version", "1");
-                Ok(Document {
-                    headers,
-                    body: Bytes::new(),
-                })
-            }
+            Target::Availability => empty(),
             _ => Err(Error::NotFound),
         }
     }

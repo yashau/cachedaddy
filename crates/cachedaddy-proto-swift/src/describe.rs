@@ -1,6 +1,6 @@
 //! How clients use a Swift package registry cache (the docs, *Swift package registry*).
 
-use cachedaddy_api::{ApiPath, ClientBase, ClientSetting, Description};
+use cachedaddy_api::{ApiPath, ClientBase, ClientSetting, Description, Method};
 
 pub(crate) fn describe(base: &ClientBase) -> Description {
     let url = base.url();
@@ -24,11 +24,17 @@ pub(crate) fn describe(base: &ClientBase) -> Description {
                 "swift package resolve --replace-scm-with-registry",
             ),
         ],
-        credentials: vec![ClientSetting::in_file(
-            "SwiftPM",
-            "~/.netrc",
-            format!("machine {} login ci password $TOKEN", base.host()),
-        )],
+        credentials: vec![
+            ClientSetting::new(
+                "SwiftPM",
+                format!("swift package-registry login {url} --token $TOKEN --no-confirm"),
+            ),
+            ClientSetting::in_file(
+                "SwiftPM",
+                "~/.netrc",
+                format!("machine {} login ci password $TOKEN", base.host()),
+            ),
+        ],
         paths: vec![
             ApiPath::read(
                 "/{scope}/{name}",
@@ -52,6 +58,12 @@ pub(crate) fn describe(base: &ClientBase) -> Description {
                 "The packages registered for `?url=`, a source repository's URL",
             ),
             ApiPath::read("/availability", "Says the registry is available"),
+            ApiPath::with(
+                "/login",
+                &[Method::Post],
+                "Answers 200 to a client whose credentials the cache's auth schemes allow (`swift \
+                 package-registry login`)",
+            ),
         ],
     }
 }

@@ -100,6 +100,14 @@ fn version(text: &str) -> Option<String> {
     fits.then_some(decoded)
 }
 
+/// Whether a `POST` to `path` (below the cache's prefix) is a login (`/login` in the
+/// specification's `OpenAPI` document, Appendix A): `/login`, or the
+/// cache's root, where `swift package-registry login <URL>` posts when the URL has a path, as a
+/// cache's URL with a path prefix does.
+pub(crate) fn is_login(path: &str) -> bool {
+    matches!(path, "" | "/" | "/login")
+}
+
 /// What `path` (below the cache's prefix) asks for.
 ///
 /// # Errors
