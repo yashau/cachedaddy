@@ -732,6 +732,33 @@ source archive's URL alone; `bottle-domain` shows that `HOMEBREW_BOTTLE_DOMAIN` 
 by file name, which the cache answers 404, so brew falls back to ghcr.io (the docs, *Homebrew*).
 `stop` also empties the client's prefix of formulae.
 
+## The Go vulnerability database cache
+
+[govulndb.sh](govulndb.sh) runs on its own unit (`cachedaddy-govulndb`, plain HTTP on port 18202,
+admin on `127.0.0.1:28202`, data in `/var/lib/cachedaddy-govulndb`): the `go-vulndb` preset of
+`http` at `/govulndb`. `client` installs Go with mise and govulncheck (pinned, `go install
+golang.org/x/vuln/cmd/govulncheck@<version>`) on the client, and writes a small module that calls
+into a version of `golang.org/x/text` with known vulnerabilities. The variables `E2E_GOVULNDB_*`
+at its top change the port, the versions, the module's requirement and the parallel run. A few
+MB from the internet:
+
+```sh
+./govulndb.sh setup client direct fresh cold warm paths revalidate parallel stop
+```
+
+`direct` runs `govulncheck -format json ./...` against vuln.go.dev itself and keeps its findings
+and the reports it read (each report's ID and `modified`); `cold` and `warm` run it with `-db` at
+the cache and compare both with direct, checking that govulncheck's `HEAD` probe of
+`index/modules.json.gz` was answered 200 on an empty store; the warm run must make no upstream
+request. `paths` checks with curl that a report's gzipped form unzips to its plain form, that the
+cache adds no content coding to a `.json.gz` file, that a missing report and a legacy path are
+404 (the legacy path never asked upstream), and that a conditional GET is answered 304 by the
+cache. `revalidate` restarts the unit with every file fresh for 5 seconds (its store kept), runs
+govulncheck again and expects every file revalidated with its `ETag` and answered 304 upstream,
+then restores the preset's freshness. `parallel` runs 16 govulncheck at once on an empty store,
+under the client lock `E2E_CLIENT_LOCK` (`/tmp/cachedaddy-client.lock`), and expects each file
+fetched upstream once.
+
 ## The NuGet feed cache
 
 [nuget.sh](nuget.sh) runs on its own unit (`cachedaddy-nuget`, plain HTTP on port 18152, admin on
