@@ -1,0 +1,8 @@
+GET /v2/ghcr.io/sigstore/cosign/referrers/sha256:a3ed95caeb02ffe68cdd9fd84406680ae93d633cb16422d00e8a7c22955b46d4?artifactType=application%2Fvnd.dev.sigstore.bundle.v0.3%2Bjson
+accept: application/vnd.oci.image.index.v1+json
+--
+
+--
+content-type: application/vnd.oci.image.index.v1+json
+
+{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","size":881,"digest":"sha256:0101010101010101010101010101010101010101010101010101010101010101","artifactType":"application/vnd.cncf.notary.signature","annotations":{"org.opencontainers.image.created":"2026-11-29T12:08:22Z"}},{"mediaType":"application/vnd.oci.image.manifest.v1+json","size":2474,"digest":"sha256:0202020202020202020202020202020202020202020202020202020202020202","artifactType":"application/vnd.dev.sigstore.bundle.v0.3+json"}]}

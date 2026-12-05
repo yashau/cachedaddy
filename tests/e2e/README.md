@@ -563,7 +563,7 @@ its top change the port, the images and the parallel pull. Under 0.5 GB from the
 few dozen Docker Hub manifest `GET`s:
 
 ```sh
-./oci.sh ratelimit setup client direct cold warm revalidate containerd mirror push parallel ratelimit stop
+./oci.sh ratelimit setup client direct cold warm revalidate containerd mirror push referrers parallel ratelimit stop
 ```
 
 `direct` reads each image's digests straight from its registry; `cold`, `warm` and `revalidate`
@@ -572,7 +572,13 @@ the cache and compare digests and image IDs with the direct ones (the warm run, 
 oras too, must make no upstream request; past the ttl only `HEAD`s may go upstream);
 `containerd` sends containerd's requests (`HEAD` of the tag with `?ns=`, `GET` by digest) and
 dockerd's mirror path with curl, for registries podman does not pull from; `mirror` pulls with a
-podman `registries.conf` mirror; `push` checks pushes get `UNSUPPORTED`; `parallel` runs 16
+podman `registries.conf` mirror; `push` checks pushes get `UNSUPPORTED`; `referrers` runs
+`oras discover` of subjects pinned by digest (`E2E_OCI_REFERRERS`: a notation-signed image on
+Docker Hub, which serves the referrers API, and a cosign-signed one on ghcr.io, which answers it
+404 and keeps referrers under the tag schema) through the cache, cold then warm, against the same
+straight from the registries, then with an `artifactType` filter (applied by the cache where
+the registry ignores it, with `OCI-Filters-Applied`), and checks the `referrers` row of `/stats`;
+`parallel` runs 16
 cold `crane pull`s of one image and counts upstream fetches per blob; `ratelimit` prints Docker
 Hub's rate-limit headers for the address (a `HEAD`, which is not counted).
 

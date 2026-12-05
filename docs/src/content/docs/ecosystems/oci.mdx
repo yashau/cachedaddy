@@ -37,7 +37,7 @@ per registry also works, each at the root of its own name.
 | `manifests/sha256:<hex>` | immutable, verified against the digest | `<registry>/-/manifests/sha256:<hex>` |
 | `blobs/sha256:<hex>` | immutable, verified against the digest | `<registry>/-/blobs/sha256:<hex>` |
 | `tags/list` (`n`, `last`) | mutable, `list_ttl` (`10m`) | `<registry>/<name>/tags/list?n=..&last=..` |
-| `referrers/sha256:<hex>` (`artifactType`) | mutable, `list_ttl` | `<registry>/<name>/referrers/...` |
+| `referrers/sha256:<hex>` (`artifactType`) | mutable, `list_ttl`; checked, filtered (below) | `<registry>/<name>/referrers/sha256:<hex>?artifactType=..` |
 
 Objects by digest are shared across a registry (`-`) when the cache pulls anonymously, since
 anything it holds anyone could fetch; with an account they are kept per repository, so a
@@ -59,6 +59,46 @@ credentials) gives way to the count Docker Hub reports in `ratelimit-remaining` 
 is fresh, so an address it allows more is not held at 100, and one it says is spent is
 ([*Upstreams that ask the cache to slow down*](/concepts/fetcher/slow-down)). On the test VMs a cold `podman pull` of three Docker Hub images made six
 manifest `GET`s (a tag and a platform's manifest each), the revalidations only `HEAD`s.
+
+**Referrers.** The referrers API (Distribution Specification 1.1) lists the manifests whose
+`subject` is a digest: signatures, attestations, SBOMs, as cosign, notation, oras and buildx
+push and read them. Referrers change whenever one is pushed, so the list is a mutable document
+like a tag list: fresh for `list_ttl` (`10m`), then asked again (conditionally, when the
+registry sent an `ETag` or `Last-Modified`), and served stale under the cache's
+`fetch.stale_if_error` while the registry fails. It is fetched with the registry's token flow,
+as manifests are, and counts in the `referrers` type row of the stats.
+
+- **Checked before it is stored.** The answer must be an image index by its `Content-Type`
+  (`application/vnd.oci.image.index.v1+json`, which the specification requires), with
+  `schemaVersion` 2, a `mediaType` that is the index's when present, and a `manifests` list whose
+  every descriptor has a media type (RFC 6838 `type/subtype`), a digest in the specification's
+  grammar (64 or 128 lowercase hex digits for `sha256` and `sha512`) and a size (a non-negative
+  integer within 2^63), and, when present, an `artifactType` that is a media type and
+  `annotations` of strings. Anything else is a 502 and never stored (also in place of a stale
+  copy: only a failed fetch, not a malformed answer, serves stale), so a registry's error page
+  is never served as "no referrers". The subject's digest in the path follows the plugin's rule
+  for every digest: `sha256` alone (400 otherwise).
+- **`artifactType`.** The filter is sent on and is part of the key (400 for a value that is not a
+  media type). A registry that applied it says so with `OCI-Filters-Applied: artifactType`,
+  which the cache keeps. One that did not (Docker Hub sends the whole list whatever the filter)
+  gets the filter applied by the cache, which then answers the header itself. The specification
+  lets a client filter for itself when the header is missing, and current clients do, but a
+  client that trusts the list as given would otherwise see every type; filtering here costs one
+  pass over a small document, once per fetch.
+- **A registry without the API.** It answers 404 (ghcr.io answered `MANIFEST_UNKNOWN` to every
+  referrers request tried), and the cache passes that 404 on, with the registry's own error,
+  remembered for `negative_ttl`. The specification makes a 404 the signal: a registry that
+  supports the API must never answer it, and a client that gets it must fall back to the
+  referrers tag schema, the tag `sha256-<hex>` of the subject's repository. An empty index
+  instead would tell the client "nothing refers to this", and it would never look at the tag:
+  signatures pushed under the tag schema would vanish behind the cache. oras also reads a 404
+  whose error is not `NAME_UNKNOWN` as "this registry has no referrers API" and goes straight to
+  the tag afterwards, so the registry's own code is kept. The fallback tag is an ordinary tag
+  (`manifests/sha256-<hex>`, fresh for `ttl`, revalidated with a `HEAD`), and a tag the registry
+  does not have is an ordinary 404, which clients read as no referrers.
+- **Pagination.** A registry may split a long list into pages linked by a `Link` header. The
+  cache does not keep `Link` (as for tag lists), so a paginated list is served as its first page;
+  the registries tried answered whole lists.
 
 **Upstream auth.** The bearer flow (`token_request`, `token`): on a `401` from the registry, a
 `GET` of the challenge's realm with `service` and each `scope` (the repository's pull scope when
@@ -141,15 +181,24 @@ with `HEAD` rather than a conditional `GET` (Docker Hub answers `If-None-Match` 
 `HEAD` is documented as not counted). `tags/list` and `referrers` are cached for `list_ttl`;
 their `Link` pagination header is not kept (the core stores no `Link`), so a client paging with
 `n` sees the first page (Docker Hub and ghcr.io answered the whole list without `n` for the
-repositories tried). ghcr.io answers the referrers API 404, which clients take as the cue to use
-the referrers tag schema, served as an ordinary tag. An upstream
+repositories tried). A registry without the referrers API is passed on as its 404, never an
+empty index (*Referrers*, above). An upstream
 `401` or `403` that survives the token flow (Docker Hub's answer for a repository that does not
 exist or is private: `401` with `insufficient_scope`, even to a fresh anonymous token) is a 404
 `NAME_UNKNOWN` (`Protocol::upstream_refused`), remembered for `negative_ttl`, never the
 registry's challenge: a client sent a `WWW-Authenticate` would start its own token flow against
 the cache, which has none.
 
-**Checked** on 2026-11-29 against the OCI Distribution Specification (endpoints, the name, tag
+**Checked** on 2026-12-05 for referrers: the Distribution Specification 1.1's referrers API
+(200 with an empty list when none, never 404 from a registry that supports it, the
+`Content-Type`, `artifactType` and `OCI-Filters-Applied`, `Link` pagination, and the client's
+fallback to the tag schema on a 404), oras-go's referrers client (falls back on a 404 or a
+`Content-Type` that is not an index; remembers the registry as unsupported unless the error is
+`NAME_UNKNOWN`; filters by itself when `OCI-Filters-Applied` is missing; reads a missing
+fallback tag as no referrers), and the registries' answers: Docker Hub and quay.io answer the API
+(200, an empty list when none; Docker Hub ignores `artifactType` and sends no
+`OCI-Filters-Applied`), ghcr.io answers 404 `MANIFEST_UNKNOWN` and keeps referrers under the tag
+schema. **Checked** on 2026-11-29 against the OCI Distribution Specification (endpoints, the name, tag
 and digest grammar, `Docker-Content-Digest` and `Content-Length` on `HEAD`, the error codes, the
 referrers API and its tag fallback, `tags/list` pagination, redirects), the OCI Image
 Specification's media types, Docker's token authentication specification, Docker Hub's pull

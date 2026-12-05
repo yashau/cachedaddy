@@ -1,4 +1,5 @@
-//! OCI distribution: references, digests, manifests and their media types, token answers.
+//! OCI distribution: references, digests, manifests and their media types, token answers,
+//! referrers lists (checked and filtered).
 //!
 //! Input: a request and a document, framed as `cachedaddy_fuzz::protocol` describes.
 
