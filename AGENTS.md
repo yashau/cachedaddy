@@ -27,7 +27,15 @@ Code comments cite the docs by section name: `(the docs, *Compression*)`.
   `tests/`, the workflows; no build), on pull requests, pushes to main and once a week, with
   test-only code left out by `.github/codeql/codeql-config.yml`. It is not a gate task and `ci`
   does not require it: alerts are triaged in code scanning (a test-only one is dismissed as used
-  in tests), and default setup stays off.
+  in tests), and default setup stays off. `alerts.yml` assigns every open, unassigned code
+  scanning alert to the variable `ALERTS_ASSIGNEE` or else the owner (`scripts/assign-alerts.sh`),
+  after each `codeql.yml` run on main and each push to main.
+- **Dependabot** alerts and security updates are on in the repository's settings.
+  `.github/dependabot.yml` adds weekly version updates (cargo, Actions, the docs' npm; minor and
+  patch grouped, a seven-day cooldown) and sets what both kinds of Dependabot pull request get:
+  the owner assigned, grouped per ecosystem. Dependabot alerts are covered by their
+  security-update pull requests, which `dependabot.yml` assigns to the owner. The Rust toolchain
+  and mise's tools are not Dependabot's: move them by hand.
 - Scratch files stay out of the repository and out of a RAM-backed `/tmp`. Never `rm -rf`;
   delete by exact path.
 

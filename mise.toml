@@ -487,16 +487,16 @@ description = "actionlint over .github/workflows"
 run = "actionlint"
 
 [tasks."lint:zizmor"]
-description = "zizmor static analysis of the workflows"
+description = "zizmor static analysis of the workflows and the Dependabot configuration"
 # Online when a GitHub token is in the environment (the impostor-commit and known-vulnerable
 # action audits need the API), offline otherwise, stated rather than defaulted: with no token
 # zizmor is offline anyway and warns about it on every run. CI sets the token on one step only,
 # so the gate's own run of this task, with no token, stays offline.
 run = """
 if [ -n "${GH_TOKEN:-}${GITHUB_TOKEN:-}${ZIZMOR_GITHUB_TOKEN:-}" ]; then
-  zizmor .github/workflows
+  zizmor .github/workflows .github/dependabot.yml
 else
-  zizmor --offline .github/workflows
+  zizmor --offline .github/workflows .github/dependabot.yml
 fi
 """
 
@@ -628,6 +628,10 @@ run = "scripts/release-version.test.sh"
 description = "Tests of fuzz-check's crash report: the panic and the crashing input before the log's end"
 run = "scripts/fuzz-check.test.sh"
 
+[tasks."test:assign-alerts"]
+description = "Tests of assign-alerts: open code scanning alerts with no assignee listed, each assigned, failures reported"
+run = "scripts/assign-alerts.test.sh"
+
 [tasks."release:next"]
 description = "Print the next release tag for this month (CalVer vYYYY.M.N) and the commands that would push it; pushes nothing"
 # From the tags on origin (RELEASING.md). Only the owner tags; this only prints.
@@ -647,8 +651,8 @@ echo "  git push origin $tag"
 # job runs exactly the tasks `mise run ci` runs locally and nothing is written out twice. A task
 # added to the gate goes into one of these groups (or stands beside them in `ci`), and CI runs it.
 [tasks."ci:lint"]
-description = "The gate's checks that build no Rust: formatting, workflows, the lock, manifests, the Dockerfile, OpenAPI, file size, e2e ports, the release script, fuzz-check's crash report, the docs site (CI's lint job)"
-depends = ["fmt:check", "lint:actions", "lint:zizmor", "lint:pinact", "lint:lock", "lint:k8s", "lint:docker", "lint:openapi", "lint:loc", "lint:e2e-ports", "test:release", "test:fuzz-check", "docs:lint"]
+description = "The gate's checks that build no Rust: formatting, workflows, the lock, manifests, the Dockerfile, OpenAPI, file size, e2e ports, the release script, fuzz-check's crash report, alert assignment, the docs site (CI's lint job)"
+depends = ["fmt:check", "lint:actions", "lint:zizmor", "lint:pinact", "lint:lock", "lint:k8s", "lint:docker", "lint:openapi", "lint:loc", "lint:e2e-ports", "test:release", "test:fuzz-check", "test:assign-alerts", "docs:lint"]
 
 [tasks."ci:clippy"]
 description = "Clippy over the workspace and over each feature set (CI's clippy job)"

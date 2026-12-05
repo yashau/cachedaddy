@@ -1,0 +1,50 @@
+name: Alerts
+
+# Assigns every open, unassigned code scanning alert on main to one person: the repository
+# variable ALERTS_ASSIGNEE, or else the repository's owner. GitHub assigns no alert by itself, and
+# no alert event (code_scanning_alert, dependabot_alert) can start a workflow, so this runs when
+# a code scanning analysis of main (codeql.yml, the workflow named "CodeQL") finishes, on each
+# push to main to catch up anything an earlier run missed, and by hand. Not part of the gate.
+#
+# Dependabot alerts are not assigned here: each comes with a security-update pull request, which
+# .github/dependabot.yml assigns to the owner.
+on:
+  # zizmor flags workflow_run because a privileged run that checks out and runs the triggering
+  # run's code is a known hole. Nothing of the triggering run is used here: the run is main's
+  # workflow on main's commit, and reads no artifact, branch or input of the analysis.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows: [CodeQL]
+    types: [completed]
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+# One at a time, the newest waiting: two runs at once would both find the same alert unassigned.
+concurrency:
+  group: alerts
+  cancel-in-progress: false
+
+jobs:
+  assign:
+    name: assign alerts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      security-events: write # lists code scanning alerts and assigns them
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/assign-alerts.sh
+          sparse-checkout-cone-mode: false
+      # `gh` is the runner image's.
+      - name: assign code scanning alerts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          ASSIGNEE: ${{ vars.ALERTS_ASSIGNEE || github.repository_owner }}
+        run: scripts/assign-alerts.sh "$REPOSITORY" "$ASSIGNEE"
