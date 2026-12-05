@@ -1,0 +1,25 @@
+---
+title: conan cache keys
+description: The configuration keys of a cache with type "conan", a pull-through cache of a Conan 2 remote.
+---
+
+These are the keys of a `[[cache]]` with `type = "conan"`, besides the [common keys](/reference/configuration/caches). Every key is optional: with none, the cache serves ConanCenter. How to point Conan at it is in [Conan](/ecosystems/conan).
+
+## Keys
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `upstream` | string | `"https://center2.conan.io"` | The remote's URL, as `conan remote add` names it: its API is `<upstream>/v2/...`. `http://` or `https://` with a host and an optional path (an Artifactory Conan repository's is `.../artifactory/api/conan/<repository>`); no query, fragment or credentials (put credentials in `fetch.headers`). A trailing `/` is dropped. |
+| `list_ttl` | duration | `"5m"` | How long a recipe's or a package's revision list and `latest` revision, and a search (by pattern, or of a recipe's binaries), are fresh before they are revalidated: how late a new revision shows to Conan. |
+| `files_ttl` | duration | `"24h"` | How long a revision's file list and its `metadata/` files are fresh: metadata may be added to a revision without making a new one. A revision's other files are kept. |
+| `negative_ttl` | duration | `"1m"` | How long an upstream 404 or 410 is remembered. The cache's `fetch.negative_ttl` overrides it; `"0ms"` turns it off. |
+
+## Example
+
+```toml
+[[cache]]
+name = "conan"
+type = "conan"
+hosts = ["cache.example.org"]
+path_prefix = "/conan"
+```

@@ -197,12 +197,12 @@ repository for that, and let cachedaddy sit in front of the public upstreams.
 ## 📦 Supported ecosystems
 
 Every ecosystem is a protocol plugin, and a deployment runs any number of caches of each type
-(two npm registries, five PyPI indexes, a dozen HTTP upstreams). 32 of them are built, in four
+(two npm registries, five PyPI indexes, a dozen HTTP upstreams). 33 of them are built, in four
 groups:
 
 | Group | Ecosystems |
 |---|---|
-| 🧑‍💻 Language registries | npm · PyPI · Maven · Go · crates · Composer · RubyGems · Hex · NuGet · Conda · pub · Swift · CRAN · CPAN · Julia |
+| 🧑‍💻 Language registries | npm · PyPI · Maven · Go · crates · Composer · RubyGems · Hex · NuGet · Conda · pub · Swift · CRAN · CPAN · Julia · Conan |
 | 🐧 OS packages | apt · RPM · apk · Arch Linux · FreeBSD pkg · Homebrew |
 | 🏗️ Containers and infra | OCI · Helm · Terraform/OpenTofu · Ansible Galaxy · Chef Supermarket |
 | 🧰 CI and tooling | GitHub Actions cache · git and Git LFS · Hugging Face Hub · Sigstore TUF · Go vulnerability database · Generic HTTP |
@@ -210,7 +210,7 @@ groups:
 Expand a group for what is cached and the one client setting that points at it.
 
 <details>
-<summary><b>🧑‍💻 Language registries</b> (15 ecosystems)</summary>
+<summary><b>🧑‍💻 Language registries</b> (16 ecosystems)</summary>
 
 | Ecosystem | What's cached | Point the client at it |
 |---|---|---|
@@ -229,6 +229,7 @@ Expand a group for what is cached and the one client setting that points at it.
 | **CRAN** (R) | source packages (kept; one moved to `Archive/` since its index was read is fetched from there), binaries (1 day), `PACKAGES` indexes (5 min); CRAN, Bioconductor | `options(repos = c(CRAN = "https://cache.example.org/cran"))` in `Rprofile.site` |
 | **CPAN** (Perl) | distributions (kept, sha256-verified against their author's `CHECKSUMS`), `02packages.details.txt.gz` and the other indexes, `CHECKSUMS` (5 min); CPAN or a private tree in its layout | `cpanm --from https://cache.example.org/cpan`, or `cpm install --resolver 02packages,https://cache.example.org/cpan` |
 | **Julia** | registry, package and artifact tarballs by git tree hash (kept), `/registries` (1 min); pkg.julialang.org's regional and storage redirects followed; the `julia` preset | `JULIA_PKG_SERVER=https://cache.example.org/julia` |
+| **Conan** (C, C++) | recipe and package files by revision (kept, verified against the remote's `X-Checksum-Sha256`, each manifest against its revision), revision lists, `latest` and searches (5 min), file lists (24 h); ConanCenter or any Conan 2 remote | `conan remote update conancenter --url https://cache.example.org/conan` |
 
 </details>
 
@@ -277,22 +278,9 @@ Expand a group for what is cached and the one client setting that points at it.
 
 </details>
 
-### 🗺️ Planned
-
-Not built yet, so not in the count above. The same plugin shape applies to each: a new crate, one
-feature and one registry line.
-
-<details>
-<summary><b>🔮 1 more ecosystem on the roadmap</b></summary>
-
-| Group | Planned |
-|---|---|
-| 🧑‍💻 Language registries | Conan |
-
 > [!NOTE]
-> Anything else with a plain HTTP upstream can be cached today with Generic HTTP.
-
-</details>
+> Anything else with a plain HTTP upstream can be cached today with Generic HTTP. A new ecosystem
+> is a new crate, one feature and one registry line.
 
 > [!NOTE]
 > "Kept" means immutable: kept until evicted. Every freshness above is a per-cache default you
@@ -401,6 +389,7 @@ tested with real clients; each example is a complete, `check-config`-tested conf
 | R (install.packages, renv, pak) | [docs: CRAN](docs/src/content/docs/ecosystems/cran.mdx) | [cran.toml](docs/examples/cran.toml) |
 | Julia (Pkg) | [docs: Julia](docs/src/content/docs/ecosystems/julia.mdx) | [julia.toml](docs/examples/julia.toml) |
 | SwiftPM | [docs: Swift package registry](docs/src/content/docs/ecosystems/swift.mdx) | [swift.toml](docs/examples/swift.toml) |
+| conan (Conan 2) | [docs: Conan](docs/src/content/docs/ecosystems/conan.mdx) | [conan.toml](docs/examples/conan.toml) |
 | git, Git LFS | [docs: git](docs/src/content/docs/ecosystems/git.mdx) | [git.toml](docs/examples/git.toml) |
 | GitHub Actions | [docs: GitHub Actions cache](docs/src/content/docs/actions-cache/overview.mdx) | [actions.toml](docs/examples/actions.toml) |
 | helm (HTTP repositories) | [docs: Helm chart repositories](docs/src/content/docs/ecosystems/helm.mdx) | [helm.toml](docs/examples/helm.toml) |
@@ -555,7 +544,7 @@ default build has them all), and configuration builds any number of instances of
 
 | Plugin kind | In the box |
 |---|---|
-| Protocols | oci, apt, rpm, apk, arch, freebsd, cran, cpan, chef, galaxy, npm, pypi, maven, go, crates, composer, conda, pub, rubygems, hex, swift, git, actions, tuf, helm, terraform, huggingface, http |
+| Protocols | oci, apt, rpm, apk, arch, freebsd, cran, cpan, chef, galaxy, conan, npm, pypi, maven, go, crates, composer, conda, pub, rubygems, hex, swift, git, actions, tuf, helm, terraform, huggingface, http |
 | Blob stores | fs, s3 |
 | Metadata stores | redb, postgres |
 | Coordination | in-process, postgres |
