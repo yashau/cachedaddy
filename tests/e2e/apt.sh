@@ -24,6 +24,10 @@
 #   thirdparty PostgreSQL's and Docker's repositories with their own signed-by keys, fetched
 #              from the vendors: update, `apt-get download` a package of each, checked against
 #              its Packages entry.
+#   keys       the signing keys PostgreSQL and Docker publish beside their repositories, through
+#              the cache (cold, then warm with nothing fetched upstream), the vendors' own bytes,
+#              piped into `gpg --dearmor`; `apt-get update` of both repositories with those
+#              keyrings through the cache, cold then warm; other paths there stay 404.
 #   republish  a signed repository with no by-hash indexes, served by the client over HTTP and
 #              republished every E2E_APT_PUBLISH_EVERY seconds (33, longer than its 20 s TTL in
 #              the cache, so revalidations also meet unchanged releases and the release and its
@@ -517,6 +521,111 @@ exit "$fail"
 EOF
     check $? "apt: PostgreSQL's and Docker's repositories with their signed-by keys"
     echo "  upstream requests: $(($(upstream_requests) - before))"
+    ;;
+
+  keys)
+    # The signing keys the vendors publish beside their repositories, fetched through the cache
+    # as an image build does before its first `apt update` (the repository's `extra_files`).
+    on_client "$DIR" "$BASE" <<'EOF'
+set -euo pipefail
+base=$HOME/$1 cache=$2
+work=$base/keys
+if [ -d "$work" ]; then sudo rm -r -- "$work"; fi
+mkdir -p "$work"
+export GNUPGHOME=$work/gnupg
+mkdir -m 700 "$GNUPGHOME"
+fail=0
+while read -r path direct name; do
+  curl -fsS -o "$work/$name.cold" "$cache/$path" \
+    -w "  cold $path: %{http_code}, %{size_download} bytes, %{time_total} s\n" || fail=1
+  # The same bytes as the vendor serves: the cache passes them through unchanged.
+  curl -fsS -o "$work/$name.direct" "$direct" || fail=1
+  if cmp -s "$work/$name.cold" "$work/$name.direct"; then
+    echo "  $path: the same bytes as $direct"
+  else
+    echo "  $path: differs from $direct"
+    fail=1
+  fi
+  # As an image build does it: piped into gpg --dearmor, a keyring for Signed-By.
+  curl -fsSL "$cache/$path" | gpg --dearmor >"$work/$name.gpg" || fail=1
+  gpg --show-keys --with-colons "$work/$name.gpg" | awk -F: '/^fpr:/ {print "    fingerprint " $10; exit}'
+done <<KEYS
+postgresql/ACCC4CF8.asc https://apt.postgresql.org/pub/repos/apt/ACCC4CF8.asc pgdg
+docker/ubuntu/gpg https://download.docker.com/linux/ubuntu/gpg docker
+KEYS
+exit "$fail"
+EOF
+    check $? "apt: signing keys through the cache, the vendors' own bytes, dearmored"
+    before=$(upstream_requests)
+    on_client "$DIR" "$BASE" <<'EOF'
+set -euo pipefail
+base=$HOME/$1 cache=$2
+fail=0
+for spec in postgresql/ACCC4CF8.asc:pgdg docker/ubuntu/gpg:docker; do
+  path=${spec%:*} name=${spec#*:}
+  curl -fsS -o "$base/keys/$name.warm" "$cache/$path" \
+    -w "  warm $path: %{http_code}, %{size_download} bytes, %{time_total} s\n" || fail=1
+  cmp -s "$base/keys/$name.warm" "$base/keys/$name.cold" || fail=1
+done
+exit "$fail"
+EOF
+    ok=$?
+    fetched=$(($(upstream_requests) - before))
+    echo "  upstream requests: $fetched"
+    [ "$fetched" = 0 ] || ok=1
+    check "$ok" "apt: signing keys warm: the same bytes, nothing fetched upstream"
+    on_client "$DIR" "$BASE" "$UBUNTU_SUITE" <<'EOF'
+set -euo pipefail
+base=$HOME/$1 cache=$2 suite=$3
+work=$base/keys
+mkdir -p "$work/parts" "$work/lists/partial" "$work/cache/archives/partial"
+cat >"$work/parts/keys.sources" <<SOURCES
+Types: deb
+URIs: $cache/postgresql
+Suites: $suite-pgdg
+Components: main
+Signed-By: $work/pgdg.gpg
+
+Types: deb
+URIs: $cache/docker/ubuntu
+Suites: $suite
+Components: stable
+Architectures: amd64
+Signed-By: $work/docker.gpg
+SOURCES
+opts=(-o "Dir::Etc::SourceList=/dev/null" -o "Dir::Etc::SourceParts=$work/parts"
+  -o "Dir::State::Lists=$work/lists" -o "Dir::Cache=$work/cache")
+for run in cold warm; do
+  start=$(date +%s.%N)
+  sudo apt-get update "${opts[@]}" >"$work/update.log" 2>&1 || { cat "$work/update.log"; exit 1; }
+  end=$(date +%s.%N)
+  printf '  %s update with the keys from the cache: %.1f s\n' "$run" "$(echo "$end - $start" | bc)"
+  grep -E '^(Get|Hit|E|W|Err):' "$work/update.log" | sed 's/^/    /'
+  if grep -qE '^(E|Err):' "$work/update.log"; then exit 1; fi
+done
+EOF
+    check $? "apt: apt-get update verifies both repositories with the keys fetched through the cache"
+    before=$(upstream_requests)
+    on_client "$BASE" <<'EOF'
+cache=$1
+fail=0
+# Not a key name, or not at the repository's root: 404, upstream never asked.
+for path in postgresql/README postgresql/keys/ACCC4CF8.asc docker/ubuntu/gpg.txt docker/ubuntu/GPG; do
+  code=$(curl -s -o /dev/null -w '%{http_code}' "$cache/$path")
+  echo "  $path: $code"
+  [ "$code" = 404 ] || fail=1
+done
+exit "$fail"
+EOF
+    ok=$?
+    fetched=$(($(upstream_requests) - before))
+    echo "  upstream requests: $fetched"
+    [ "$fetched" = 0 ] || ok=1
+    check "$ok" "apt: a path that is no key file stays 404 without asking upstream"
+    on_client "$DIR" <<'EOF'
+work=$HOME/$1/keys
+if [ -d "$work" ]; then sudo rm -r -- "$work"; fi
+EOF
     ;;
 
   republish)
