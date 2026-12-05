@@ -1,0 +1,121 @@
+---
+title: "Ansible Galaxy"
+description: "A read-only cache of Galaxy's v3 API for ansible-galaxy collection install, every artefact verified against its version's sha256."
+sidebar:
+  order: 27
+---
+
+`cachedaddy-proto-galaxy`, `type = "galaxy"`: a read-only cache of the v3 API of any number of
+Galaxy servers (galaxy.ansible.com, or a private Galaxy NG), each under its own path below the
+cache, for `ansible-galaxy collection install` and `ansible-galaxy collection download`. It shares
+with apt the repository paths, upstream lists, the path's one spelling and proxy-mode matching
+(crate `cachedaddy-mirror`; see *apt*). Pure configuration, classification, the rewriting of
+links and the reading of a version's sha256; the core does verification, revalidation, stale on
+failure, coalescing and negative caching.
+[examples/galaxy.toml](https://github.com/yashau/cachedaddy/blob/main/docs/examples/galaxy.toml) is a complete configuration, checked by `check-config` in
+the tests.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `index_ttl` | `5m` | how long the API root, a collection, and the pages of collections and of a collection's versions are fresh |
+| `negative_ttl` | `1m` | how long an upstream 404 or 410 is remembered; the core's `fetch.negative_ttl` overrides it |
+| `[[cache.repository]]` | at least one | a Galaxy server: |
+| &nbsp;&nbsp;`path` | required | where it is served below the cache: `/galaxy`, or `/`; segments of letters, digits and `-._~+` |
+| &nbsp;&nbsp;`upstream` | required | the server's root (the URL its clients name, holding `api/`): `https://galaxy.ansible.com`; `http` or `https`, no query, fragment or credentials; or a list of mirrors, tried in order on a connect error, a timeout or a 5xx |
+| &nbsp;&nbsp;`index_ttl` | the cache's | this server's |
+
+**Requests** are read as apt's (*apt*, Requests): GET and HEAD only (a write is 405), the path in
+one spelling, the longest repository `path` wins. Every API path ends in `/`, an artefact's does
+not; Galaxy answers a document's path without its `/` with a redirect to it, and ansible-galaxy
+asks for the API root so (`<server>/api`), so the cache takes either spelling of a document as
+the one with `/` (one entry, fetched with the `/`). `<api>` below is the API root: `api` on galaxy.ansible.com, `api/<name>` on a private Galaxy
+NG (`api/galaxy`), either one scoped to a distribution (`api/content/<distribution>`), or one
+ending in `api` below the server's own path.
+
+| Path below the server | Class |
+|---|---|
+| `<api>/` (the API root, `{"available_versions": ...}`) | mutable, `index_ttl`; offers `v3` alone |
+| `<api>/v3/collections/` and `<api>/v3/collections/<namespace>/<name>/versions/`, with their query (`?limit=100&offset=100`) | mutable, `index_ttl`; each page its own entry |
+| `<api>/v3/collections/<namespace>/<name>/` | mutable, `index_ttl` |
+| `<api>/v3/collections/<namespace>/<name>/versions/<version>/` | immutable |
+| `<api>/v3/plugin/ansible/content/<distribution>/collections/index/...`, the same documents of one distribution | as above |
+| `<api>/v3/plugin/ansible/content/<distribution>/collections/artifacts/<namespace>-<name>-<version>.tar.gz` | immutable, verified against its version's `artifact.sha256`; never coded |
+| anything else: roles and the `v1` API, search, namespaces, uploads, a version's `docs-blob`, the server's root | 404, never asked upstream |
+
+The key is the repository's `path` plus the path below it, and for a page its query; a
+document's other queries are dropped. Galaxy NG answers the short `v3/collections/...` paths with
+a redirect to the same document of a distribution (the one the API root is scoped to, else
+`published`), and its paging links name that longer form, so the short and the long spelling of
+a document are one entry. Each upstream gets its base plus the path below as the client sent it,
+and the cache follows the redirect. The stats group is the collection (`galaxy/community.general`
+for a repository at `/galaxy`, `community.general` at `/`). The documents are JSON, stored and
+served with a content coding.
+
+**Links.** Galaxy writes its paging links (`links.first`, `next`, `previous`, `last`) and each
+object's `href` as paths on its own host (`/api/v3/plugin/...`), and a version's `download_url`
+as an absolute URL. A client joins a path to its server's URL, so a link left as written would
+lose a cache's path prefix, and a `download_url` would send the client to Galaxy itself. The cache
+rewrites every member named `href`, `first`, `next`, `previous`, `last` or `*_url` whose value is
+on one of the repository's upstreams (absolute, or a path on its host below the upstream's path)
+and names a path the cache serves, to the cache's URL as the client reached it; anything else
+(another host, a path outside the layout, the metadata's links to source repositories) is kept as
+written. A rewritten document names the cache, so each alias of the cache has its own entry.
+
+**Verification.** A version's document names its artefact's file and sha256
+(`"artifact": {"filename": ..., "sha256": ..., "size": ...}`). When the cache fetches an
+artefact it reads that document, through itself as a client's request for it would be (from
+storage, or fetched and kept as the entry clients read), and the artefact's bytes must match the
+sha256, or nothing is stored and the client gets an aborted body. A version without a document (a
+404) or a document naming another file leaves the artefact unverified, as it would be without the
+cache. `ansible-galaxy` checks the sha256 too, after its download.
+
+**Immutability.** A collection's version is published once, its artefact named by the version
+and checked by the sha256 its document names, so neither changes; both are kept until evicted. A version deleted
+upstream stays served from the cache. A signature added to a version after the cache read its
+document is not seen until the entry is evicted or purged.
+
+**Redirects.** galaxy.ansible.com answers an artefact's URL with a redirect, on its own host, to
+a presigned URL of its storage bucket (`ansible-galaxy-ng.s3.dualstack.us-east-1.amazonaws.com`),
+which the cache allows for that upstream. Another server's storage host goes in the cache's
+`fetch.redirect_hosts`; its token (`Authorization: Token ...`) in `fetch.headers`, which go to
+the server's own host only.
+
+**Roles.** The legacy `v1` API, which `ansible-galaxy role install` reads, is not cached: a role's
+metadata comes from Galaxy, but its archive comes from GitHub, so a cache of the API would keep
+none of the bytes. The API root the cache serves offers `v3` alone, so `ansible-galaxy role
+install` against the cache fails at once with "requires API versions 'v1'". Install roles from
+Galaxy itself, or from their git repositories through a [git](/ecosystems/git) cache.
+
+**Clients**, with only the server URL changed (the cache at `cache.example.org`, Galaxy under
+`/galaxy`):
+
+| Client | Setting |
+|---|---|
+| ansible-galaxy | `ansible-galaxy collection install --server https://cache.example.org/galaxy/ community.general`: the client reads `https://cache.example.org/galaxy/` (404), then the API root at `api` below it, then each collection's versions page by page, each version's document, and the artefact its `download_url` names |
+| ansible-galaxy, for every run | `ANSIBLE_GALAXY_SERVER=https://cache.example.org/galaxy/` |
+| ansible-galaxy, ansible-playbook | in `ansible.cfg`, `[galaxy]` then `server = https://cache.example.org/galaxy/`; or a named server in `server_list` with its own `[galaxy_server.<name>]` section and `url` |
+| a requirements file | `ansible-galaxy collection install -r requirements.yml` with the server above, or `source: https://cache.example.org/galaxy/` on a collection |
+| a private Galaxy NG | its own `[[cache.repository]]` (`/hub`, upstream the server's root), and the server URL `https://cache.example.org/hub/api/galaxy/` |
+
+`ansible-galaxy` keeps its own response cache of the documents it read (`~/.ansible/galaxy_cache`,
+a day); `--clear-response-cache` or `--no-cache` makes it ask the cache again.
+
+**Choices.** `index_ttl` defaults to five minutes: a burst of installs asks upstream once, and a
+new release reaches clients five minutes late at most. A version's document is immutable, so
+dependency resolution over many versions is served from the cache after the first install. The
+cache serves what `collection install` and `download` read and nothing else, so it is not a
+browsable mirror of Galaxy.
+
+**Checked** on 2026-12-05: galaxy.ansible.com's answers (`/api/` with
+`{"available_versions":{"v3":"v3/","v1":"v1/"}}`; a document's path without its `/` answered with a 301 to it; `/api/v3/collections/...` redirecting with 302
+to `/api/v3/plugin/ansible/content/published/collections/index/...`; a versions page with relative
+`links` and `limit`/`offset` queries; a version's document with `artifact.filename`,
+`artifact.sha256`, an absolute `download_url` and relative `href`s, which answer below
+`/api/content/published/`; an artefact's URL redirecting to `/api/pulp/content/...` and from there
+to its S3 bucket; no `ETag` or `Last-Modified` on documents); ansible-core 2.22.1's
+`lib/ansible/galaxy/api.py` (the API root found at the server URL or `api` below it, the join dropping its `/`; v3 paths
+joined from the root's `available_versions`; paging links and `download_url` joined to the
+server's URL with `urljoin`, a relative one required to start with `/`; `artifact.sha256` checked
+after download; `role` commands needing `v1`); and real runs of `ansible-galaxy collection
+install` and `download` (ansible-core 2.22.1 on Python 3.14) through the cache, with the
+end-to-end harness `tests/e2e/galaxy.sh`.

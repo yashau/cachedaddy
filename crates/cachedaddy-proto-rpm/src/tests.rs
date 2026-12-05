@@ -1,8 +1,10 @@
 use std::time::Duration;
 
 use cachedaddy_api::{
-    Bytes, CacheKey, Checksum, Class, Document, Error, Headers, Method, Plan, Protocol, Request,
+    Bytes, CacheKey, Checksum, Class, Digest, Document, Error, Headers, Method, Plan, Protocol,
+    Request,
 };
+use sha2::{Digest as _, Sha256};
 
 use crate::{Rpm, RpmConfig, kind, package_name};
 
@@ -189,6 +191,11 @@ fn a_signature_is_planned_from_the_repomd_it_signs() {
     assert_eq!(one.class, TWO_MINUTES);
     assert_ne!(one.key, two.key, "one signature per repomd.xml");
     assert_eq!(one.key, resolve("<repomd>one</repomd>").key);
+    // Planned from the index's digest alone, as the core asks: the same plan.
+    assert!(rpm().resolves_by_digest(&get(&path)));
+    let digest = Digest::from_bytes(Sha256::digest(b"<repomd>one</repomd>").into());
+    assert_eq!(rpm().resolve_digest(&get(&path), &digest).unwrap(), one);
+    assert!(one.key.as_str().ends_with(&format!("@sha256:{digest}")));
     assert!(
         one.key
             .as_str()

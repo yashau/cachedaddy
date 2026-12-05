@@ -398,6 +398,7 @@ dependencies = [
  "cachedaddy-proto-cran",
  "cachedaddy-proto-crates",
  "cachedaddy-proto-freebsd",
+ "cachedaddy-proto-galaxy",
  "cachedaddy-proto-git",
  "cachedaddy-proto-go",
  "cachedaddy-proto-helm",
@@ -796,6 +797,7 @@ dependencies = [
  "cachedaddy-proto-cran",
  "cachedaddy-proto-crates",
  "cachedaddy-proto-freebsd",
+ "cachedaddy-proto-galaxy",
  "cachedaddy-proto-git",
  "cachedaddy-proto-go",
  "cachedaddy-proto-helm",
@@ -988,6 +990,17 @@ dependencies = [
  "cachedaddy-api",
  "cachedaddy-mirror",
  "serde",
+ "toml",
+]
+
+[[package]]
+name = "cachedaddy-proto-galaxy"
+version = "0.0.0-dev"
+dependencies = [
+ "cachedaddy-api",
+ "cachedaddy-mirror",
+ "serde",
+ "serde_json",
  "toml",
 ]
 

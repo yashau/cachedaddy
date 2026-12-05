@@ -99,10 +99,21 @@ does the lookup in two pure steps around it (`crates/cachedaddy-core/src/fetch/d
    remembered. So the dependency is the same entry clients read, and a request costs it nothing
    when it is fresh. Its plan must be immutable or mutable: anything else, a dependency that is
    itself dependent included, is a protocol bug, answered 500.
-2. The document's whole body (decoded: the request names no coding), read within the memory cap
-   as a rewrite's is, and its fields go to `Protocol::resolve(request, document)` on the
-   blocking pool. The plan it returns is served as if `classify` had returned it; a dependent
-   one is refused (500): one level, never a chain.
+2. The plan is made from the document, one of two ways. A protocol that needs only the
+   document's digest (a database's or a `repomd.xml`'s detached signature, keyed by the
+   document it signs) says so (`Protocol::resolves_by_digest`), and gets the SHA-256 the
+   document's entry was stored under, computed once as it was written
+   (`Protocol::resolve_digest`): no byte of the document is read and nothing is hashed, however
+   large it is or however many requests ask at once. When the entry is a miss, the request waits
+   for its fetch to commit, then takes the digest. An entry held in a coding, or a rewritten
+   document, whose digest is not that of the bytes served, is read as below instead.
+   Otherwise the document's whole body (decoded: the request names no coding) is read within the
+   memory cap as a rewrite's is, and it and its fields go to
+   `Protocol::resolve(request, document)` on the blocking pool. The requests waiting on one
+   document at once share one read of it, and one reservation of three times its size, held
+   until the last of them has its plan; a request after that reads it again.
+   The plan returned is served as if `classify` had returned it; a dependent one is refused
+   (500): one level, never a chain.
 
 A dependency upstream does not have (404, 410) and a document that names no such object
 (`Error::NotFound`) answer 404; a dependency upstream fails with nothing cached, or that cannot be

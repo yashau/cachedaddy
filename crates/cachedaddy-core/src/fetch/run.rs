@@ -22,7 +22,7 @@ use super::stream::next;
 use super::upstream::{Answer, Failure};
 use super::{
     AbortOnDrop, Counted, FETCH_BUFFER, HELD_POLL, HELD_POLL_MAX, Inner, Job, MAX_MISSING,
-    RENEW_FLOOR, Renewal, checksums, coding,
+    RENEW_FLOOR, Renewal, checksums, coding, waits,
 };
 use super::{append, upstream_body, validators};
 use super::{once, renewed_headers, stale_allowed};
@@ -150,15 +150,22 @@ impl Inner {
                     }));
                     // Read beside the object's own request, so a checksum file fetched from
                     // upstream costs no round trip before it.
-                    if job.stale.is_none()
+                    let documents = if job.stale.is_none()
                         && job.plan.expected_digest.is_none()
                         && job.checksums.is_empty()
-                        && !job
-                            .route
+                    {
+                        job.route
                             .protocol
                             .checksum_documents(&job.request, &job.plan)
-                            .is_empty()
-                    {
+                    } else {
+                        Vec::new()
+                    };
+                    if waits::refused(&flight, &job, &documents) {
+                        drop(renewing);
+                        held.release(&job.route.name).await;
+                        break;
+                    }
+                    if !documents.is_empty() {
                         let object = checksums::Wanted {
                             route: Arc::clone(&job.route),
                             request: job.request.clone(),

@@ -48,7 +48,9 @@ rewritten or synthesised.
 databases, `<Server>/<repo>.db.sig` (optional with `DatabaseOptional`: a 404 is fine). A
 signature must sign the exact database the client holds, so the cache never pairs a database with
 another one's signature: a database signature is planned from the database the cache serves now
-(a dependent plan, see [*Plugins*](/concepts/plugins)) and stored under that database's SHA-256. While the
+(a dependent plan, see [*Plugins*](/concepts/plugins)) and stored under that database's SHA-256: the
+digest the database's entry was stored under, so a signature request never reads or hashes the
+database, however large it is or however many clients ask at once. While the
 cached database is fresh, the client gets the pair it was fetched with; past the TTL, the new
 database and its own signature; when upstream fails, the last good database and its signature;
 when only the signature fails upstream, no signature rather than the old one (the client then

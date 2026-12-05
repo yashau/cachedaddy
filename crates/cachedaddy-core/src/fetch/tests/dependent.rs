@@ -2,8 +2,12 @@
 //! protocol's `x/<path>` is planned from the document at `/<path>`, which names the object.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
-use super::{Harness, Reply, data};
+use cachedaddy_api::Digest;
+use sha2::{Digest as _, Sha256};
+
+use super::{Harness, Reply, Setup, data};
 
 #[tokio::test]
 async fn a_request_planned_from_another_document_shares_its_entry_and_the_objects() {
@@ -159,5 +163,107 @@ async fn a_dependency_lookup_is_counted_apart_from_the_clients_requests() {
     assert_eq!(h.get("/h/pointer/i/hello").await.status, 200);
     assert_eq!(h.metric("cachedaddy_hits_total"), 2);
     assert_eq!(lookups("hit"), 1);
+    h.stop().await;
+}
+
+/// The `cachedaddy_lookups_total` of documents read for requests planned from them.
+fn dependency_lookups(h: &Harness) -> u64 {
+    let text = h.metrics.render().unwrap();
+    text.lines()
+        .filter(|line| {
+            line.starts_with("cachedaddy_lookups_total") && line.contains("kind=\"dependency\"")
+        })
+        .filter_map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
+        .sum()
+}
+
+#[tokio::test]
+async fn sixteen_requests_planned_from_one_large_document_read_it_once_within_the_memory_cap() {
+    // Room for one read of the 4 MiB document (three times its size), not for two.
+    let setup = Setup {
+        memory: 16 << 20,
+        ..Setup::default()
+    };
+    let h = Arc::new(Harness::with(setup).await);
+    let len = 4 << 20;
+    let path = format!("/x/h/padpointer/{len}/i/hello");
+    let mut clients = Vec::new();
+    for _ in 0..16 {
+        let h = Arc::clone(&h);
+        let path = path.clone();
+        clients.push(tokio::spawn(async move { h.get(&path).await }));
+    }
+    for client in clients {
+        let reply = client.await.unwrap();
+        assert_eq!(
+            (reply.status, reply.text().as_str()),
+            (200, "hello world"),
+            "{reply:?}"
+        );
+    }
+    assert_eq!(h.upstream.count(&format!("/padpointer/{len}/i/hello")), 1);
+    // The requests waiting on the document at once share one read of it.
+    assert_eq!(dependency_lookups(&h), 1);
+    assert_eq!(h.resolved.load(Ordering::SeqCst), 16);
+    Arc::into_inner(h).unwrap().stop().await;
+}
+
+#[tokio::test]
+async fn requests_planned_from_a_documents_digest_never_read_it() {
+    // No room to read the 4 MiB document even once.
+    let setup = Setup {
+        memory: 8 << 20,
+        ..Setup::default()
+    };
+    let h = Arc::new(Harness::with(setup).await);
+    let len = 4 << 20;
+    let path = format!("/xs/h/padpointer/{len}/i/hello");
+    // Cold, then warm.
+    for _ in 0..2 {
+        let mut clients = Vec::new();
+        for _ in 0..16 {
+            let h = Arc::clone(&h);
+            let path = path.clone();
+            clients.push(tokio::spawn(async move { h.get(&path).await }));
+        }
+        for client in clients {
+            let reply = client.await.unwrap();
+            assert_eq!(
+                (reply.status, reply.text().as_str()),
+                (200, "hello world"),
+                "{reply:?}"
+            );
+        }
+    }
+    assert_eq!(h.upstream.count(&format!("/padpointer/{len}/i/hello")), 1);
+    assert_eq!(h.upstream.count("/hello"), 1);
+    // Planned from the digest its entry was stored under: no plan made from its bytes.
+    assert_eq!(h.resolved.load(Ordering::SeqCst), 0);
+    let digest = h
+        .metadata
+        .get_entry(Harness::key(&format!("/h/padpointer/{len}/i/hello")))
+        .await
+        .unwrap()
+        .unwrap()
+        .digest;
+    let signed = Harness::key(&format!("{path}@sha256:{digest}"));
+    assert!(h.metadata.get_entry(signed).await.unwrap().is_some());
+    Arc::into_inner(h).unwrap().stop().await;
+}
+
+#[tokio::test]
+async fn a_document_held_in_a_coding_is_read_for_its_digest() {
+    let h = Harness::new().await;
+    // Stored gzipped: its entry's digest is not that of the bytes a client is served.
+    let reply = h.get("/xs/g/gzpointer/i/hello").await;
+    assert_eq!(
+        (reply.status, reply.text().as_str()),
+        (200, "hello world"),
+        "{reply:?}"
+    );
+    assert_eq!(h.resolved.load(Ordering::SeqCst), 1);
+    let served = Digest::from_bytes(Sha256::digest(b"/i/hello").into());
+    let signed = Harness::key(&format!("/xs/g/gzpointer/i/hello@sha256:{served}"));
+    assert!(h.metadata.get_entry(signed).await.unwrap().is_some());
     h.stop().await;
 }

@@ -116,7 +116,10 @@ impl Inner {
                 return None;
             }
         };
-        let expected = with_later(job, expected, later).await;
+        // A checksum document that waits on this fetch fails it (logged where it was seen).
+        let Ok(expected) = with_later(job, expected, later).await.map_err(fail) else {
+            return None;
+        };
         let (digest, wrong) = hasher.finish(&expected);
         let mismatch = if declared.is_some_and(|declared| declared != written) {
             Some(format!(

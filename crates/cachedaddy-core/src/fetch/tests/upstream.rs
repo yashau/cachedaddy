@@ -432,6 +432,15 @@ pub(super) async fn upstream_answer(
         ["unstored"] => text(200, &[], "unstored body"),
         // Documents naming the path of another object, for requests planned from them.
         ["pointer", rest @ ..] => text(200, &[], &format!("/{}", rest.join("/"))),
+        // `/pointer`'s document padded with spaces to `len` bytes, after a pause: a large
+        // document many requests wait on at once.
+        ["padpointer", len, rest @ ..] => {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let len: usize = len.parse().unwrap();
+            let mut document = format!("/{}", rest.join("/"));
+            document.extend(std::iter::repeat_n(' ', len.saturating_sub(document.len())));
+            text(200, &[], &document)
+        }
         ["gzpointer", rest @ ..] => {
             let body = encoded(
                 Some(Coding::Gzip),

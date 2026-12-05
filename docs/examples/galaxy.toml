@@ -1,0 +1,39 @@
+# An Ansible Galaxy cache (collections) on one node: filesystem blobs, redb metadata.
+# `cachedaddy check-config --config docs/examples/galaxy.toml` prints it resolved, defaults filled in.
+# The reference is the docs, "Ansible Galaxy".
+
+[[listener]]
+address = "[::]:443"
+tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
+
+# Clients name the server below the cache as their Galaxy server:
+#   ansible-galaxy collection install --server https://cache.example.org/galaxy/ community.general
+#   or in ansible.cfg: [galaxy] server = https://cache.example.org/galaxy/
+# The API root, collections and their version lists are fresh for 5 minutes; a version's
+# document and its artefact are kept until evicted, each artefact verified against the sha256
+# its version's document names. Every link in the documents is pointed at the cache.
+[[cache]]
+name = "galaxy"
+type = "galaxy"
+hosts = ["cache.example.org"]
+max_size = "50GiB"
+
+[[cache.repository]]
+path = "/galaxy"
+upstream = "https://galaxy.ansible.com"
+
+# A private Galaxy NG server, with its own index TTL; clients name
+# https://cache.example.org/hub/api/galaxy/ as their server. Its storage host, if it redirects
+# artefacts to one, goes in fetch.redirect_hosts; its token in fetch.headers.
+[[cache.repository]]
+path = "/hub"
+upstream = "https://hub.example.org"
+index_ttl = "1m"
+
+[blob]
+type = "fs"
+path = "/var/lib/cachedaddy/blobs"
+
+[metadata]
+type = "redb"
+path = "/var/lib/cachedaddy/metadata.redb"

@@ -45,6 +45,7 @@ mod tail;
 mod tee;
 mod uncached;
 pub(crate) mod upstream;
+mod waits;
 pub(crate) mod write;
 
 #[cfg(test)]
@@ -259,6 +260,10 @@ struct Inner {
     flights: Mutex<HashMap<EntryKey, Arc<Flight>>>,
     /// Told each time a fetch leaves `flights`.
     left: watch::Sender<()>,
+    /// The documents being read whole for requests planned from them ([`dependent`]).
+    dependencies: dependent::Reads,
+    /// The documents each fetch's own work waits on ([`waits`]).
+    waits: waits::Waits,
     pins: Arc<Pins>,
     /// The reads of blobs going on, marked on the coordinator once they last.
     reads: ReadMarks,
@@ -319,6 +324,8 @@ impl Fetcher {
             memory,
             flights: Mutex::new(HashMap::new()),
             left: watch::Sender::new(()),
+            dependencies: dependent::Reads::default(),
+            waits: waits::Waits::default(),
             pins: Pins::new(),
             spool: options.spool,
             metrics: metrics.cache.clone(),
@@ -536,17 +543,23 @@ fn expected_checksums(job: &Job, answer: &HeaderMap) -> Vec<Checksum> {
     all
 }
 
-/// `expected` and the digests the checksum documents being read for the job name, once read.
+/// The checksum documents' being read for a fetch: their digests, or why the fetch fails (a
+/// document waits on the fetch itself, see [`waits`]).
+type Later = JoinHandle<std::result::Result<Vec<Checksum>, String>>;
+
+/// `expected` and the digests the checksum documents being read for the job name, once read;
+/// or why the fetch fails.
 async fn with_later(
     job: &Job,
     mut expected: Vec<Checksum>,
-    later: Option<JoinHandle<Vec<Checksum>>>,
-) -> Vec<Checksum> {
+    later: Option<Later>,
+) -> std::result::Result<Vec<Checksum>, String> {
     let Some(later) = later else {
-        return expected;
+        return Ok(expected);
     };
     match later.await {
-        Ok(more) => {
+        Ok(Err(why)) => return Err(why),
+        Ok(Ok(more)) => {
             for checksum in more {
                 if !expected.contains(&checksum) {
                     expected.push(checksum);
@@ -557,7 +570,7 @@ async fn with_later(
             warn!(cache = %job.route.name, key = %job.key.key, %error, "reading the checksum documents failed; the object is not verified by them");
         }
     }
-    expected
+    Ok(expected)
 }
 
 /// The body's hashes in every algorithm some expected checksum is in, as it streams: SHA-256
@@ -691,7 +704,7 @@ struct Job {
     /// When the request names none, the checksum documents' being read
     /// ([`cachedaddy_api::Protocol::checksum_documents`]): awaited before the last byte, their
     /// digests joining the expected ones.
-    later: Mutex<Option<JoinHandle<Vec<Checksum>>>>,
+    later: Mutex<Option<Later>>,
     /// An artefact's release time, recorded with its entry ([`aged::RELEASED`]).
     released: Option<SystemTime>,
     /// The key, and the stale entry's blob, pinned while the fetch runs.

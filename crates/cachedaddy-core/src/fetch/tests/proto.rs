@@ -1,6 +1,7 @@
 //! The test protocol's `Protocol` impl: the first path segment of a request picks its class,
 //! and the rest what the fake upstream is asked for.
 
+use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
@@ -8,6 +9,7 @@ use cachedaddy_api::{
     CacheKey, Challenge, Checksum, ChecksumDocument, Class, Digest, Document, Error, Headers,
     Method, Plan, Protocol, Refusal, Request, Result, Secret, Token, TokenRequest, UpstreamRequest,
 };
+use sha2::{Digest as _, Sha256};
 
 use super::{Proto, min_age, ratelimit};
 
@@ -49,8 +51,10 @@ impl Protocol for Proto {
         match kind {
             // `j`: its errors are worded by the protocol; `q`: so are they, and a final 401 or
             // 403 is answered as a 404; `c` and `n`: checked against a checksum document
-            // ([`Proto::checksum_documents`]); `o`: against one planned from another document.
-            "i" | "j" | "q" | "c" | "n" | "o" | "mi" => {}
+            // ([`Proto::checksum_documents`]); `o`: against one planned from another document;
+            // `cs`: against itself, `ca` against `cb` and `cb` against `ca`, and `cx` against one
+            // planned from itself: protocol bugs the core refuses rather than wait on forever.
+            "i" | "j" | "q" | "c" | "n" | "o" | "mi" | "cs" | "ca" | "cb" | "cx" => {}
             // `k`: the protocol names `localhost` as a redirect host for it; `y`: a POST keeps
             // its method and body through a 301 or 302.
             "k" | "y" => {
@@ -120,7 +124,9 @@ impl Protocol for Proto {
                 }
             }
             // `x/<path>`: planned from the document at `/<path>`, which names the object's path.
-            "x" => {
+            // `xs/<path>`: planned from the digest of the document at `/<path>`, keyed by it (as
+            // a detached signature is), its upstream `/hello`.
+            "x" | "xs" => {
                 plan.class = Class::Dependent;
                 plan.upstreams.clear();
             }
@@ -164,14 +170,25 @@ impl Protocol for Proto {
     }
 
     fn dependency(&self, request: &Request) -> Result<String> {
-        let rest = request.path.strip_prefix("/x/").ok_or(Error::NotFound)?;
+        let rest = request
+            .path
+            .strip_prefix("/x/")
+            .or_else(|| request.path.strip_prefix("/xs/"))
+            .ok_or(Error::NotFound)?;
         Ok(format!("/{rest}"))
     }
 
     /// The document is the object's path; `unreadable` cannot be read, anything else that is
-    /// not a path names nothing.
+    /// not a path names nothing. For `xs`, its digest.
     fn resolve(&self, request: &Request, dependency: Document) -> Result<Plan> {
-        let text = String::from_utf8_lossy(&dependency.body).into_owned();
+        self.resolved.fetch_add(1, Ordering::SeqCst);
+        if request.path.starts_with("/xs/") {
+            let digest = Digest::from_bytes(Sha256::digest(&dependency.body).into());
+            return self.resolve_digest(request, &digest);
+        }
+        let text = String::from_utf8_lossy(&dependency.body)
+            .trim_end()
+            .to_owned();
         if text == "unreadable" {
             return Err(Error::Invalid("not a path".to_owned()));
         }
@@ -182,6 +199,23 @@ impl Protocol for Proto {
             path: text,
             ..request.clone()
         })
+    }
+
+    fn resolves_by_digest(&self, request: &Request) -> bool {
+        request.path.starts_with("/xs/")
+    }
+
+    /// `xs/<path>`: `/hello`, keyed by the document's digest.
+    fn resolve_digest(&self, request: &Request, dependency: &Digest) -> Result<Plan> {
+        let mut plan = self.classify(&Request {
+            path: "/h/hello".to_owned(),
+            ..request.clone()
+        })?;
+        plan.key = CacheKey::new(format!(
+            "{}@sha256:{dependency}",
+            request.path.trim_start_matches('/')
+        ));
+        Ok(plan)
     }
 
     /// `x/<path>/fallback`: `/i/hello` when its document is out of reach.
@@ -281,6 +315,15 @@ impl Protocol for Proto {
         } else if let Some(rest) = request.path.strip_prefix("/o/") {
             // Planned from a document naming its path (`x`, `pointer`).
             vec![document(format!("/x/i/pointer/i/{rest}.sha256"), true)]
+        } else if request.path.starts_with("/cs/") {
+            vec![document(request.path.clone(), true)]
+        } else if let Some(rest) = request.path.strip_prefix("/ca/") {
+            vec![document(format!("/cb/{rest}"), true)]
+        } else if let Some(rest) = request.path.strip_prefix("/cb/") {
+            vec![document(format!("/ca/{rest}"), true)]
+        } else if let Some(rest) = request.path.strip_prefix("/cx/") {
+            // Planned from `/cx/<rest>` itself: the document names the object's own path.
+            vec![document(format!("/x/cx/{rest}"), true)]
         } else if let Some(rest) = request.path.strip_prefix("/n/") {
             vec![
                 document(format!("/h/{rest}.none"), false),
