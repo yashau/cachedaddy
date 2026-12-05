@@ -23,12 +23,12 @@ jobs:
       contents: read
       actions: write # dispatches overdue scheduled workflows, deletes superseded caches
     steps:
-      # GitHub's schedules are best effort: Miri's daily cron was on main from #32, yet its first
-      # due run (02:37 UTC on 2026-11-30) was never created, with nothing wrong in the workflow or
-      # the repository's settings. So every push to main also checks each scheduled workflow and
-      # dispatches it on main when its last run there (of any event) is older than its period plus
-      # a margin for a late schedule. A failed check warns, since the schedule may yet fire. `gh`
-      # is the runner image's.
+      # GitHub's schedules are best effort: Miri's former daily cron was on main from #32, yet its
+      # first due run (02:37 UTC on 2026-11-30) was never created, with nothing wrong in the
+      # workflow or the repository's settings. So every push to main also checks each scheduled
+      # workflow and dispatches it on main when its last run there (of any event) is older than
+      # its period plus a margin for a late schedule. A failed check warns, since the schedule may
+      # yet fire. `gh` is the runner image's.
       - name: dispatch overdue scheduled workflows
         env:
           GH_TOKEN: ${{ github.token }}
@@ -51,17 +51,16 @@ jobs:
             gh workflow run "$workflow" --repo "$REPOSITORY" --ref main \
               || echo "::warning::could not dispatch $workflow"
           done <<'EOF'
-          miri.yml 26
           fuzz.yml 192
           EOF
       # The repository's caches share a 10 GB budget, beyond which GitHub evicts the least
-      # recently used: the weekly fuzz build and the daily Miri caches first. Only main saves
-      # caches (every cache step here and in miri.yml and fuzz.yml), but each save under a new
-      # key (a new Cargo.lock or manifest for rust-cache, a new mise.lock) leaves the previous
-      # entry behind, never read again. So each push to main keeps the newest entry of each kind
-      # on main and deletes the rest. An entry's kind is its key without the last `-` segment
-      # (the hash that changes), so each job's caches are their own kinds. Nothing outside main
-      # is touched. A failed list or delete warns.
+      # recently used: the weekly fuzz build's caches first, and the Miri shards' after a spell
+      # with no change that runs them. Only main saves caches (every cache step in ci.yml,
+      # miri.yml and fuzz.yml), but each save under a new key (a new Cargo.lock or manifest for
+      # rust-cache, a new mise.lock) leaves the previous entry behind, never read again. So each
+      # push to main keeps the newest entry of each kind on main and deletes the rest. An entry's
+      # kind is its key without the last `-` segment (the hash that changes), so each job's caches
+      # are their own kinds. Nothing outside main is touched. A failed list or delete warns.
       - name: delete superseded caches
         env:
           GH_TOKEN: ${{ github.token }}

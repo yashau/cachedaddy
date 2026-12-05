@@ -148,10 +148,12 @@ sidebar:
   test job runs only the test that reads them and the site's build and lint
   (`mise run test:docs`); `ci` still reports. Only the Rust toolchains `mise.toml` pins stay
   installed (`scripts/ci-rust-toolchains.sh`), as the build cache's key hashes every installed
-  toolchain and the runner image's own stable moves with each image. `miri.yml` also runs
-  `test:miri` once a day on main (a schedule, skipped when main has not moved since a run tested
-  it), for what no change moves, such as a new nightly's Miri, and by hand on any branch. GitHub's schedules are best effort (Miri's first one, due 2026-11-30, was never
-  created, with nothing wrong in the workflow or the repository), so on a push to main
+  toolchain and the runner image's own stable moves with each image. Miri has no schedule: its
+  nightly is date-pinned in `mise.toml`, so an unchanged main has nothing new to find, and a new
+  nightly arrives only through a pin change, which runs Miri in its pull request. `miri.yml` runs
+  every shard by hand on any branch (`gh workflow run miri.yml --ref <branch>`). GitHub's
+  schedules are best effort (a daily one, first due 2026-11-30, was never created, with nothing
+  wrong in the workflow or the repository), so on a push to main
   `housekeeping.yml` (not part of the gate, and the only workflow holding `actions: write`)
   dispatches each scheduled workflow whose last run on main is older than its period plus a
   margin. **Releases** (`release.yml`, `RELEASING.md`): a CalVer tag `vYYYY.M.N` pushed by the
@@ -160,10 +162,10 @@ sidebar:
   tag, and a draft GitHub Release is made with checksums, an SBOM and attestations; by hand, the
   same as a dry run that publishes nothing.
   **Failures surface as issues:** a scheduled or dispatched run that
-  fails on main opens an issue with a fixed title per workflow ("Miri failed on main"), labelled
+  fails on main opens an issue with a fixed title per workflow ("Fuzzing failed on main"), labelled
   `ci-failure` and assigned to the account in the workflow's `FAILURE_ISSUE_ASSIGNEE`, with the
   run, the commit and the first error lines of the failed steps; a later failure comments on it
   while it is open, and the next run on main that passes closes it with a link. A separate
   `report` job does it (`scripts/ci-issue.sh`, with `gh` and the job's token), the only job given
-  `issues: write`; runs on other branches report nothing. `fuzz.yml` (weekly) works the same way
-  ("Fuzzing failed on main"), and housekeeping.yml's dispatch covers it with an eight-day period.
+  `issues: write`; runs on other branches report nothing. `fuzz.yml` (weekly) is the scheduled
+  workflow that does so, and housekeeping.yml's dispatch covers it with an eight-day period.

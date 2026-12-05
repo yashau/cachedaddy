@@ -274,9 +274,11 @@ jobs:
   # of them the build and the rest Miri interpreting the tests, which no cache shortens; so they
   # run as four shards of about equal time (the task's `shard` argument), each a job of its own,
   # all required through `ci` and all skipped together. Each shard keeps its own build cache
-  # (they build different crates), shared with miri.yml's daily run, which runs the same shards
-  # with the same Cargo environment (rust-cache hashes it into the key); the Miri sysroot is one
-  # for all. Both are saved only on main.
+  # (they build different crates), and the Miri sysroot is one for all. Both are saved only on
+  # main, by this job on a push that runs it: what moves their keys (the lockfiles, the manifests,
+  # the toolchain pins) also runs Miri, so the push that changes a key saves the new entry and a
+  # pull request after it starts warm. miri.yml (by hand) runs the same shards with the same Cargo
+  # environment (rust-cache hashes it into the key), so it reads the same caches.
   miri:
     name: miri (${{ matrix.shard }})
     needs: scope
@@ -308,7 +310,8 @@ jobs:
           shared-key: miri-${{ matrix.shard }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # The Miri sysroot (the standard library built for Miri), which rust-cache does not cover,
-      # keyed on the toolchain pins as in miri.yml. One shard saves it, as the four would race.
+      # keyed on the toolchain pins (mise.lock), as in miri.yml. One shard saves it, as the four
+      # would race.
       - id: sysroot
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

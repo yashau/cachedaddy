@@ -80,8 +80,10 @@ runs (ci.yml's `miri` job, required through `ci`: a covered crate, the manifests
 the toolchain pins; `scripts/ci-scope.sh` decides). Interpreting the tests takes about 17
 minutes in all, which no cache shortens, so CI runs the set as four shards of about equal time in
 parallel jobs (`mise run test:miri <shard>`: `proto-a`, `proto-b`, `core`, `bin`; with no shard,
-all four). A new protocol crate joins the lighter protocol shard. `.github/workflows/miri.yml`
-also runs every shard once a day on main (skipped when main has not moved since a run on main tested it) and by hand.
+all four). A new protocol crate joins the lighter protocol shard. There is no scheduled Miri
+run: the nightly is date-pinned, so an unchanged main has nothing new to find, and a new nightly
+arrives only through a pin change, which runs Miri in its pull request. `.github/workflows/miri.yml`
+runs every shard by hand on any branch: `gh workflow run miri.yml --ref <branch>`.
 GitHub may drop a schedule, so `housekeeping.yml`, on a push to main, dispatches each
 scheduled workflow whose last run on main is overdue (a new scheduled workflow is added to its
 list). **Where scheduled failures surface:** a failed run of a scheduled workflow on main opens
@@ -89,7 +91,7 @@ an issue titled "<Workflow> failed on main" (label `ci-failure`, assigned to the
 `FAILURE_ISSUE_ASSIGNEE`), comments on it while it stays open, and the next passing run on main
 closes it (`scripts/ci-issue.sh`, from each workflow's `report` job). Look there, not only at the
 Actions tab. A branch can be checked before its pull request with
-`gh workflow run miri.yml --ref <branch>`, or locally. It covers the `--lib`
+`gh workflow run miri.yml --ref <branch>`, or locally. Miri covers the `--lib`
 tests of `cachedaddy-api` and of the protocol crates the task lists (a new protocol crate is
 added there), plus an allow-list of pure modules of `cachedaddy-core` and of the binary's
 configuration tests; Miri cannot run sockets, files, C libraries or the clock. A test that
