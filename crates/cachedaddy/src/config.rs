@@ -223,7 +223,7 @@ pub struct Log {
     pub format: LogFormat,
     /// Which events to log: a mode, `debug`, `info` (the default), `warning` (or `warn`),
     /// `error`, or `trace` for developers; or, an advanced use, `tracing` filter directives
-    /// (`info,cachedaddy::fetch=debug`). `serve --log-level` overrides it; a reload applies it.
+    /// (`info,cachedaddy_core::fetch=debug`). `serve --log-level` overrides it; a reload applies it.
     pub level: String,
     /// Whether stdout gets the access lines (target `cachedaddy::access`) the level shows: all
     /// at `info`, failed and 4xx requests' at `warning`, failed ones' at `error`.

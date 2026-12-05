@@ -131,7 +131,8 @@ pub(crate) struct UpstreamMetrics {
 #[derive(Debug, Clone)]
 pub(crate) struct StorageMetrics {
     /// `cachedaddy.disk_full`: writes that found the disk full, by `stage` (`spool` or
-    /// `blob`); each failed its fetch's commit and woke the evictor.
+    /// `blob`, each failing its fetch's commit and waking the evictor; or `metadata`, a record
+    /// the metadata store refused for want of room, which wakes nothing).
     pub(crate) disk_full: Counter<u64>,
     /// `cachedaddy.writes_refused`: writes refused before they started, for want of room on the
     /// disk above the evictor's free-space mark, by `stage` (`spool` or `blob`); see
@@ -234,7 +235,8 @@ pub(crate) struct ReplicaMetrics {
 #[derive(Debug, Clone)]
 pub(crate) struct EvictionMetrics {
     /// `cachedaddy.evictions`: entries dropped, by `cache`, `ecosystem` and `reason` (the
-    /// policy: `idle-age`, `max-size`, `budget`; or `disk-full`, `missing-blob`).
+    /// policy: `idle-age`, `max-size`, `repository-size`, `budget`; or `disk-full`,
+    /// `missing-blob`, `purge`).
     pub(crate) evictions: Counter<u64>,
     /// `cachedaddy.storage.used`: bytes stored, per `cache` (each blob it refers to once, in
     /// full even when shared) and, without a `cache` attribute, in total (each blob once,

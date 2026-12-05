@@ -50,7 +50,7 @@ min_age = { exempt = ["@myorg/*"], packages = { "left-pad" = "7d" } }
 ```
 
 **How it is judged** (`crates/cachedaddy-core/src/min_age.rs`, pure, run under Miri;
-`crates/cachedaddy-core/src/fetch/aged.rs`). A cache with a policy asks its protocol what each
+`crates/cachedaddy-core/src/fetch/aged/`). A cache with a policy asks its protocol what each
 request is (`Protocol::aged`, pure like `classify`): a `Listing` of a package (or of several
 packages' versions, its `package` empty: a conda subdir's repodata, whose times are read as far
 back as the longest age that applies, each version then judged by its own package's age, named by

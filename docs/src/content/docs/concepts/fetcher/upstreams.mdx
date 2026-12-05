@@ -27,7 +27,9 @@ hyper's first ("http2 error"). When it leaves a client with a 502 or 504 and not
 serve, it is a WARN with the cache, upstream host and error, at most once per cache and host a
 minute (with the count left out). Per cache, `fetch`:
 `connect_timeout` (10 s), `response_timeout` (30 s, to the response head), `read_timeout` (60 s
-without a body byte). **Per upstream**, `fetch.upstreams` sets any of the three for the upstreams
+without a body byte). **Per upstream**, `fetch.upstreams` sets any of the three (and its
+`key_exchange`, see [*Post-quantum key exchange*](/network/post-quantum), and its request
+`budget`, see [*Upstreams that slow the cache down*](/concepts/fetcher/slow-down)) for the upstreams
 whose URL a key prefixes, for a cache that lists several upstreams or mirrors (a far mirror given
 longer, a near one shorter):
 
@@ -43,7 +45,7 @@ a port, `:` and one), case aside in the scheme and host, and the longest key tha
 it leaves out is the cache's `fetch` table's, not a shorter key's. The upstream's timeouts hold
 for its request's redirects and token requests too; a token request to another origin takes its
 own URL's. Configuration loading refuses a key that is not such a URL, an entry setting none of
-the three, and a zero. Keyed by URL in the core rather than by each protocol's upstream list, so
+its keys, and a zero timeout. Keyed by URL in the core rather than by each protocol's upstream list, so
 every protocol has it without a change, and an upstream list keeps its plain strings. The
 plan's upstreams are tried in order on a connect error, a timeout or a
 5xx; the last answer stands. Redirects (301, 302, 303, 307, 308) are followed up to
