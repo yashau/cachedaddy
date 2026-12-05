@@ -29,6 +29,7 @@ use crate::{InProcessCoordinator, Metrics, settings};
 
 mod full_disk;
 mod in_use;
+mod metadata_full;
 mod orphan_race;
 mod policies;
 mod purge;
@@ -340,6 +341,8 @@ pub(crate) struct Gate {
     pub(crate) arrived: Notify,
     pub(crate) release: Semaphore,
     put_entries: AtomicUsize,
+    /// `put_entry` fails with no space left, as the redb store with its disk full does.
+    pub(crate) metadata_full: AtomicBool,
 }
 
 impl Gate {
@@ -354,6 +357,7 @@ impl Gate {
             arrived: Notify::new(),
             release: Semaphore::new(0),
             put_entries: AtomicUsize::new(0),
+            metadata_full: AtomicBool::new(false),
         }
     }
 
@@ -467,6 +471,11 @@ impl MetadataStore for Gated {
     }
     fn put_entry(&self, key: EntryKey, entry: Entry) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
+            if self.gate.metadata_full.load(Ordering::SeqCst) {
+                return Err(Error::Io(std::io::Error::from(
+                    std::io::ErrorKind::StorageFull,
+                )));
+            }
             let result = self.inner.put_entry(key, entry).await;
             self.gate.put_entries.fetch_add(1, Ordering::SeqCst);
             result

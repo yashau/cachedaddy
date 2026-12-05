@@ -1437,6 +1437,282 @@
         ]
       }
     },
+    "/galaxy/api/": {
+      "get": {
+        "operationId": "galaxy-0-get",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The API root, offering the v3 API alone",
+        "tags": [
+          "galaxy"
+        ]
+      },
+      "head": {
+        "operationId": "galaxy-0-head",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The API root, offering the v3 API alone",
+        "tags": [
+          "galaxy"
+        ]
+      }
+    },
+    "/galaxy/api/v3/collections/{namespace}/{name}/versions/": {
+      "get": {
+        "operationId": "galaxy-1-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "namespace",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A page of a collection's versions (`limit`, `offset`), fresh for a few minutes; links point at the cache",
+        "tags": [
+          "galaxy"
+        ]
+      },
+      "head": {
+        "operationId": "galaxy-1-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "namespace",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A page of a collection's versions (`limit`, `offset`), fresh for a few minutes; links point at the cache",
+        "tags": [
+          "galaxy"
+        ]
+      }
+    },
+    "/galaxy/api/v3/collections/{namespace}/{name}/versions/{version}/": {
+      "get": {
+        "operationId": "galaxy-2-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "namespace",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "One version: its dependencies, its artefact's sha256 and a `download_url` pointing at the cache; kept",
+        "tags": [
+          "galaxy"
+        ]
+      },
+      "head": {
+        "operationId": "galaxy-2-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "namespace",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "One version: its dependencies, its artefact's sha256 and a `download_url` pointing at the cache; kept",
+        "tags": [
+          "galaxy"
+        ]
+      }
+    },
+    "/galaxy/api/v3/plugin/ansible/content/{distribution}/collections/artifacts/{file}": {
+      "get": {
+        "operationId": "galaxy-3-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "distribution",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "file",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A collection's artefact, kept once fetched and verified against its version's sha256",
+        "tags": [
+          "galaxy"
+        ]
+      },
+      "head": {
+        "operationId": "galaxy-3-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "distribution",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "file",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A collection's artefact, kept once fetched and verified against its version's sha256",
+        "tags": [
+          "galaxy"
+        ]
+      }
+    },
     "/github-releases/{part}/{part2}/releases/download/{path3}": {
       "get": {
         "operationId": "github-releases-0-get",
@@ -6730,6 +7006,14 @@
         "url": "https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/cran.mdx"
       },
       "name": "cran"
+    },
+    {
+      "description": "The Ansible Galaxy cache at `https://cache.example.org/galaxy/`. No credentials needed.",
+      "externalDocs": {
+        "description": "Ansible Galaxy: layout, freshness and every client's settings",
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/galaxy.mdx"
+      },
+      "name": "galaxy"
     },
     {
       "description": "The git server mirror (read-only, with Git LFS) cache at `https://cache.example.org/github/`. No credentials needed.",

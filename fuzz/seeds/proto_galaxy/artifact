@@ -1,0 +1,7 @@
+GET /galaxy/api/v3/plugin/ansible/content/published/collections/artifacts/community-general-1.0.0-rc.1+b.2.tar.gz
+--
+
+--
+content-type: application/json
+
+{"artifact":{"filename":"community-general-1.0.0-rc.1+b.2.tar.gz","sha256":"2222222222222222222222222222222222222222222222222222222222222222"}}

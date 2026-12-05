@@ -68,5 +68,7 @@ sidebar:
 - `/livez`, `/readyz` and `/startupz` on an admin listener (R40). `/startupz` answers 200 once
   every listener is bound; `/readyz` once started and until the drain begins, and while the blob
   store answers its probe (`BlobStore::probe`) within 2 s; each failure is logged with its cause.
-  The probe runs on every `/readyz`, so it is a cheap request. The metadata store joins when its
-  trait has a probe.
+  The probe runs on every `/readyz`, so it is a cheap request. It also needs the metadata store
+  in service (`MetadataStore::condition`, no I/O): not while redb is being opened again after a
+  failed write ([*A full disk*](/concepts/eviction/purge)). A store refusing writes for want of
+  room stays ready, since it serves everything it holds.

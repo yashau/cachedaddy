@@ -19,11 +19,13 @@
 //! **After a failed write.** A write the file refuses (a full disk) fails redb for good; the
 //! writer takes the database out of service, answers every call [`Error::Unavailable`] meanwhile,
 //! and opens the file again (which repairs it to its last commit) once it can, without a restart
-//! (see `src/handle.rs`).
+//! (see `src/handle.rs`). Before that, room is kept on the disk for commits, so a full disk
+//! mostly refuses a write cleanly instead, the store staying in service (see `src/reserve.rs`).
 
 mod dump;
 mod handle;
 mod paged;
+mod reserve;
 mod tables;
 #[cfg(test)]
 mod tests;
@@ -41,17 +43,19 @@ use std::time::SystemTime;
 use cachedaddy_api::{
     self as api, BlobSummary, BoxFuture, BoxStream, ByteSize, CacheKey, CacheName, Digest,
     Dimension, Entry, EntryKey, EntrySummary, Error, EvictionView, GroupUsage, Headers,
-    MetadataStore, Orphan, Period, Result, StatsCounts, StatsFlush, StatsQuery, StatsRow, Touch,
-    UsageOrder, Validators, Victims,
+    MetadataCondition, MetadataStore, Orphan, Period, Result, StatsCounts, StatsFlush, StatsQuery,
+    StatsRow, Touch, UsageOrder, Validators, Victims,
 };
+use redb::backends::FileBackend;
 use redb::{Database, DatabaseError, ReadableDatabase, ReadableTable};
 use serde::{Deserialize, Serialize};
 
 pub use cachedaddy_api::dump::{Counts, DUMP_VERSION};
 pub use dump::{export, import};
 
-use handle::{Handle, Opener};
+use handle::{Handle, Opened, Opener};
 use paged::{PAGE, Paged, ReadPage};
+use reserve::{Class, MIN_SLACK, Reserve, Reserved};
 use tables::{
     BLOB_ENTRIES, BLOBS, BLOBS_BY_LAST_USED, CACHE_OBJECTS, CACHE_SIZES, ENTRIES,
     ENTRIES_BY_LAST_USED, FORMAT_KEY, FORMAT_VERSION, GROUP_SIZES, META, ORPHANED_SIZE_KEY,
@@ -135,7 +139,7 @@ impl RedbMetadataStore {
     }
 
     /// The store on `db`, opened at `path`, that `open` opens again after a failed write.
-    fn with(db: Database, path: PathBuf, cache_size: u64, open: Opener) -> Result<Self> {
+    fn with(db: Opened, path: PathBuf, cache_size: u64, open: Opener) -> Result<Self> {
         let handle = Arc::new(Handle::new(db, path.clone(), open));
         Ok(Self {
             writer: Writer::start(Arc::clone(&handle))?,
@@ -145,12 +149,14 @@ impl RedbMetadataStore {
         })
     }
 
-    /// Runs `op` in a write transaction, committed by the time this returns.
+    /// Runs `op`, a commit of `class`, in a write transaction, committed by the time this
+    /// returns.
     async fn write(
         &self,
+        class: Class,
         op: impl Fn(&mut Tables<'_>) -> Result<bool> + Send + 'static,
     ) -> Result<bool> {
-        self.writer.write(Box::new(op) as Op).await
+        self.writer.write(class, Box::new(op) as Op).await
     }
 
     /// Runs `work` on a read snapshot on the blocking pool.
@@ -176,7 +182,7 @@ impl RedbMetadataStore {
 
 /// Opens (or, when `create`, creates) the database and checks the versions it records; a new
 /// store gets this build's versions and every table.
-fn open_database(path: &Path, cache_size: usize, create: bool) -> Result<Database> {
+fn open_database(path: &Path, cache_size: usize, create: bool) -> Result<Opened> {
     let mut builder = Database::builder();
     builder.set_cache_size(cache_size);
     if create {
@@ -188,11 +194,33 @@ fn open_database(path: &Path, cache_size: usize, create: bool) -> Result<Databas
             return Ok(db);
         }
     }
-    let db = builder
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
         .open(path)
-        .map_err(|error| open_error(path, error))?;
-    prepare(&db, path)?;
-    Ok(db)
+        .map_err(|error| open_error(path, error.into()))?;
+    // redb's own open refuses an empty file rather than make a store in it; so does this one.
+    if file.metadata()?.len() == 0 {
+        return Err(open_error(
+            path,
+            DatabaseError::Storage(redb::StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Database file is empty and creating a new database was not requested",
+            ))),
+        ));
+    }
+    let opened = on_file(&builder, file).map_err(|error| open_error(path, error))?;
+    prepare(&opened.db, path)?;
+    Ok(opened)
+}
+
+/// The database in `file` (made there if the file is empty), with room kept on its disk for
+/// commits (`src/reserve.rs`).
+fn on_file(builder: &redb::Builder, file: fs::File) -> Result<Opened, DatabaseError> {
+    let reserve = Arc::new(Reserve::new(Box::new(file.try_clone()?), MIN_SLACK));
+    let db =
+        builder.create_with_backend(Reserved::new(FileBackend::new(file), Arc::clone(&reserve)))?;
+    Ok(Opened { db, reserve })
 }
 
 /// Creates a new store at `path`, so that an interruption at any point (a kill, a crash, a power
@@ -201,17 +229,22 @@ fn open_database(path: &Path, cache_size: usize, create: bool) -> Result<Databas
 /// refuses. Here the store is made beside `path`, under a name of this process's own
 /// ([`partial_store`]), committed (fsynced), and only then linked into place, which fails rather
 /// than replace a store another process put there first: `None` then.
-fn create_database(builder: &redb::Builder, path: &Path) -> Result<Option<Database>> {
+fn create_database(builder: &redb::Builder, path: &Path) -> Result<Option<Opened>> {
     let directory = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     fs::create_dir_all(directory)?;
     let partial = partial_store(path, std::process::id());
-    let db = builder
-        .create(&partial)
-        .map_err(|error| open_error(&partial, error))?;
-    let linked = prepare(&db, &partial).and_then(|()| Ok(fs::hard_link(&partial, path)?));
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&partial)
+        .map_err(|error| open_error(&partial, error.into()))?;
+    let opened = on_file(builder, file).map_err(|error| open_error(&partial, error))?;
+    let linked = prepare(&opened.db, &partial).and_then(|()| Ok(fs::hard_link(&partial, path)?));
     remove_if_present(&partial)?;
     match linked {
         Ok(()) => {}
@@ -227,7 +260,7 @@ fn create_database(builder: &redb::Builder, path: &Path) -> Result<Option<Databa
         Err(error) => return Err(error),
     }
     fs::File::open(directory)?.sync_all()?;
-    Ok(Some(db))
+    Ok(Some(opened))
 }
 
 /// Where this process builds a new store for `path`: `<path>.creating.<pid>`.
@@ -415,10 +448,14 @@ impl MetadataStore for RedbMetadataStore {
         }))
     }
 
+    fn condition(&self) -> MetadataCondition {
+        self.handle.condition()
+    }
+
     fn put_entry(&self, key: EntryKey, entry: Entry) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let entry = stored(&entry)?;
-            self.write(move |tables| {
+            self.write(Class::Adds, move |tables| {
                 tables.put_entry(key.cache.as_str(), key.key.as_str(), &entry)?;
                 Ok(false)
             })
@@ -430,7 +467,7 @@ impl MetadataStore for RedbMetadataStore {
     fn insert_entry(&self, key: EntryKey, entry: Entry) -> BoxFuture<'_, Result<bool>> {
         Box::pin(async move {
             let entry = stored(&entry)?;
-            self.write(move |tables| {
+            self.write(Class::Adds, move |tables| {
                 if tables
                     .entry(key.cache.as_str(), key.key.as_str())?
                     .is_some()
@@ -489,7 +526,7 @@ impl MetadataStore for RedbMetadataStore {
             if latest.is_empty() {
                 return Ok(());
             }
-            self.write(move |tables| {
+            self.write(Class::Upkeep, move |tables| {
                 for (key, at) in &latest {
                     tables.touch(key.cache.as_str(), key.key.as_str(), *at)?;
                 }
@@ -506,7 +543,7 @@ impl MetadataStore for RedbMetadataStore {
             // The op may run twice (alone again after its group failed), so it starts afresh.
             let dropped = Arc::new(Mutex::new(Vec::new()));
             let into = Arc::clone(&dropped);
-            self.write(move |tables| {
+            self.write(Class::Upkeep, move |tables| {
                 let mut removed = Vec::new();
                 for key in &victims.entries {
                     if tables.remove_entry(key.cache.as_str(), key.key.as_str(), now)? {
@@ -574,7 +611,9 @@ impl MetadataStore for RedbMetadataStore {
     }
 
     fn forget_orphan(&self, digest: Digest) -> BoxFuture<'_, Result<bool>> {
-        Box::pin(self.write(move |tables| tables.forget_orphan(*digest.as_bytes())))
+        Box::pin(self.write(Class::Upkeep, move |tables| {
+            tables.forget_orphan(*digest.as_bytes())
+        }))
     }
 
     fn known_blobs(&self, digests: Vec<Digest>) -> BoxFuture<'_, Result<Vec<bool>>> {
@@ -596,7 +635,7 @@ impl MetadataStore for RedbMetadataStore {
             let now = nanos(now)?;
             let adopted = Arc::new(AtomicU64::new(0));
             let count = Arc::clone(&adopted);
-            self.write(move |tables| {
+            self.write(Class::Adds, move |tables| {
                 let mut recorded = 0;
                 for (digest, size) in &blobs {
                     if tables.adopt_orphan(*digest.as_bytes(), *size, now)? {
@@ -628,7 +667,7 @@ impl MetadataStore for RedbMetadataStore {
 
     fn put_state(&self, key: String, value: api::Bytes) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
-            self.write(move |tables| {
+            self.write(Class::Adds, move |tables| {
                 tables.put_state(&key, &value)?;
                 Ok(false)
             })
@@ -643,7 +682,7 @@ impl MetadataStore for RedbMetadataStore {
             if flush.rows.is_empty() {
                 return Ok(());
             }
-            self.write(move |tables| {
+            self.write(Class::Adds, move |tables| {
                 for row in &flush.rows {
                     let kind = row.dimension.kind().as_str();
                     let (cache, name) = (row.cache.as_str(), row.dimension.name());
@@ -706,7 +745,7 @@ impl MetadataStore for RedbMetadataStore {
             let (hours, days) = (secs_or_bound(hours_before), secs_or_bound(days_before));
             let pruned = Arc::new(AtomicU64::new(0));
             let count = Arc::clone(&pruned);
-            self.write(move |tables| {
+            self.write(Class::Upkeep, move |tables| {
                 let n = tables.prune_stats(false, hours)? + tables.prune_stats(true, days)?;
                 count.store(n, Ordering::Relaxed);
                 Ok(false)
