@@ -101,6 +101,11 @@ picks the newest version old enough. A held version's document and artefact are 
 (`highest_version`) is served as written: `collection install` reads only its `updated_at`, to know
 when its own response cache is stale. Galaxy's `deprecated` flag and `marks` are left to the
 client.
+With a 10-day age and `community.general:10.0.0` denied (`tests/e2e/galaxy.sh`, `min-age`,
+2026-12-05), `ansible-galaxy collection install community.general` through the cache installed
+14.0.1, not 14.1.0 (created five days before); the cache's pages listed 247 of upstream's 251
+versions (the three created that day and the denied one left out); 14.1.0's document and
+artefact answered 404, and 10.0.0's artefact 403.
 
 **Roles.** The legacy `v1` API, which `ansible-galaxy role install` reads, is not cached: a role's
 metadata comes from Galaxy, but its archive comes from GitHub, so a cache of the API would keep
