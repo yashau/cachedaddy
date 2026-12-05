@@ -6,7 +6,8 @@
   /big/<n>          <n> MiB of made-up bytes at about 8 MiB/s, so a second replica asks for it
                     while the first is still fetching
   /redirect/<rest>  a 302 to http://<rest>, percent-decoded (`%5B2001:db8::1%5D:80/x` is
-                    `http://[2001:db8::1]:80/x`)
+                    `http://[2001:db8::1]:80/x`; any CR or LF in it is dropped, so it
+                    cannot add fields of its own to the answer)
 """
 import hashlib
 import socket
@@ -16,6 +17,11 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SMALL = b"hello over ipv6 from the origin\n"
+
+
+def one_line(text):
+    """The text with CR and LF removed, so it can be sent as (part of) one field."""
+    return str(text).replace("\r", "").replace("\n", "")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -28,7 +34,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Length", str(length))
         for name, value in fields.items():
-            self.send_header(name.replace("_", "-"), value)
+            self.send_header(one_line(name.replace("_", "-")), one_line(value))
         self.end_headers()
 
     def do_HEAD(self):
@@ -55,8 +61,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class Server(ThreadingHTTPServer):
-    address_family = socket.AF_INET6 if ":" in sys.argv[1] else socket.AF_INET
     daemon_threads = True
 
 
-Server((sys.argv[1], int(sys.argv[2])), Handler).serve_forever()
+if __name__ == "__main__":
+    Server.address_family = socket.AF_INET6 if ":" in sys.argv[1] else socket.AF_INET
+    Server((sys.argv[1], int(sys.argv[2])), Handler).serve_forever()
