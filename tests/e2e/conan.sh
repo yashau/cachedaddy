@@ -96,6 +96,12 @@ summarise() {
     sort | uniq -c | sed 's/^ */    /'
 }
 
+# The access lines since a time, once the journal has the last of them (it takes a moment).
+settled() {
+  sleep 2
+  access_since "$1"
+}
+
 # The client's environment: Conan's virtual environment first on PATH, never asking a question.
 ENVIRONMENT='base=$HOME/$1
 export PATH=$base/venv/bin:$PATH'
@@ -316,7 +322,7 @@ EOF
     ok=$?
     compare "$E2E_OUT/conan-$step.txt" "$E2E_OUT/conan-direct.txt" || { ok=1; grep -v '^PKG' "$E2E_OUT/conan-$step.txt"; }
     after=$(metrics | metric_sum http_client_request_duration_seconds_count)
-    lines=$(access_since "$since")
+    lines=$(settled "$since")
     printf '  %s, upstream requests %s; requests by method, path, status and result:\n' \
       "$(grep '^TIME' "$E2E_OUT/conan-$step.txt" || echo 'no time')" "$((after - before))"
     summarise <<<"$lines"
@@ -324,8 +330,9 @@ EOF
     if [ "$step" = warm ]; then
       # The ping is answered by the cache itself; everything else must be a hit.
       misses=$(jq -r 'select(.result != "hit" and .result != "synthesised") | .path' <<<"$lines" | wc -l)
-      [ "$misses" = 0 ] && [ "$((after - before))" = 0 ]
-      check $? "conan: warm asked nothing upstream (non-hits $misses, upstream requests $((after - before)))"
+      hits=$(jq -r 'select(.result == "hit") | .path' <<<"$lines" | wc -l)
+      [ "$misses" = 0 ] && [ "$hits" -gt 0 ] && [ "$((after - before))" = 0 ]
+      check $? "conan: warm asked nothing upstream (hits $hits, non-hits $misses, upstream requests $((after - before)))"
     else
       jq -r 'select(.path | test("/files/.")) | .path' <<<"$lines" | sort -u >"$E2E_OUT/conan-files.txt"
     fi
@@ -342,10 +349,30 @@ conan remote add center "\$upstream" >/dev/null
 rrev=\$(conan list "zlib/1.3.1#latest" -r center --format=json 2>/dev/null | python3 -I -c 'import json,sys; print(next(iter(json.load(sys.stdin)["center"]["zlib/1.3.1"]["revisions"])))')
 pid=\$(conan list "zlib/1.3.1#\$rrev:*" -r center --format=json 2>/dev/null | python3 -I -c 'import json,sys; print(sorted(json.load(sys.stdin)["center"]["zlib/1.3.1"]["revisions"]["'\$rrev'"]["packages"])[0])')
 for pattern in "zlib/*" "zlib/1.3.1#*" "zlib/1.3.1#\$rrev:*" "zlib/1.3.1#\$rrev:\$pid#*"; do
-  a=\$(conan list "\$pattern" -r cache --format=json 2>&1 | python3 -I -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps(d["cache"], sort_keys=True))' | sha256sum)
-  b=\$(conan list "\$pattern" -r center --format=json 2>&1 | python3 -I -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps(d["center"], sort_keys=True))' | sha256sum)
-  n=\$(conan list "\$pattern" -r cache --format=json 2>/dev/null | grep -c '"' )
-  if [ "\$a" = "\$b" ]; then echo "SAME \$pattern (\$n lines)"; else echo "DIFFERS \$pattern"; fi
+  conan list "\$pattern" -r cache --format=json >"\$base/list/cache.json" 2>"\$base/list/cache.err"
+  conan list "\$pattern" -r center --format=json >"\$base/list/center.json" 2>"\$base/list/center.err"
+  # The same entries, each a recipe, revision, package or package revision; never none.
+  python3 -I - "\$base/list" "\$pattern" <<'PY'
+import json, sys
+base, pattern = sys.argv[1], sys.argv[2]
+def entries(remote):
+    try:
+        tree = json.load(open(f"{base}/{remote}.json"))[remote]
+    except (OSError, ValueError, KeyError) as error:
+        return f"unreadable ({error}): {open(f'{base}/{remote}.err').read()[-300:]}"
+    def count(node):
+        n = 0
+        for key in ("revisions", "packages"):
+            for child in node.get(key, {}).values():
+                n += 1 + count(child)
+        return n
+    return json.dumps(tree, sort_keys=True), len(tree) + sum(count(r) for r in tree.values())
+ours, theirs = entries("cache"), entries("center")
+if isinstance(ours, tuple) and ours == theirs and ours[1] > 0:
+    print(f"SAME {pattern} ({ours[1]} entries)")
+else:
+    print(f"DIFFERS {pattern}: {str(ours)[:300]} / {str(theirs)[:300]}")
+PY
 done
 EOF
     ok=$?
@@ -381,7 +408,7 @@ echo "outside $(code "$cache/v1/conans/zlib/1.3.1/_/_/download_urls")"
 echo "upload $(code -X PUT --data-binary x "$cache${first#/conan}")"
 EOF
     sed 's/^/  /' "$E2E_OUT/conan-paths.txt"
-    lines=$(access_since "$since")
+    lines=$(settled "$since")
     summarise <<<"$lines"
     outside=$(jq -r 'select(.path | startswith("/conan/v1/conans")) | .result' <<<"$lines")
     n=$(wc -l <"$E2E_OUT/conan-files.txt")
@@ -398,13 +425,16 @@ $ENVIRONMENT
 $HOME_SETUP
 cache=\$2 token=\$3
 home login "\$cache"
-if conan list "zlib/1.3.1" -r cache >"\$base/login/refused.log" 2>&1; then echo "ANONYMOUS ALLOWED"; else echo "ANONYMOUS REFUSED: \$(grep -m1 -io 'authentication[^.]*\|non.interactive[^.]*' "\$base/login/refused.log")"; fi
+# `conan list` reports a remote's error in its output and still exits 0.
+conan list "zlib/1.3.1" -r cache >"\$base/login/refused.log" 2>&1
+if grep -q 'ERROR:' "\$base/login/refused.log"; then echo "ANONYMOUS REFUSED: \$(grep -m1 -o 'ERROR:.*' "\$base/login/refused.log")"; else echo "ANONYMOUS ALLOWED"; fi
 conan remote login cache ci -p "\$token" >"\$base/login/login.log" 2>&1 && echo "LOGGED IN" || { echo "LOGIN FAILED"; tail -5 "\$base/login/login.log"; }
-conan list "zlib/1.3.1" -r cache 2>/dev/null | grep -q 'zlib/1.3.1' && echo "LISTED"
+conan list "zlib/1.3.1" -r cache >"\$base/login/list.log" 2>&1
+if grep -q 'ERROR:' "\$base/login/list.log"; then cat "\$base/login/list.log"; else grep -q 'zlib/1.3.1' "\$base/login/list.log" && echo "LISTED"; fi
 conan install --requires=zlib/1.3.1 -pr:a "\$base/profile" --build=never >"\$base/login/install.log" 2>&1 && echo "INSTALLED" || tail -10 "\$base/login/install.log"
 EOF
     sed 's/^/  /' "$E2E_OUT/conan-login.txt"
-    summarise <<<"$(access_since "$since")"
+    summarise <<<"$(settled "$since")"
     grep -q '^ANONYMOUS REFUSED' "$E2E_OUT/conan-login.txt" && grep -qx 'LOGGED IN' "$E2E_OUT/conan-login.txt" &&
       grep -qx LISTED "$E2E_OUT/conan-login.txt" && grep -qx INSTALLED "$E2E_OUT/conan-login.txt"
     check $? "conan: /conan-auth refuses Conan without credentials, takes \`conan remote login\` with the token"
@@ -417,9 +447,12 @@ $ENVIRONMENT
 $HOME_SETUP
 port=\$2 cache=\$3 ttl=\$4
 server=\$base/server
-# A conan_server of our own: anyone reads, demo writes.
-if [ ! -f "\$server/server.pid" ] || ! kill -0 "\$(cat "\$server/server.pid")" 2>/dev/null; then
-  if [ -d "\$server" ]; then rm -r -- "\$server"; fi
+# A version of this run alone, so the cache has never seen it.
+version=1.\$(date +%s)
+# A conan_server of our own, empty on every run: anyone reads, demo writes.
+if [ -f "\$server/server.pid" ]; then kill "\$(cat "\$server/server.pid")" 2>/dev/null && sleep 1; fi
+if [ -d "\$server" ]; then rm -r -- "\$server"; fi
+{
   mkdir -p "\$server"
   secret() { od -An -N16 -tx1 /dev/urandom | tr -d ' \n'; }
   cat >"\$server/server.conf" <<CONF
@@ -447,11 +480,11 @@ CONF
   nohup conan_server --server_dir "\$server" >"\$server/server.log" 2>&1 &
   echo \$! >"\$server/server.pid"
   for _ in \$(seq 1 50); do curl -s -o /dev/null "http://127.0.0.1:\$port/v1/ping" && break; sleep 0.2; done
-fi
+}
 # The publisher: a header-only recipe, created and uploaded straight to the conan_server.
 home publisher ""
 conan remote add local "http://127.0.0.1:\$port" >/dev/null
-conan remote login local demo -p demo >/dev/null
+conan remote login local demo -p demo >/dev/null 2>&1
 conan profile detect >/dev/null 2>&1
 mkdir -p "\$base/publisher/recipe"
 cd "\$base/publisher/recipe"
@@ -474,15 +507,15 @@ class Hello(ConanFile):
 PY
 publish() { # <greeting>: a new revision, uploaded; prints its revision
   echo "#define HELLO \"\$1\"" >hello.h
-  conan create . --version 1.0 >"\$base/publisher/create.log" 2>&1 || { tail -10 "\$base/publisher/create.log" >&2; return 1; }
-  conan upload "hello-e2e/1.0" -r local -c >"\$base/publisher/upload.log" 2>&1 || { tail -10 "\$base/publisher/upload.log" >&2; return 1; }
-  conan list "hello-e2e/1.0#latest" -r local --format=json 2>/dev/null | python3 -I -c 'import json,sys; print(next(iter(json.load(sys.stdin)["local"]["hello-e2e/1.0"]["revisions"])))'
+  conan create . --version \$version >"\$base/publisher/create.log" 2>&1 || { tail -10 "\$base/publisher/create.log" >&2; return 1; }
+  conan upload "hello-e2e/\$version" -r local -c >"\$base/publisher/upload.log" 2>&1 || { tail -10 "\$base/publisher/upload.log" >&2; return 1; }
+  conan list "hello-e2e/\$version#latest" -r local --format=json 2>/dev/null | python3 -I -c 'import json,sys; print(next(iter(json.load(sys.stdin)["local"][sys.argv[1]]["revisions"])))' "hello-e2e/\$version"
 }
 installed() { # the revision the consumer's Conan home holds
-  CONAN_HOME=\$base/consumer/home conan list "hello-e2e/1.0#latest" --format=json 2>/dev/null | python3 -I -c 'import json,sys; print(next(iter(json.load(sys.stdin)["Local Cache"]["hello-e2e/1.0"]["revisions"])))'
+  CONAN_HOME=\$base/consumer/home conan list "hello-e2e/\$version#latest" --format=json 2>/dev/null | python3 -I -c 'import json,sys; print(next(iter(json.load(sys.stdin)["Local Cache"][sys.argv[1]]["revisions"])))' "hello-e2e/\$version"
 }
 install() { # [--update]
-  CONAN_HOME=\$base/consumer/home conan install --requires=hello-e2e/1.0 "\$@" >"\$base/consumer/install.log" 2>&1 || { tail -10 "\$base/consumer/install.log" >&2; return 1; }
+  CONAN_HOME=\$base/consumer/home conan install --requires=hello-e2e/\$version "\$@" >"\$base/consumer/install.log" 2>&1 || { tail -10 "\$base/consumer/install.log" >&2; return 1; }
 }
 first=\$(publish "first")
 echo "PUBLISHED first \$first"
@@ -495,7 +528,7 @@ install --update && echo "UPDATED EARLY \$(installed)"
 # Past the cache's list_ttl, the cache asks the remote again.
 sleep \$(( ttl + 2 - (\$(date +%s) - published) ))
 install --update && echo "UPDATED LATE \$(installed)"
-echo "HEADER \$(cat "\$(CONAN_HOME=\$base/consumer/home conan cache path "hello-e2e/1.0#\$(installed):da39a3ee5e6b4b0d3255bfef95601890afd80709")/hello.h")"
+echo "HEADER \$(cat "\$(CONAN_HOME=\$base/consumer/home conan cache path "hello-e2e/\$version#\$(installed):da39a3ee5e6b4b0d3255bfef95601890afd80709")/hello.h")"
 EOF
     ok=$?
     sed 's/^/  /' "$E2E_OUT/conan-update.txt"
@@ -536,7 +569,7 @@ done
 exit "$fail"
 EOF
     check $? "conan: $PARALLEL parallel cold conan install runs got the same packages"
-    lines=$(access_since "$since")
+    lines=$(settled "$since")
     echo "  requests by method, path, status and result:"; summarise <<<"$lines"
     twice=$(jq -r 'select(.result == "miss") | .path' <<<"$lines" | sort | uniq -d | wc -l)
     fetched=$(jq -r 'select(.result == "miss") | .path' <<<"$lines" | wc -l)
