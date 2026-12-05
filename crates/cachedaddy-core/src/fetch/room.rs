@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use cachedaddy_api::{Error, Space};
 use opentelemetry::KeyValue;
-use tracing::{error, warn};
+use tracing::{debug, error, warn};
 
 use super::flight::{Flight, Settled};
 use super::spool::Spool;
@@ -175,6 +175,19 @@ impl Inner {
             .disk_full
             .add(1, &[cache, ecosystem, KeyValue::new("stage", stage)]);
         self.pins.disk_full();
+    }
+
+    /// The metadata store refused to record a fetch for want of room on its disk: counted
+    /// (`stage` `metadata`), and logged at DEBUG only, since the store logs the episode itself.
+    /// The evictor is not woken: the store may be on a disk of its own, which evicting blobs
+    /// would not free; where it shares the blobs' disk, their writes fail and wake it.
+    pub(super) fn metadata_full(&self, route: &Route, error: &Error) {
+        debug!(cache = %route.name, %error, "the metadata store's disk is full; this fetch is not stored");
+        let [cache, ecosystem] = attributes(route);
+        self.metrics
+            .storage
+            .disk_full
+            .add(1, &[cache, ecosystem, KeyValue::new("stage", "metadata")]);
     }
 }
 

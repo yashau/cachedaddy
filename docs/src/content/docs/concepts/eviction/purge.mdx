@@ -43,7 +43,9 @@ after each, and holds at most one prefix's listing (about 1/256 of the store) in
 **A full disk.** A spool or blob store write that fails with `ENOSPC` or `EDQUOT` fails that
 fetch's commit: for a streamed body its clients already have the verified bytes, unless the
 spool itself was full, when every waiter's body is aborted; a rewritten document answers 503. It
-is logged, counted in `cachedaddy.disk_full` (`stage` `spool` or `blob`), and wakes the evictor.
+is logged, counted in `cachedaddy.disk_full` (`stage` `spool` or `blob`), and wakes the evictor
+(a metadata write refused for space is counted too, `stage` `metadata`, without waking it: see
+below).
 Its sweep (on the replica holding the sweep's lease) first deletes every orphan past
 `orphan_grace_min`, oldest first ([*Short of room*](/concepts/eviction/overview)); then, at most once an interval, it evicts the
 least recently used blobs down to a low-water share of what entries refer to (reason
@@ -52,24 +54,51 @@ grace count toward it, so a disk filled by them loses no entry. The blobs it evi
 in turn, deleted once `orphan_grace_min` old while the store is still short of room. Nothing else
 stops.
 
-**A full disk under the redb metadata store.** A commit the file refuses fails redb for good:
-every later transaction on that database fails with "Previous I/O error occurred" until it is
-closed and opened again. The store does that by itself (`crates/cachedaddy-meta-redb/src/handle.rs`):
+**A full disk under the redb metadata store.** redb latches a failed write to its file: every
+later transaction on that database fails with "Previous I/O error occurred" until it is closed
+and opened again. So the store keeps room on its disk for its commits, refuses a write it has no
+room for before redb sees it, and opens the file again by itself if a write fails all the same
+(`crates/cachedaddy-meta-redb/src/reserve.rs` and `src/handle.rs`):
 
-- *Out of service.* The writer thread, which meets the failure first, takes the database out of
-  service and logs it at WARN (at most once a minute: a disk still full fails the first commit
-  after each reopen again). The calls of the refused commit fail, and none of them took effect.
-  Every later call is answered unavailable (503 for a request) until the store is back.
+- *Room kept.* On a filesystem that writes in place (ext4, XFS) a write fails for space only
+  where the file has no blocks yet. The store allocates the file's blocks (`fallocate`, keeping
+  its length) as redb grows it, plus a slack past its end: an eighth of the file, between 16 MiB
+  and 256 MiB, topped up before a commit once a quarter of it is used.
+- *Refused, in service.* When the disk has no room to top the slack up, a write that records
+  something new (an entry, stats, state) runs while half the slack is left, and after that is
+  refused at once with "no space left on device", changing nothing. The fetch it belonged to is
+  served, not stored, and counted in `cachedaddy.disk_full` (`stage` `metadata`). That does not
+  wake the evictor: the store may have a disk of its own, which evicting blobs would not free;
+  where it shares the blobs' disk, their writes fail too and wake it. Writes that free space or keep eviction's order (touches,
+  evictions, forgetting orphans, pruning stats) still commit, into what is left of the slack, so
+  eviction can free the disk; lookups and hits go on, and `/readyz` stays ready: the store serves
+  everything it holds. It is logged at ERROR when it starts (at most once a minute while it
+  lasts) and at INFO when writes are accepted again, and each refusal is counted in
+  `cachedaddy.metadata.writes_refused`.
+- *Out of service.* Where a write fails all the same (a copy-on-write filesystem such as btrfs or
+  ZFS, which allocates on every write, a filesystem without `fallocate`, a failing disk), the
+  writer thread, which meets the failure first, takes the database out of service and logs it at
+  ERROR (at most once a minute: a disk still full fails the first commit after each reopen
+  again), counted in `cachedaddy.metadata.outages`. The calls of the refused commit fail, and
+  none of them took effect. Every later call is answered unavailable (503 for a request) until
+  the store is back; `/readyz` is not ready and `cachedaddy.metadata.in_service` is 0 meanwhile.
+  This fails closed rather than passing requests through: the window is short (opening the file
+  again on a full disk takes tens of milliseconds), and a store that answers nothing cannot tell
+  a hit from a miss.
 - *Opened again.* The writer waits for the reads already begun to end, closes the database, and
   opens the file again, which repairs it to its last commit. It tries before the next write, at
-  most once a second. A read that finds the store out of service wakes the writer too, so the
-  store comes back even with no writes. Until the disk has room for the repair, each attempt fails
-  and the store stays out of service, with a WARN at most once a minute. The evictor's emergency
-  round and the orphan sweep free blob space meanwhile, when the blobs share the disk.
+  most once a second. A read or a `/readyz` probe that finds the store out of service wakes the
+  writer too, so the store comes back even with no writes. Until the disk has room for the
+  repair, each attempt fails and the store stays out of service, with a WARN at most once a
+  minute. The evictor's emergency round and the orphan sweep free blob space meanwhile, when the
+  blobs share the disk.
 - *Back.* Once an attempt succeeds, it is logged at INFO and the store serves again, with no
   restart. A commit is atomic, so nothing is half-written: the store holds every call that
   succeeded and none of the refused ones. A commit whose final sync failed may have reached the
   file anyway; its caller saw a failure, and for a cache that is only an entry kept after all.
+- *Touches and stats.* Touches the fetcher could not write are kept for its next flush, at the
+  later of their time and any since, so eviction still knows what is in use. Stats counts a
+  flush could not write are kept for the next one.
 
 The Actions cache follows its own age and size limits (R11), from its protocol's retention
 defaults (`Protocol::retention`), GitHub's by default: entries unused for 7 days go (the cache's

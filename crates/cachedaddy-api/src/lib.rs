@@ -65,7 +65,8 @@ pub use export::{
 pub use factory::Factory;
 pub use metadata::{
     BUDGET_SLOTS, BlobSummary, BudgetGrant, BudgetTake, Entry, EntryKey, EntrySummary,
-    EvictionView, GroupUsage, MetadataStore, Orphan, Touch, UsageOrder, Validators, rank_groups,
+    EvictionView, GroupUsage, MetadataCondition, MetadataStore, Orphan, Touch, UsageOrder,
+    Validators, rank_groups,
 };
 pub use min_age::{Aged, Artefact, Listing, Released, Releases, SemVer, Source, Sourced, rfc3339};
 pub use names::{CacheKey, CacheName, InstanceName, InvalidName};

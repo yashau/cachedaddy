@@ -108,6 +108,10 @@ pub(super) async fn start(
         internal(settings, &fetcher, &server)?;
     }
     server.health().probe_blob(Arc::clone(&instances.blob));
+    server
+        .health()
+        .probe_metadata(Arc::clone(&instances.metadata));
+    metrics.observe_metadata(Arc::clone(&instances.metadata));
     server.set_purger(evictor.purger());
     for address in server.addresses().await {
         info!(%address, "listening");

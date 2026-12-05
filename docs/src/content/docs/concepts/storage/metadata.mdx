@@ -50,8 +50,10 @@ commit together, in one transaction and one fsync: a durable commit costs about 
 ordinary disk, so a transaction per call would cap a node at about 200 metadata writes a second
 however many requests miss at once (700 concurrent puts take 0.28 s instead of 3.5 s). Each call
 keeps its own result: when one call in a group fails, the group's transaction is abandoned and
-each call runs again alone. A commit the disk refuses takes the store out of service until it
-has opened the file again ([*A full disk under the redb metadata store*](/concepts/eviction/purge)). Readers run beside the
+each call runs again alone. The store keeps room on its disk for its commits, so on a full disk a
+write that records something new is refused cleanly and the store stays in service; a commit the
+disk refuses all the same takes it out of service until it has opened the file again
+([*A full disk under the redb metadata store*](/concepts/eviction/purge)). Readers run beside the
 writer on their own snapshots. redb's page
 cache is set by `cache_size` (default 64 MiB), since redb's own default is 1 GiB, the whole
 memory cap.
