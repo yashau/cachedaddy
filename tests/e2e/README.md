@@ -348,7 +348,7 @@ version and sha256, the project's requirements, the dist hosts and the parallel 
 0.2 GB from the internet (each resolution of the project is about 75 packages, 8 MB):
 
 ```sh
-./composer.sh setup client direct fresh install unreachable lockmove parallel revalidate extras stop
+./composer.sh setup client direct fresh install unreachable lockmove unversioned parallel revalidate extras stop
 ```
 
 - `direct` runs `composer update` for a project requiring laravel/framework, guzzle, monolog and
@@ -367,6 +367,12 @@ version and sha256, the project's requirements, the dist hosts and the parallel 
 - `lockmove` runs `composer update --lock` through the cache on the direct run's lock: every
   package must gain the cache's mirror and nothing else may change; then `composer install`
   from it must take every archive through the cache.
+- `unversioned` writes the direct run's lock with every package's dist mirror set to
+  `<cache>/dists/%package%/%reference%.%type%` (as a mirror whose template has no version leaves
+  a lock) and runs `composer install` from it with no repository configured, on an empty store
+  then warm: every archive must be asked for in that shape and answered 200 (the access log),
+  with no "trying the next URL" line and each sha256 equal to the direct run's; the warm run
+  fetches nothing upstream.
 - `parallel` runs 16 cold `composer update` at once, each with its own `COMPOSER_HOME` and
   cache, and counts the upstream fetches against the objects.
 - `revalidate` resolves twice with one `COMPOSER_HOME`: Composer asks every metadata file again

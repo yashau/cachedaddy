@@ -143,3 +143,19 @@ async fn a_download_only_artefact_version_names_is_refused_too() {
     assert_eq!(h.get("/i/v/other/2.0/hello").await.status, 404);
     h.stop().await;
 }
+
+#[tokio::test]
+async fn a_request_served_as_another_path_is_judged_as_that_path() {
+    let h = Harness::with(Setup {
+        deny: deny(&["tool@2.0"]),
+        ..Setup::default()
+    })
+    .await;
+    // `xp/...`: served as the path its document names, here a download of a denied version,
+    // which the request's own path does not say.
+    let refused = h.get("/xp/h/pointer/i/v/tool/2.0/hello").await;
+    assert_eq!(refused.status, 403, "{refused:?}");
+    assert!(refused.text().contains("denylist"), "{}", refused.text());
+    assert_eq!(h.upstream.count("/v/tool/2.0/hello"), 0);
+    h.stop().await;
+}

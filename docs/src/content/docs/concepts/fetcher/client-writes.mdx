@@ -123,3 +123,18 @@ be served without its document, only less well, names the plan for that
 failed, too large), that plan is served instead (a GitHub release asset unverified, as without
 its release's JSON, see [*Generic HTTP*](/ecosystems/http)). The dependent request itself
 is never stored: its access line is the final plan's.
+
+Two variations, for a request that does not say which document names it or what it is:
+- **A second document.** `Protocol::fallback_dependency(request)` names one more, tried in the
+  same way when the first is not found upstream or names no such object (`Error::NotFound` from
+  the plan). Only its answer stands: its 404 is the client's, and `unresolved` applies to it
+  alone. A first document that failed upstream or cannot be read answers the client; the second
+  is not tried. A Composer dist URL without a version is looked up in the package's tagged
+  releases, then its branches ([*Composer*](/ecosystems/composer)).
+- **Another path.** A protocol that says so (`Protocol::resolves_to_path`) gets the document in
+  `Protocol::resolve_path(request, document)` and returns a path of the same cache instead of a
+  plan. The core serves that path from the top, with the request's method, query and fields, as
+  if the client had asked for it: classified, judged by `min_age` and `deny` (which the
+  original path could not be, not naming the version), planned (from its own dependency, when it
+  is dependent), stored and counted as that path is. Both share one entry. A path that would
+  itself be served as another path is refused (500): one step.

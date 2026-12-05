@@ -35,6 +35,7 @@ complete configuration, checked by `check-config` in the tests.
 | `GET /dists/<vendor>/<name>/<version>/<reference>.<type>` (the dist mirror) | dependent on `/p2/<vendor>/<name>.json`, or `~dev.json` for a dev version | | the archive the metadata names, below |
 | ... a GitHub archive by commit | immutable | `/dists/github/<owner>/<repo>/<commit>`, lowercase | `<codeload>/<owner>/<repo>/legacy.zip/<commit>` |
 | ... an archive on one of `dist_hosts` | immutable, verified against the metadata's `shasum` when it gives one | `/dists/url/<sha1 or ->/<scheme>/<host>/<path>[?query]` | the version's `dist.url` |
+| `GET /dists/<vendor>/<name>/<reference>.<type>` (a dist URL without a version, from a lock written through another mirror) | served as the dist mirror request for the version with that reference in `/p2/<vendor>/<name>.json`, else in `~dev.json` | that request's | that request's (*Moving from another mirror*, below) |
 | `GET /search.json`, `/packages/list.json`, `/providers/<vendor>/<name>.json` | pass-through (404 with `online = "refuse"` or no `api`) | | `<api>/...`, with the query |
 | `POST /downloads/` (install notifications), `GET` or `POST /api/security-advisories/` (`composer audit`) | pass-through, with the client's `Content-Type` | | `<api>/...` |
 | any other write | 405 (R43) | | |
@@ -140,6 +141,41 @@ An nginx proxy can do the same lookup (`/dists/%package%/%reference%.%type%`, me
 `mirrors` (checked 2026-11-29: `dist-url` `.../dists/%package%/%reference%.%type%`, preferred,
 `dist.url` left upstream's, an unknown reference answered 404). The cache adds `%version%` so one
 lookup finds the right file.
+
+**Moving from another mirror.** A Composer mirror can name its archives without a version: its `packages.json` says
+`"mirrors": [{"dist-url": "https://composer.example.org/dists/%package%/%reference%.%type%",
+"preferred": true}]`. Composer copies that template into each package's `dist.mirrors` in every
+`composer.lock` resolved through it (`ArrayDumper`), and `composer install` from such a lock
+asks that host for `/dists/<vendor>/<name>/<reference>.<type>` before the package's own
+`dist.url`, for example `/dists/acme/lib/1f5f55bb4a9a230ff6d8a4ceccea31d10b0142ac.zip`. To move
+those projects onto the cache without touching a lock:
+1. Serve the composer cache at the mirror's name: add it to the cache's `hosts` (and to the
+   certificate, for `https`), at the same path below the host (`path_prefix` when the template
+   has one), and point the name at cachedaddy.
+2. Nothing else: the cache answers the template's paths. A project that resolves again through
+   the cache (`composer update`) writes the cache's own template into its lock.
+
+How such a request is served: its reference is looked up in the package's tagged releases
+(`/p2/<vendor>/<name>.json`) and then, when no release has it or the package has none, in its
+branches (`~dev.json`), both through the cache as Composer's own reads of them are (cached,
+revalidated after `metadata_ttl`). The version found (its `version_normalized`, its MD5 when it
+holds a `/`, as Composer fills `%version%`) makes the dist mirror request,
+`/dists/<vendor>/<name>/<version>/<reference>.<type>`, and the request is served as that one,
+from the top: the same entry (stored once, whichever shape asked first), the same verification,
+and the same `min_age` and `deny`, which the version-less path could not be judged by on its own.
+The answer is the archive itself (200), never a redirect. A reference neither file has, one of
+another type, a hashed one (not lowercase hex) or an archive the cache does not serve is 404, and
+Composer goes on to the `dist.url`.
+
+It is always on. The two shapes cannot be taken for each other: a package name is two segments
+and a version holds no `/` (Composer hashes one that does), so a versioned request has four
+segments below `/dists/` and a version-less one three. A release costs one metadata lookup, as a
+mirror request does; a branch costs the tagged file too, and an unknown reference both files.
+On the test VMs (`tests/e2e/composer.sh unversioned`), the test project's lock rewritten that
+way, with no repository configured, installed with Composer 2.11.3 cold in 6.4 s (75 version-less
+requests, each answered 200: 150 upstream fetches, a metadata file and an archive per package)
+and warm in 1.2 s (none), every archive equal to a direct install's and none taken from its
+`dist.url`.
 
 **Freshness.** Composer stores each metadata file with its `Last-Modified` and asks again with
 `If-Modified-Since` on every run; within `metadata_ttl` the cache answers that 304 itself.

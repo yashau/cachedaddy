@@ -25,6 +25,11 @@ pub(crate) fn describe(base: &ClientBase) -> Description {
                 "/dists/{vendor}/{package}/{version}/{dist}",
                 "A dist archive, `<reference>.<type>`, kept once fetched",
             ),
+            ApiPath::read(
+                "/dists/{vendor}/{package}/{dist}",
+                "A dist archive by reference alone, as a lock written through a mirror without \
+                 the version asks for it: the same archive",
+            ),
         ],
     }
 }
