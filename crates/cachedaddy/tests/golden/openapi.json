@@ -1581,6 +1581,276 @@
         ]
       }
     },
+    "/govulndb/ID/{part}.json": {
+      "get": {
+        "operationId": "govulndb-2-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "part",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Served as `/ID/*.json` below the upstream",
+        "tags": [
+          "govulndb"
+        ]
+      },
+      "head": {
+        "operationId": "govulndb-2-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "part",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Served as `/ID/*.json` below the upstream",
+        "tags": [
+          "govulndb"
+        ]
+      }
+    },
+    "/govulndb/ID/{part}.json.gz": {
+      "get": {
+        "operationId": "govulndb-3-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "part",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Served as `/ID/*.json.gz` below the upstream",
+        "tags": [
+          "govulndb"
+        ]
+      },
+      "head": {
+        "operationId": "govulndb-3-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "part",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Served as `/ID/*.json.gz` below the upstream",
+        "tags": [
+          "govulndb"
+        ]
+      }
+    },
+    "/govulndb/index/{part}.json": {
+      "get": {
+        "operationId": "govulndb-0-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "part",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Served as `/index/*.json` below the upstream",
+        "tags": [
+          "govulndb"
+        ]
+      },
+      "head": {
+        "operationId": "govulndb-0-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "part",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Served as `/index/*.json` below the upstream",
+        "tags": [
+          "govulndb"
+        ]
+      }
+    },
+    "/govulndb/index/{part}.json.gz": {
+      "get": {
+        "operationId": "govulndb-1-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "part",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Served as `/index/*.json.gz` below the upstream",
+        "tags": [
+          "govulndb"
+        ]
+      },
+      "head": {
+        "operationId": "govulndb-1-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "part",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Served as `/index/*.json.gz` below the upstream",
+        "tags": [
+          "govulndb"
+        ]
+      }
+    },
+    "/govulndb/vulndb.zip": {
+      "get": {
+        "operationId": "govulndb-4-get",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Served as `/vulndb.zip` below the upstream",
+        "tags": [
+          "govulndb"
+        ]
+      },
+      "head": {
+        "operationId": "govulndb-4-head",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Served as `/vulndb.zip` below the upstream",
+        "tags": [
+          "govulndb"
+        ]
+      }
+    },
     "/helm/jetstack/charts/{chart}": {
       "get": {
         "operationId": "jetstack-1-get",
@@ -5302,6 +5572,14 @@
         "url": "https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/go.mdx"
       },
       "name": "go"
+    },
+    {
+      "description": "The Go vulnerability database cache at `https://cache.example.org/govulndb/`. No credentials needed.",
+      "externalDocs": {
+        "description": "Go vulnerability database: layout, freshness and every client's settings",
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/govulndb.mdx"
+      },
+      "name": "govulndb"
     },
     {
       "description": "The Helm chart repository cache at `https://cache.example.org/helm/jetstack/`. No credentials needed.",

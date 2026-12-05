@@ -1,6 +1,6 @@
 # cachedaddy at cache.example.org
 
-> A read-through caching proxy for CI/CD: 17 caches of packages, images and downloads on this host, each fetched once from its upstream and then served from the cache's own storage. Point each client's standard setting at a cache's URL below; nothing else changes.
+> A read-through caching proxy for CI/CD: 18 caches of packages, images and downloads on this host, each fetched once from its upstream and then served from the cache's own storage. Point each client's standard setting at a cache's URL below; nothing else changes.
 
 Artefacts are verified against the digests their ecosystem publishes and never altered, so clients still verify end to end; indexes are fresh for a short time, then revalidated. Every cache is read-only but a GitHub Actions cache, which CI writes to. Credentials go to this cache only, never upstream.
 
@@ -72,6 +72,12 @@ Artefacts are verified against the digests their ecosystem publishes and never a
 - **go**: Go module proxy, at `https://cache.example.org/go/`
   - Credentials: none needed.
   - go: `GOPROXY=https://cache.example.org/go`
+
+- **govulndb**: Go vulnerability database, at `https://cache.example.org/govulndb/`
+  - Credentials: none needed.
+  - govulncheck: `govulncheck -db https://cache.example.org/govulndb ./...`
+  - gopls (editors), its vulncheck: `GOVULNDB=https://cache.example.org/govulndb`
+  - any HTTP client, in place of https://vuln.go.dev/<path>: `https://cache.example.org/govulndb/<path>`
 
 - **jetstack**: Helm chart repository, at `https://cache.example.org/helm/jetstack/`
   - Credentials: none needed.
@@ -193,6 +199,7 @@ Artefacts are verified against the digests their ecosystem publishes and never a
 - [git server mirror (read-only, with Git LFS)](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/git.mdx): its layout, freshness and every client's settings
 - [GitHub release downloads](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/http.mdx): its layout, freshness and every client's settings
 - [Go module proxy](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/go.mdx): its layout, freshness and every client's settings
+- [Go vulnerability database](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/govulndb.mdx): its layout, freshness and every client's settings
 - [Helm chart repository](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/helm.mdx): its layout, freshness and every client's settings
 - [Hex repository (Elixir and Erlang packages)](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/hex.mdx): its layout, freshness and every client's settings
 - [Hugging Face Hub](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/huggingface.mdx): its layout, freshness and every client's settings

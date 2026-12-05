@@ -181,7 +181,8 @@ How each is built and kept in step with the code: [Self-description](docs/src/co
 >   virtual repositories to curate;
 > - **no UI:** configuration is one TOML file, and the state is in `/metrics` and `/stats` (the
 >   `/openapi` page documents the API; it is not a console);
-> - **no vulnerability database or scanner:** `min_age` and denylists are guards, not a scanner;
+> - **no vulnerability scanner:** it caches the Go vulnerability database for govulncheck, but
+>   `min_age` and denylists are guards, not a scanner;
 > - **no user and role management** beyond what a cache's access control needs: address
 >   allowlists, tokens, passwords and OIDC per cache.
 >
@@ -196,7 +197,7 @@ repository for that, and let cachedaddy sit in front of the public upstreams.
 ## 📦 Supported ecosystems
 
 Every ecosystem is a protocol plugin, and a deployment runs any number of caches of each type
-(two npm registries, five PyPI indexes, a dozen HTTP upstreams). 24 of them are built, in four
+(two npm registries, five PyPI indexes, a dozen HTTP upstreams). 25 of them are built, in four
 groups:
 
 | Group | Ecosystems |
@@ -204,7 +205,7 @@ groups:
 | 🧑‍💻 Language registries | npm · PyPI · Maven · Go · crates · Composer · RubyGems · Hex · NuGet · Conda · pub · Swift |
 | 🐧 OS packages | apt · RPM · apk · Homebrew |
 | 🏗️ Containers and infra | OCI · Helm · Terraform/OpenTofu |
-| 🧰 CI and tooling | GitHub Actions cache · git and Git LFS · Hugging Face Hub · Sigstore TUF · Generic HTTP |
+| 🧰 CI and tooling | GitHub Actions cache · git and Git LFS · Hugging Face Hub · Sigstore TUF · Go vulnerability database · Generic HTTP |
 
 Expand a group for what is cached and the one client setting that points at it.
 
@@ -252,7 +253,7 @@ Expand a group for what is cached and the one client setting that points at it.
 </details>
 
 <details>
-<summary><b>🧰 CI and tooling</b> (5 ecosystems)</summary>
+<summary><b>🧰 CI and tooling</b> (6 ecosystems)</summary>
 
 | Ecosystem | What's cached | Point the client at it |
 |---|---|---|
@@ -260,7 +261,8 @@ Expand a group for what is cached and the one client setting that points at it.
 | **git** | `info/refs` (1 min), clone-shaped packs (1 h), Git LFS objects (kept, sha256-verified) and batch answers (10 min); read-only | `git config --global url."https://cache.example.org/github/".insteadOf "https://github.com/"` |
 | **Hugging Face Hub** | model, dataset and space files by commit (kept, verified by their LFS sha256), repository metadata and file listings (1 min); the Xet path turned off so downloads stay on the cache | `HF_ENDPOINT=https://cache.example.org/hf` |
 | **Sigstore TUF** | versioned metadata and hashed targets (kept), `timestamp.json` (1 min) | `cosign initialize --mirror https://cache.example.org/tuf` |
-| **Generic HTTP** | any upstream, a path allowlist, freshness per pattern; presets for GitHub releases (assets verified by their release's digest), the GitHub API's release and tag listings, codeload, mise's version lists and Homebrew's JSON API | `MISE_URL_REPLACEMENTS`, `PLAYWRIGHT_DOWNLOAD_HOST`, ... |
+| **Go vulnerability database** | the index (5 min) and each report (1 h), revalidated by `ETag`, gzipped files served as sent; the `go-vulndb` preset | `govulncheck -db https://cache.example.org/govulndb ./...`, or `GOVULNDB=...` for gopls |
+| **Generic HTTP** | any upstream, a path allowlist, freshness per pattern; presets for GitHub releases (assets verified by their release's digest), the GitHub API's release and tag listings, codeload, mise's version lists, Homebrew's JSON API and the Go vulnerability database | `MISE_URL_REPLACEMENTS`, `PLAYWRIGHT_DOWNLOAD_HOST`, ... |
 
 > [!NOTE]
 > Hugging Face repositories cloned over git and Git LFS go through the git cache; the Hub's
@@ -274,14 +276,13 @@ Not built yet, so not in the count above. The same plugin shape applies to each:
 feature and one registry line.
 
 <details>
-<summary><b>🔮 9 more ecosystems on the roadmap</b></summary>
+<summary><b>🔮 8 more ecosystems on the roadmap</b></summary>
 
 | Group | Planned |
 |---|---|
 | 🧑‍💻 Language registries | CRAN · Julia · CPAN · Conan |
 | 🐧 OS packages | pacman · FreeBSD pkg |
 | 🏗️ Containers and infra | Ansible Galaxy · Chef Supermarket |
-| 🧰 CI and tooling | Go vulnerability database |
 
 > [!NOTE]
 > Anything else with a plain HTTP upstream can be cached today with Generic HTTP.
@@ -396,6 +397,7 @@ tested with real clients; each example is a complete, `check-config`-tested conf
 | terraform, tofu | [docs: Terraform and OpenTofu](docs/src/content/docs/ecosystems/terraform.mdx) | [terraform.toml](docs/examples/terraform.toml) |
 | huggingface_hub, hf, transformers | [docs: Hugging Face Hub](docs/src/content/docs/ecosystems/huggingface.mdx) | [huggingface.toml](docs/examples/huggingface.toml) |
 | cosign, sigstore | [docs: TUF repositories](docs/src/content/docs/ecosystems/tuf.mdx) | [tuf.toml](docs/examples/tuf.toml) |
+| govulncheck, gopls | [docs: Go vulnerability database](docs/src/content/docs/ecosystems/govulndb.mdx) | [govulndb.toml](docs/examples/govulndb.toml) |
 | curl, mise, Playwright, GitHub releases and API | [docs: Generic HTTP](docs/src/content/docs/ecosystems/http.mdx) | [http.toml](docs/examples/http.toml) |
 
 With client authentication on, each client's credential setting is in
