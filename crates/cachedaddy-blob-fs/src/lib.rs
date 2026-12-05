@@ -17,7 +17,9 @@
 //! Reads by the core go through [`BlobStore::open_local`], which keeps the most recently opened
 //! objects open (up to [`OPEN_FILES`], each for at most [`OPEN_FOR`]): a hit on a hot object then
 //! costs no `open` or `fstat`, which on a busy server serving small files was a trip to the
-//! blocking pool and a sixth of its time. An object is immutable under its digest, so an open
+//! blocking pool and a sixth of its time. The open files are kept in [`STRIPES`] maps by digest,
+//! each behind a lock of its own, so hits on different objects from different threads seldom
+//! wait for one another, and their ages are read from the coarse clock. An object is immutable under its digest, so an open
 //! file is always its bytes; [`BlobStore::delete`] forgets it at once, so its space is freed as
 //! soon as the readers that have it are done, and the age limit bounds how long a file another
 //! process removed (a replica sharing the directory) keeps its space.
@@ -34,8 +36,9 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use cachedaddy_api::clock::Coarse;
 use cachedaddy_api::{
     self as api, BlobStore, BoxFuture, BoxStream, ByteRange, ByteStream, Digest, DigestMap, Error,
     LocalBlob, Result, Space, Stream,
@@ -54,6 +57,10 @@ const OPEN_FILES: usize = 1024;
 
 /// How long [`BlobStore::open_local`] keeps an object open after opening it.
 const OPEN_FOR: Duration = Duration::from_secs(30);
+
+/// How many maps the open objects are spread over, each with its own lock; each keeps up to
+/// `OPEN_FILES / STRIPES`.
+const STRIPES: usize = 16;
 
 /// The configuration of `[blob] type = "fs"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,9 +94,9 @@ pub struct FsBlobStore {
     lock: (PathBuf, File),
     /// Numbers this store's temporary files.
     next_temp: AtomicU64,
-    /// Objects kept open for [`BlobStore::open_local`].
-    /// Digests: 8 of their bytes.
-    open: Mutex<DigestMap<Opened>>,
+    /// Objects kept open for [`BlobStore::open_local`], in [`STRIPES`] maps by the digest's
+    /// first byte. Digests: 8 of their bytes.
+    open: [Mutex<DigestMap<Opened>>; STRIPES],
 }
 
 /// An object kept open.
@@ -97,7 +104,7 @@ pub struct FsBlobStore {
 struct Opened {
     file: Arc<File>,
     size: u64,
-    at: Instant,
+    at: Coarse,
 }
 
 impl fmt::Debug for FsBlobStore {
@@ -129,7 +136,7 @@ impl FsBlobStore {
                 tmp,
                 lock,
                 next_temp: AtomicU64::new(0),
-                open: Mutex::new(DigestMap::default()),
+                open: std::array::from_fn(|_| Mutex::new(DigestMap::default())),
             })
         })
         .await
@@ -213,15 +220,16 @@ impl FsBlobStore {
 }
 
 impl FsBlobStore {
-    fn open_files(&self) -> std::sync::MutexGuard<'_, DigestMap<Opened>> {
-        self.open
+    /// The map `digest`'s file is kept in, locked.
+    fn open_files(&self, digest: Digest) -> std::sync::MutexGuard<'_, DigestMap<Opened>> {
+        self.open[usize::from(digest.as_bytes()[0]) % STRIPES]
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// The object's file if it is kept open and young enough.
     fn kept(&self, digest: Digest) -> Option<Opened> {
-        let mut open = self.open_files();
+        let mut open = self.open_files(digest);
         match open.get(&digest) {
             Some(opened) if opened.at.elapsed() < OPEN_FOR => Some(opened.clone()),
             Some(_) => {
@@ -232,15 +240,15 @@ impl FsBlobStore {
         }
     }
 
-    /// Keeps `file` open, first dropping the files past their age and, if still full, the
-    /// oldest half.
+    /// Keeps `file` open, first dropping the files of its map past their age and, if still
+    /// full, the oldest half.
     fn keep(&self, digest: Digest, file: Arc<File>, size: u64) {
-        let mut open = self.open_files();
-        if open.len() >= OPEN_FILES {
+        let mut open = self.open_files(digest);
+        if open.len() >= OPEN_FILES / STRIPES {
             open.retain(|_, opened| opened.at.elapsed() < OPEN_FOR);
         }
-        if open.len() >= OPEN_FILES {
-            let mut ages: Vec<Instant> = open.values().map(|opened| opened.at).collect();
+        if open.len() >= OPEN_FILES / STRIPES {
+            let mut ages: Vec<Coarse> = open.values().map(|opened| opened.at).collect();
             ages.sort_unstable();
             let cut = ages[ages.len() / 2];
             open.retain(|_, opened| opened.at > cut);
@@ -250,14 +258,14 @@ impl FsBlobStore {
             Opened {
                 file,
                 size,
-                at: Instant::now(),
+                at: Coarse::now(),
             },
         );
     }
 
     /// Stops keeping the object's file open.
     fn forget(&self, digest: Digest) {
-        self.open_files().remove(&digest);
+        self.open_files(digest).remove(&digest);
     }
 }
 
