@@ -176,9 +176,8 @@ fn root(rest: &[String]) -> bool {
         return false;
     }
     match rest.as_slice() {
-        ["api"] => true,
+        ["api"] | ["api", _] => true,
         ["api", "content", d] | ["api", _, "content", d] => distribution(d),
-        ["api", _] => true,
         [above @ .., "api"] => above.len() < ROOT_DEPTH,
         _ => false,
     }

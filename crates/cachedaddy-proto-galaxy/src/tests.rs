@@ -291,7 +291,7 @@ fn an_artefact_is_immutable_and_checked_against_its_version_document() {
         headers: Headers::new(),
         fetch: true,
     };
-    assert_eq!(documents, [source.clone()]);
+    assert_eq!(documents, std::slice::from_ref(&source));
     // The document's own plan is the one the client's request for it makes.
     assert_eq!(plan(&documents[0].path).key, version.key);
     let read = |body: Value| {
@@ -306,7 +306,7 @@ fn an_artefact_is_immutable_and_checked_against_its_version_document() {
     };
     let expected = Checksum::from_hex(SHA256).unwrap();
     assert_eq!(expected.algorithm, Algorithm::Sha256);
-    assert_eq!(read(version_document()), [expected.clone()]);
+    assert_eq!(read(version_document()), std::slice::from_ref(&expected));
     // The rewritten document, as stored, names it too.
     assert_eq!(
         read(rewritten(
@@ -318,21 +318,19 @@ fn an_artefact_is_immutable_and_checked_against_its_version_document() {
     // Another file's document, a digest that is not a SHA-256, another shape: nothing.
     let mut other = version_document();
     other["artifact"]["filename"] = json!("community-general-9.0.0.tar.gz");
-    assert!(read(other).is_empty());
+    assert_eq!(read(other), []);
     let mut short = version_document();
     short["artifact"]["sha256"] = json!(&SHA256[..40]);
-    assert!(read(short).is_empty());
-    assert!(read(json!({"data": []})).is_empty());
+    assert_eq!(read(short), []);
+    assert_eq!(read(json!({"data": []})), []);
     // Requests that are not for an artefact name no document.
-    assert!(
-        galaxy()
-            .checksum_documents(&get("/galaxy/api/"), &version)
-            .is_empty()
+    assert_eq!(
+        galaxy().checksum_documents(&get("/galaxy/api/"), &version),
+        []
     );
-    assert!(
-        galaxy()
-            .checksum_documents(&request(Method::Post, BASE, ARTIFACT), &artefact)
-            .is_empty()
+    assert_eq!(
+        galaxy().checksum_documents(&request(Method::Post, BASE, ARTIFACT), &artefact),
+        []
     );
 }
 
@@ -586,15 +584,13 @@ fn galaxy_ansible_coms_artefacts_may_be_redirected_to_its_storage() {
         ))),
         ["ansible-galaxy-ng.s3.dualstack.us-east-1.amazonaws.com"]
     );
-    assert!(
-        galaxy()
-            .redirect_hosts(&upstream("https://hub.example.org/api/galaxy/"))
-            .is_empty()
+    assert_eq!(
+        galaxy().redirect_hosts(&upstream("https://hub.example.org/api/galaxy/")),
+        [""; 0]
     );
-    assert!(
-        galaxy()
-            .redirect_hosts(&upstream("https://galaxy.ansible.com.example.org/api/"))
-            .is_empty()
+    assert_eq!(
+        galaxy().redirect_hosts(&upstream("https://galaxy.ansible.com.example.org/api/")),
+        [""; 0]
     );
 }
 
