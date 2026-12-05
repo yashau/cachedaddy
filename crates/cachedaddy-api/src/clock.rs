@@ -105,6 +105,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "reads the wall clock, which Miri's isolation refuses")]
     fn the_coarse_wall_clock_is_the_wall_clock_within_a_tick() {
         let before = SystemTime::now();
         let coarse = wall();
