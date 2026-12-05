@@ -105,6 +105,8 @@ impl Registry {
         registry.protocol.add(cachedaddy_proto_conda::Factory);
         #[cfg(feature = "proto-crates")]
         registry.protocol.add(cachedaddy_proto_crates::Factory);
+        #[cfg(feature = "proto-freebsd")]
+        registry.protocol.add(cachedaddy_proto_freebsd::Factory);
         #[cfg(feature = "proto-git")]
         registry.protocol.add(cachedaddy_proto_git::Factory);
         #[cfg(feature = "proto-go")]

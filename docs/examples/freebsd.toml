@@ -1,0 +1,47 @@
+# A FreeBSD pkg cache on one node: filesystem blobs, redb metadata.
+# `cachedaddy check-config --config docs/examples/freebsd.toml` prints it resolved, defaults filled in.
+# The reference is the docs, "FreeBSD pkg".
+
+# Plain HTTP on port 80: pkg checks the signature inside every catalogue against its
+# fingerprints (/usr/share/keys/pkg), and each package's digest against the catalogue, so HTTP
+# is safe.
+[[listener]]
+address = "[::]:80"
+
+[[listener]]
+address = "[::]:443"
+tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
+
+# A client's /usr/local/etc/pkg/repos/FreeBSD.conf points the repository at the cache:
+#   FreeBSD: { url: "http://pkg.cache.example.org/freebsd/${ABI}/latest", mirror_type: "none" }
+# (FreeBSD 15 names its repositories FreeBSD-ports, FreeBSD-ports-kmods and FreeBSD-base.)
+# meta.conf and the catalogue (data.pkg, packagesite.pkg) are fresh for 2 minutes, and revalidated
+# together; packages named by their hash (All/Hashed/...) are kept until evicted.
+#
+# The upstream host is a name of the cache too, so pkg can also reach it as its proxy
+# (`HTTP_PROXY=http://pkg.cache.example.org/`) with an http:// repository URL unchanged, for
+# this tree only. That needs `path_prefix = "/"`, as here.
+[[cache]]
+name = "freebsd"
+type = "freebsd"
+hosts = ["pkg.cache.example.org", "pkg.FreeBSD.org"]
+max_size = "200GiB"
+
+[[cache.repository]]
+path = "/freebsd"
+# Mirrors are tried in order on a connect error, a timeout or a 5xx.
+upstream = ["https://pkg.FreeBSD.org", "https://mirror.example.org/freebsd"]
+
+# A poudriere build's repository (the directory holding its meta.conf), with a shorter TTL.
+[[cache.repository]]
+path = "/poudriere"
+upstream = "https://packages.example.org/poudriere/data/packages/14amd64-default"
+index_ttl = "1m"
+
+[blob]
+type = "fs"
+path = "/var/lib/cachedaddy/blobs"
+
+[metadata]
+type = "redb"
+path = "/var/lib/cachedaddy/metadata.redb"
