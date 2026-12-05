@@ -113,8 +113,14 @@ fn paths_of_no_shape_the_cache_serves_are_404() {
         "/lists/a/b/c.json",
         "/packages/monolog/monolog.json",
         "/providers/x.json",
-        // Dist mirror requests: `<vendor>/<name>/<version>/<reference>.<type>`.
-        "/dists/monolog/monolog/{SHA}.zip",
+        // Dist mirror requests: `<vendor>/<name>/<version>/<reference>.<type>`, or without
+        // the version.
+        "/dists/monolog/{SHA}.zip",
+        "/dists/monolog/monolog/{SHA_UPPER}.zip",
+        "/dists/monolog/monolog/xyz.zip",
+        "/dists/monolog/monolog/{SHA}",
+        "/dists/Monolog/monolog/{SHA}.zip",
+        "/dists/monolog/monolog/{SHA}.ZIP",
         "/dists/monolog/monolog/3.0.0.0/{SHA}",
         "/dists/monolog/monolog/3.0.0.0/.zip",
         "/dists/monolog/monolog/3.0.0.0/{SHA}.",
@@ -568,4 +574,97 @@ fn packagist_is_asked_at_most_ten_at_once() {
         None
     );
     assert_eq!(budget("https://repo.example.org/p2/a/b.json"), None);
+}
+
+/// A dist request without a version, as a lock written through a mirror whose template is
+/// `<base>/dists/%package%/%reference%.%type%` makes it.
+fn unversioned(reference: &str, kind: &str) -> Request {
+    request_for(&format!("/dists/monolog/monolog/{reference}.{kind}"))
+}
+
+#[test]
+fn a_dist_request_without_a_version_is_looked_up_in_releases_then_branches() {
+    let composer = composer("");
+    let request = unversioned(SHA, "zip");
+    let plan = composer.classify(&request).unwrap();
+    assert_eq!(plan.class, Class::Dependent);
+    assert_eq!(plan.upstreams, []);
+    assert_eq!(plan.group.as_deref(), Some("monolog/monolog"));
+    assert!(composer.resolves_to_path(&request));
+    assert_eq!(
+        composer.dependency(&request).unwrap(),
+        "/p2/monolog/monolog.json"
+    );
+    assert_eq!(
+        composer.fallback_dependency(&request).as_deref(),
+        Some("/p2/monolog/monolog~dev.json")
+    );
+    // A mirror request names its file and is planned from it, alone.
+    let versioned = mirror("3.9.0.0", SHA);
+    assert!(!composer.resolves_to_path(&versioned));
+    assert_eq!(composer.fallback_dependency(&versioned), None);
+    assert_eq!(
+        composer.fallback_dependency(&request_for("/p2/monolog/monolog.json")),
+        None
+    );
+    // Judged as the mirror request it is served as, not by its own path.
+    assert_eq!(composer.aged(&request, &plan), None);
+}
+
+#[test]
+fn a_dist_request_without_a_version_is_served_as_the_mirror_request_for_its_version() {
+    let composer = composer("");
+    assert_eq!(
+        composer
+            .resolve_path(&unversioned(SHA, "zip"), metadata())
+            .unwrap(),
+        format!("/dists/monolog/monolog/3.9.0.0/{SHA}.zip")
+    );
+    // A version without a `version_normalized` is named by its `version`.
+    assert_eq!(
+        composer
+            .resolve_path(&unversioned("dddd", "tar"), metadata())
+            .unwrap(),
+        "/dists/monolog/monolog/3.5.0/dddd.tar"
+    );
+    // A branch: its normalized version, hashed with MD5 when it holds a `/`, as Composer fills
+    // `%version%`; either is a dev version, looked up in `~dev.json`.
+    let branches = |version: &str| Document {
+        headers: Headers::new(),
+        body: Bytes::from(format!(
+            r#"{{"minified":"composer/2.0","packages":{{"monolog/monolog":[{{"version":"dev-feature/x","version_normalized":"{version}","dist":{{"url":"https://api.github.com/repos/Seldaek/monolog/zipball/{SHA}","type":"zip","reference":"{SHA}"}}}}]}}}}"#
+        )),
+    };
+    for (version, served) in [
+        ("dev-feature/x", "c59df8ffc3722ccf3e45eda9c4e4bf20"),
+        ("dev-main", "dev-main"),
+    ] {
+        let path = composer
+            .resolve_path(&unversioned(SHA, "zip"), branches(version))
+            .unwrap();
+        assert_eq!(path, format!("/dists/monolog/monolog/{served}/{SHA}.zip"));
+        assert_eq!(
+            composer.dependency(&request_for(&path)).unwrap(),
+            "/p2/monolog/monolog~dev.json"
+        );
+    }
+    // No version has the reference, or not of that type: not found, so the core looks in the
+    // next file, then answers 404.
+    for (reference, kind) in [("ffff", "zip"), ("dddd", "zip")] {
+        assert!(
+            matches!(
+                composer.resolve_path(&unversioned(reference, kind), metadata()),
+                Err(Error::NotFound)
+            ),
+            "{reference}.{kind}"
+        );
+    }
+    let garbage = Document {
+        headers: Headers::new(),
+        body: Bytes::from_static(b"<html>"),
+    };
+    assert!(matches!(
+        composer.resolve_path(&unversioned(SHA, "zip"), garbage),
+        Err(Error::Invalid(_))
+    ));
 }

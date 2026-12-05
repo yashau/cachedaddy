@@ -4,7 +4,11 @@
 //! and the plan is made from it on the protocol's side; that plan is then served as if the
 //! request had been classified so. A dependency out of reach (not found, refused, failed with
 //! nothing cached) answers the client, unless the protocol has a plan without it
-//! ([`cachedaddy_api::Protocol::unresolved`]).
+//! ([`cachedaddy_api::Protocol::unresolved`]). A dependency not found, or naming no such object,
+//! gives way to the protocol's fallback document when it has one
+//! ([`cachedaddy_api::Protocol::fallback_dependency`]). A request the protocol serves as another
+//! path ([`cachedaddy_api::Protocol::resolves_to_path`]: a Composer dist URL without a version)
+//! is served as that path, from the top, so it is judged, planned and stored as that path is.
 //!
 //! What the plan is made from (the docs, *Client writes and uploads*, *Dependent*):
 //! - **The document's digest**, for a protocol that plans from it alone
@@ -113,6 +117,15 @@ fn broken(message: String) -> Error {
     Error::Other(message.into())
 }
 
+/// What a request classified [`Class::Dependent`] is served as.
+#[derive(Debug)]
+pub(super) enum Resolution {
+    /// The plan made from its dependency.
+    Plan(Plan),
+    /// Another path of its cache, served in its place as if the client had asked for it.
+    Path(String),
+}
+
 /// What a plan is made from.
 enum Source {
     /// The SHA-256 of the document's bytes as served.
@@ -125,16 +138,76 @@ impl Inner {
     /// The plan for `request`, classified [`Class::Dependent`], from its dependency; or the
     /// answer the client gets instead (the dependency failed upstream, or cannot be read). A
     /// dependency upstream does not have, or a document that names no such object, is
-    /// [`Error::NotFound`].
+    /// [`Error::NotFound`]. A request the protocol serves as another path
+    /// ([`cachedaddy_api::Protocol::resolves_to_path`]) cannot be planned here: only a client's
+    /// request is served so ([`Inner::resolve_any`]).
     pub(super) async fn resolve(
         self: &Arc<Self>,
         route: &Arc<Route>,
         request: &Request,
     ) -> Resolved<Plan> {
+        match self.resolve_any(route, request).await? {
+            Ok(Resolution::Plan(plan)) => Ok(Ok(plan)),
+            Ok(Resolution::Path(path)) => Err(broken(format!(
+                "{} is served as {path}, another path: only a client's request may be",
+                request.path
+            ))),
+            Err(answer) => Ok(Err(answer)),
+        }
+    }
+
+    /// What `request`, classified [`Class::Dependent`], is served as: a plan, or another path of
+    /// its cache; from its dependency, or the fallback one when the first is not found or names
+    /// no such object ([`cachedaddy_api::Protocol::fallback_dependency`]).
+    pub(super) async fn resolve_any(
+        self: &Arc<Self>,
+        route: &Arc<Route>,
+        request: &Request,
+    ) -> Resolved<Resolution> {
+        let protocol = &route.protocol;
+        let first = protocol.dependency(request)?;
+        let Some(fallback) = protocol.fallback_dependency(request) else {
+            return self.resolve_from(route, request, first, true).await;
+        };
+        match self.resolve_from(route, request, first, false).await {
+            Err(Error::NotFound) => self.resolve_from(route, request, fallback, true).await,
+            resolved => resolved,
+        }
+    }
+
+    /// `request` served as `path`, the path its dependency named
+    /// ([`cachedaddy_api::Protocol::resolve_path`]), from the top: classified, judged by the
+    /// cache's `min_age` and `deny`, planned and stored as that path is.
+    pub(super) async fn serve_as(
+        self: Arc<Self>,
+        route: Arc<Route>,
+        mut request: Request,
+        path: String,
+    ) -> Result<Response> {
+        let from = std::mem::replace(&mut request.path, path);
+        let plan = route.protocol.classify(&request)?;
+        if plan.class == Class::Dependent && route.protocol.resolves_to_path(&request) {
+            return Err(broken(format!(
+                "{from} is served as {}, which is served as another path in turn: only one may be",
+                request.path
+            )));
+        }
+        Box::pin(self.serve(route, request, plan)).await
+    }
+
+    /// What `request` is served as, from the document at `path`. Only the `last` document tried
+    /// gives way to the protocol's plan without it ([`cachedaddy_api::Protocol::unresolved`]).
+    async fn resolve_from(
+        self: &Arc<Self>,
+        route: &Arc<Route>,
+        request: &Request,
+        path: String,
+        last: bool,
+    ) -> Resolved<Resolution> {
         let protocol = &route.protocol;
         let dependency = Request {
             method: Method::Get,
-            path: protocol.dependency(request)?,
+            path,
             query: None,
             headers: Headers::new(),
             base_url: request.base_url.clone(),
@@ -157,9 +230,10 @@ impl Inner {
                 plan.key.clone()
             },
         });
+        let to_path = protocol.resolves_to_path(request);
         // A rewritten document is stored as upstream sent it, not as it is served: its bytes
         // are read.
-        let by_digest = !plan.rewrite && protocol.resolves_by_digest(request);
+        let by_digest = !plan.rewrite && !to_path && protocol.resolves_by_digest(request);
         let source = if by_digest {
             match self
                 .dependency_digest(route, dependency.clone(), plan.clone(), &key)
@@ -180,6 +254,7 @@ impl Inner {
         let source = match source {
             Ok(source) => source,
             Err(Unread::Failed(error)) => return Err(again(&error)),
+            Err(Unread::NotFound) if !last => return Err(Error::NotFound),
             // Out of reach: the protocol's plan without it, if it has one.
             Err(unread) => {
                 let Some(plan) = protocol.unresolved(request) else {
@@ -191,11 +266,13 @@ impl Inner {
                          depended on"
                     )));
                 }
-                return Ok(Ok(plan));
+                return Ok(Ok(Resolution::Plan(plan)));
             }
         };
         let resolved = match source {
-            Source::Digest(digest) => protocol.resolve_digest(request, &digest),
+            Source::Digest(digest) => protocol
+                .resolve_digest(request, &digest)
+                .map(Resolution::Plan),
             Source::Read(read) => {
                 let protocol = Arc::clone(protocol);
                 let original = request.clone();
@@ -203,7 +280,15 @@ impl Inner {
                 let size = document.body.len() as u64;
                 let resolved = self
                     .heavy
-                    .run(size, move || protocol.resolve(&original, document))
+                    .run(size, move || {
+                        if to_path {
+                            protocol
+                                .resolve_path(&original, document)
+                                .map(Resolution::Path)
+                        } else {
+                            protocol.resolve(&original, document).map(Resolution::Plan)
+                        }
+                    })
                     .await;
                 drop(read);
                 match resolved {
@@ -215,11 +300,14 @@ impl Inner {
             }
         };
         match resolved {
-            Ok(plan) if plan.class == Class::Dependent => Err(broken(format!(
+            Ok(Resolution::Plan(plan)) if plan.class == Class::Dependent => Err(broken(format!(
                 "the plan made from {path} depends on another document: only one may be \
                  depended on"
             ))),
-            Ok(plan) => Ok(Ok(plan)),
+            Ok(Resolution::Path(served)) if !served.starts_with('/') => Err(broken(format!(
+                "the path made from {path}, {served}, is not a path below the cache's prefix"
+            ))),
+            Ok(resolution) => Ok(Ok(resolution)),
             Err(Error::Invalid(why)) => {
                 Unread::bad_gateway(&path, &format!("cannot be read: {why}")).answer()
             }

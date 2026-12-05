@@ -267,3 +267,60 @@ async fn a_document_held_in_a_coding_is_read_for_its_digest() {
     assert!(h.metadata.get_entry(signed).await.unwrap().is_some());
     h.stop().await;
 }
+
+#[tokio::test]
+async fn a_request_served_as_another_path_shares_that_paths_entry() {
+    let h = Harness::new().await;
+    // `xp/<path>`: the document at `/<path>` names the path served in the request's place.
+    let reply = h.get("/xp/h/pointer/i/hello").await;
+    assert_eq!((reply.status, reply.text().as_str()), (200, "hello world"));
+    // The entry a client's own request for that path finds, and the other way round.
+    assert_eq!(h.get("/i/hello").await.text(), "hello world");
+    assert_eq!(h.get("/xp/h/pointer/i/hello").await.text(), "hello world");
+    assert_eq!(h.upstream.count("/pointer/i/hello"), 1);
+    assert_eq!(h.upstream.count("/hello"), 1);
+    let head = Reply::read(h.send("HEAD", "/xp/h/pointer/i/hello", &[]).await).await;
+    assert_eq!(head.status, 200);
+    assert_eq!(head.header("content-length"), "11");
+    // A path served as another dependent path is planned from that one's document.
+    let planned = h.get("/xp/h/pointer/x/h/pointer/i/hello").await;
+    assert_eq!(
+        (planned.status, planned.text().as_str()),
+        (200, "hello world")
+    );
+    // A document naming no path, a path that is not served, and one missing upstream: 404.
+    assert_eq!(h.get("/xp/h/n/7").await.status, 404);
+    assert_eq!(h.get("/xp/h/pointer/nothing/here").await.status, 404);
+    assert_eq!(h.get("/xp/h/missing").await.status, 404);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_path_served_as_a_path_served_as_another_is_refused() {
+    let h = Harness::new().await;
+    let chained = h.get("/xp/h/pointer/xp/h/pointer/i/hello").await;
+    assert_eq!(chained.status, 500);
+    assert_eq!(h.upstream.count("/hello"), 0);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_dependency_not_found_or_naming_nothing_gives_way_to_the_fallback() {
+    let h = Harness::new().await;
+    // `xf/<path>`: `/h/pointer/i/hello` plans it when the document at `/<path>` does not.
+    for path in ["/xf/h/missing", "/xf/h/n/7"] {
+        let reply = h.get(path).await;
+        assert_eq!(
+            (reply.status, reply.text().as_str()),
+            (200, "hello world"),
+            "{path}"
+        );
+    }
+    assert_eq!(h.upstream.count("/pointer/i/hello"), 1);
+    // A first document that plans it: the fallback is not read, and what it plans stands.
+    assert_eq!(h.get("/xf/h/pointer/i/missing").await.status, 404);
+    // A first document that failed upstream answers the client: no fallback.
+    assert_eq!(h.get("/xf/z/pointer/i/hello").await.status, 502);
+    assert_eq!(h.upstream.count("/pointer/i/hello"), 1);
+    h.stop().await;
+}
