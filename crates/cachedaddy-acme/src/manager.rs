@@ -15,6 +15,7 @@ use cachedaddy_api::{
     LeaseKey, MetadataStore,
 };
 use cachedaddy_core::Certificates;
+use cachedaddy_core::stats::rfc3339;
 use instant_acme::CertificateIdentifier;
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::{Counter, Gauge, Meter};
@@ -316,6 +317,29 @@ fn record_expiry(instruments: &Instruments, name: &InstanceName, parsed: &Parsed
     );
 }
 
+/// Where a certificate about to be served came from.
+#[derive(Debug, Clone, Copy)]
+enum Source {
+    /// This replica's order.
+    Issued,
+    /// The metadata store: another replica's order, or a newer one.
+    Store,
+}
+
+/// Logs that `parsed` is served from now on, with its validity as RFC 3339 timestamps.
+fn log_serving(name: &str, parsed: &Parsed, source: Source) {
+    let not_before = rfc3339(parsed.not_before);
+    let not_after = rfc3339(parsed.not_after);
+    match source {
+        Source::Issued => {
+            info!(certificate = name, serial = %parsed.serial, %not_before, %not_after, "certificate issued and serving");
+        }
+        Source::Store => {
+            info!(certificate = name, serial = %parsed.serial, %not_before, %not_after, "serving the certificate from the store");
+        }
+    }
+}
+
 /// When the CA's renewal information says to renew, for one certificate.
 #[derive(Debug, Clone, Copy)]
 struct Ari {
@@ -408,7 +432,7 @@ impl Keeper {
             }
         };
         if newer {
-            info!(certificate = self.name(), serial = %parsed.serial, not_after = ?parsed.not_after, "serving the certificate from the store");
+            log_serving(self.name(), &parsed, Source::Store);
             self.serve(stored, parsed);
         }
     }
@@ -444,7 +468,7 @@ impl Keeper {
                     timing::random(),
                 );
                 let wait = retry_after.clamp(timing::MIN_CHECK, timing::MAX_CHECK);
-                debug!(certificate = self.name(), renew_at = ?renew_at, explanation = ?info.explanation_url, "renewal information");
+                debug!(certificate = self.name(), renew_at = %rfc3339(renew_at), explanation = ?info.explanation_url, "renewal information");
                 self.ari = Some(Ari {
                     not_after,
                     renew_at,
@@ -617,7 +641,7 @@ impl Keeper {
                 self.instruments
                     .failures
                     .record(0, &[KeyValue::new("certificate", self.name().to_owned())]);
-                info!(certificate = self.name(), serial = %parsed.serial, not_before = ?parsed.not_before, not_after = ?parsed.not_after, "certificate issued and serving");
+                log_serving(self.name(), &parsed, Source::Issued);
                 self.ari = None;
                 self.serve(stored, parsed);
                 Next::Sleep(Duration::from_secs(1))
@@ -693,7 +717,7 @@ mod tests {
 
     use cachedaddy_api::InstanceName;
 
-    use super::{Decision, decide, lease_key};
+    use super::{Decision, Source, decide, lease_key, log_serving};
     use crate::cert::{self, tests::stored};
     use crate::config::Certificate;
 
@@ -833,5 +857,46 @@ mod tests {
         let part = part.unwrap();
         assert!(i64::try_from(part).is_ok(), "{part} does not fit a bigint");
         assert_eq!(part, i64::MAX.unsigned_abs());
+    }
+
+    /// A writer that keeps what a subscriber writes, for a test to read.
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn serving_logs_the_validity_as_rfc3339() {
+        // From 2027-01-15T08:00:00Z, for 90 days.
+        let parsed = cert::parse(&stored(&["a.example.org"], 1_800_000_000, 90)).unwrap();
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            log_serving("main", &parsed, Source::Issued);
+            log_serving("main", &parsed, Source::Store);
+        });
+        let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines.len(), 2, "{logged}");
+        for line in lines {
+            assert!(
+                line.contains("not_before=2027-01-15T08:00:00Z")
+                    && line.contains("not_after=2027-04-15T08:00:00Z"),
+                "{line}"
+            );
+        }
     }
 }

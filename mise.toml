@@ -138,10 +138,22 @@ dir = "docs"
 run = "mise exec node pnpm -- pnpm exec vp run dev"
 
 [tasks."docs:build"]
-description = "Build the docs site as static files into docs/dist"
+description = "Build the docs site as static files into docs/dist; a warning fails it"
 depends = ["docs:install"]
 dir = "docs"
-run = "mise exec node pnpm -- pnpm exec vp run build"
+# Astro has no flag that makes a warning fail the build, so the output streams through awk, which
+# fails when a line is logged at [WARN] (colours stripped first). The build's own status comes
+# last on the pipe (sh has no pipefail), and a failed build fails the task whatever it printed.
+run = '''
+set -eu
+{ mise exec node pnpm -- pnpm exec vp run build 2>&1 && echo "docs:build-status 0" || echo "docs:build-status $?"; } | awk '
+  /^docs:build-status / { status = $2; next }
+  { print; line = $0; gsub(/\033\[[0-9;]*m/, "", line); if (line ~ /\[WARN\]/) warned = 1 }
+  END {
+    if (status != 0) exit status
+    if (warned) { print "docs:build: the build logged a warning (above); fix it at its cause" > "/dev/stderr"; exit 1 }
+  }'
+'''
 
 [tasks."docs:lint"]
 description = "Check the docs site: its pages and their links (nimbus-docs lint), and its own code (vp check)"
