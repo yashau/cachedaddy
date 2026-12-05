@@ -135,6 +135,7 @@ async fn answer(
             reply(302, &[("location", &location)], "")
         }
         "/storage/blob" => reply(200, &[], "tool v2"),
+        "/pass/now.txt" => reply(200, &[], "now"),
         "/files/v1/data.bin" => reply(200, &[], data()),
         "/files/slow/big.bin" => {
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -188,10 +189,17 @@ impl Cache {
 
     /// A cache whose TTLs are `ttl`, for a test that waits for an entry to expire.
     async fn start_with_ttl(ttl: Duration) -> Self {
+        Self::start_with(ttl, "").await
+    }
+
+    /// A cache whose TTLs are `ttl`, with `top` (top-level keys) first in its configuration.
+    async fn start_with(ttl: Duration, top: &str) -> Self {
         let (upstream_address, upstream) = start_upstream().await;
         let scratch = tempfile::tempdir().unwrap();
         let text = format!(
             r#"
+            {top}
+
             [admin]
             address = "127.0.0.1:0"
 
@@ -214,13 +222,14 @@ impl Cache {
             max_size = "100MiB"
             max_idle = "1d"
             upstream = "http://{upstream_address}"
-            paths = ["/files/**", "/lists/**"]
+            paths = ["/files/**", "/lists/**", "/pass/**"]
             deny_paths = ["/files/private/**"]
             ttl = "{ttl}ms"
             negative_ttl = "{ttl}ms"
             rules = [
                 {{ path = "/files/latest/**", class = "mutable", ttl = "1h" }},
                 {{ path = "/files/**", class = "immutable" }},
+                {{ path = "/pass/**", class = "pass-through" }},
             ]
             # The test's CDN is on loopback, which a redirect reaches only when allowed.
             fetch = {{ redirect_hosts = ["localhost"], redirect_private = ["127.0.0.0/8", "::1"], connect_timeout = "2s", response_timeout = "5s" }}
@@ -378,7 +387,17 @@ impl Reply {
     fn text(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
     }
+
+    /// Its `Cache-Status` (RFC 9211), `""` if it has none.
+    fn cache_status(&self) -> &str {
+        self.header("cache-status")
+    }
 }
+
+/// The `Cache-Status` of a miss the cache stored.
+const STORED: &str = "cachedaddy; fwd=uri-miss; fwd-status=200; stored";
+/// The `Cache-Status` of a hit.
+const HIT: &str = "cachedaddy; hit";
 
 // ---------------------------------------------------------------------------------------------
 // The tests.
@@ -389,10 +408,12 @@ async fn a_miss_then_a_hit() {
     let first = cache.get("/files/v1/tool.tar.gz").await;
     assert_eq!((first.status, first.text().as_str()), (200, "tool v1"));
     assert_eq!(first.header("content-type"), "application/gzip");
+    assert_eq!(first.cache_status(), STORED);
     cache.committed("/files/v1/tool.tar.gz").await;
     let second = cache.get("/files/v1/tool.tar.gz").await;
     assert_eq!((second.status, second.text().as_str()), (200, "tool v1"));
     assert_eq!(second.header("etag"), "\"t1\"");
+    assert_eq!(second.cache_status(), HIT);
     assert_eq!(cache.upstream.count("/files/v1/tool.tar.gz"), 1);
     cache.stop().await;
 }
@@ -416,6 +437,10 @@ async fn a_mutable_file_is_revalidated_with_its_etag() {
     tokio::time::sleep(TTL + Duration::from_millis(300)).await;
     let again = cache.get("/lists/index.json").await;
     assert_eq!((again.status, again.text().as_str()), (200, "index"));
+    assert_eq!(
+        again.cache_status(),
+        "cachedaddy; fwd=stale; fwd-status=304; stored"
+    );
     let requests = cache.upstream.requests("/lists/index.json");
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[1].get("if-none-match").unwrap(), "\"l1\"");
@@ -441,6 +466,8 @@ async fn paths_outside_the_allowlist_are_404_and_never_asked() {
     for target in ["/other/tool.tar.gz", "/", "/files/private/key", "/filesx/a"] {
         let reply = cache.get(target).await;
         assert_eq!(reply.status, 404, "{target}");
+        // Refused by the cache, not looked up: no `Cache-Status`.
+        assert_eq!(reply.cache_status(), "", "{target}");
     }
     for target in [
         "/files/..%2Fprivate/key",
@@ -453,6 +480,7 @@ async fn paths_outside_the_allowlist_are_404_and_never_asked() {
     for method in ["POST", "PUT"] {
         let reply = cache.send(method, "/files/tool.tar.gz", &[]).await;
         assert_eq!(reply.status, 405, "{method}");
+        assert_eq!(reply.cache_status(), "", "{method}");
         assert_eq!(reply.header("allow"), "GET, HEAD", "{method}");
     }
     assert_eq!(cache.upstream.total(), 0, "the upstream was asked");
@@ -483,22 +511,27 @@ async fn ranges_and_head_are_served() {
         .await;
     assert_eq!(miss.status, 206);
     assert_eq!(miss.body, all[10..20]);
+    // Upstream answered the whole file (200), the client a range of it.
+    assert_eq!(miss.cache_status(), STORED);
     cache.committed("/files/v1/data.bin").await;
     let hit = cache
         .send("GET", "/files/v1/data.bin", &[("range", "bytes=990-")])
         .await;
     assert_eq!(hit.status, 206);
     assert_eq!(hit.header("content-range"), "bytes 990-999/1000");
+    assert_eq!(hit.cache_status(), HIT);
     assert_eq!(hit.body, all[990..]);
     let head = cache.send("HEAD", "/files/v1/data.bin", &[]).await;
     assert_eq!(head.status, 200);
     assert_eq!(head.header("content-length"), "1000");
     assert_eq!(head.header("accept-ranges"), "bytes");
     assert_eq!(head.body, b"");
+    assert_eq!(head.cache_status(), HIT);
     assert_eq!(cache.upstream.count("/files/v1/data.bin"), 1);
     // A HEAD that misses is fetched with GET and fills the cache.
     let head = cache.send("HEAD", "/files/v1/head.bin", &[]).await;
     assert_eq!((head.status, head.header("content-length")), (200, "7"));
+    assert_eq!(head.cache_status(), STORED);
     cache.committed("/files/v1/head.bin").await;
     assert_eq!(cache.get("/files/v1/head.bin").await.text(), "tool v1");
     let requests = cache.upstream.requests("/files/v1/head.bin");
@@ -509,8 +542,15 @@ async fn ranges_and_head_are_served() {
 #[tokio::test]
 async fn a_404_is_remembered() {
     let cache = Cache::start().await;
-    assert_eq!(cache.get("/files/v1/missing.tar.gz").await.status, 404);
-    assert_eq!(cache.get("/files/v1/missing.tar.gz").await.status, 404);
+    let first = cache.get("/files/v1/missing.tar.gz").await;
+    assert_eq!(first.status, 404);
+    assert_eq!(
+        first.cache_status(),
+        "cachedaddy; fwd=uri-miss; fwd-status=404"
+    );
+    let second = cache.get("/files/v1/missing.tar.gz").await;
+    assert_eq!(second.status, 404);
+    assert_eq!(second.cache_status(), HIT, "remembered");
     assert_eq!(cache.upstream.count("/files/v1/missing.tar.gz"), 1);
     cache.stop().await;
 }
@@ -545,6 +585,7 @@ async fn a_stale_copy_is_served_when_the_upstream_fails() {
         "{:?}",
         stale.headers
     );
+    assert_eq!(stale.cache_status(), "cachedaddy; hit; detail=stale");
     assert_eq!(cache.upstream.count("/lists/flaky.json"), 2);
     cache.stop().await;
 }
@@ -560,15 +601,50 @@ async fn thirty_two_cold_clients_make_one_upstream_fetch() {
         }));
     }
     let mut bodies = HashMap::new();
+    let mut statuses: HashMap<String, usize> = HashMap::new();
     for client in clients {
         let reply = client.await.unwrap();
         assert_eq!(reply.status, 200);
+        *statuses.entry(reply.cache_status().to_owned()).or_default() += 1;
         *bodies.entry(reply.body).or_insert(0) += 1;
     }
+    // One led the fetch; the rest joined it while upstream took its time.
+    assert_eq!(
+        statuses,
+        HashMap::from([(STORED.to_owned(), 1), (format!("{STORED}; collapsed"), 31)])
+    );
     assert_eq!(bodies.len(), 1, "every client got the same body");
     assert_eq!(bodies.keys().next().unwrap(), &vec![7u8; 256 * 1024]);
     assert_eq!(cache.upstream.count("/files/slow/big.bin"), 1);
     Arc::into_inner(cache).unwrap().stop().await;
+}
+
+#[tokio::test]
+async fn a_pass_through_path_is_forwarded_every_time() {
+    let cache = Cache::start().await;
+    for _ in 0..2 {
+        let reply = cache.get("/pass/now.txt").await;
+        assert_eq!((reply.status, reply.text().as_str()), (200, "now"));
+        assert_eq!(
+            reply.cache_status(),
+            "cachedaddy; fwd=bypass; fwd-status=200"
+        );
+    }
+    assert_eq!(cache.upstream.count("/pass/now.txt"), 2);
+    cache.stop().await;
+}
+
+#[tokio::test]
+async fn cache_status_false_leaves_the_field_out() {
+    let cache = Cache::start_with(HOUR, "cache_status = false").await;
+    let miss = cache.get("/files/v1/tool.tar.gz").await;
+    cache.committed("/files/v1/tool.tar.gz").await;
+    let hit = cache.get("/files/v1/tool.tar.gz").await;
+    for reply in [miss, hit] {
+        assert_eq!(reply.text(), "tool v1");
+        assert_eq!(reply.headers.get("cache-status"), None, "{reply:?}");
+    }
+    cache.stop().await;
 }
 
 /// The shipped example configuration is valid, and check-config prints the presets expanded.

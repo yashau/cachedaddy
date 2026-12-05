@@ -350,6 +350,7 @@ impl Inner {
         let answer = self.ask(job, stale, appended).await;
         if let Ok(answer) = &answer {
             let _ = flight.upstream.set(answer.elapsed);
+            flight.answer(answer.status);
         }
         match answer {
             // What follows the copy: appended to it, or the whole document asked for when it
@@ -513,6 +514,7 @@ impl Inner {
             return Renewal::Changed;
         }
         let _ = flight.upstream.set(answer.elapsed);
+        flight.answer(answer.status);
         let headers = answer.headers.clone();
         // A HEAD has no body; reading its end records the call's duration.
         let _ = answer.read_whole(0, &self.metrics).await;

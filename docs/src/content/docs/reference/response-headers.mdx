@@ -1,0 +1,55 @@
+---
+title: Response headers
+description: The fields cachedaddy adds to a cache's answers, Cache-Status above all, with the value each kind of answer gets.
+sidebar:
+  order: 5
+---
+
+Besides the fields a cached object is stored and served with (see [*Responses and memory*](/concepts/fetcher/responses): `Content-Type`, `ETag`, `Last-Modified`, `Accept-Ranges`, the cache's own `Cache-Control`), cachedaddy adds fields that say what it did with the request.
+
+## Cache-Status
+
+Every answer a cache decides carries one `Cache-Status` field ([RFC 9211](https://www.rfc-editor.org/rfc/rfc9211)), so a client, an operator with `curl -I` or a test can see per response whether it came from storage or from upstream, without reading the access log or the aggregate counters other traffic also moves. On by default; the top-level `cache_status = false` leaves it out (see [server keys](/reference/configuration/server#cache_status)).
+
+The field holds one member, this cache's, identified as `cachedaddy`, with these parameters:
+
+| Parameter | Meaning |
+|---|---|
+| `hit` | Served from storage without asking upstream. |
+| `fwd` | Why the request went upstream: `uri-miss` (nothing stored for it), `stale` (a stored copy past its freshness, revalidated or fetched again) or `bypass` (a path the cache never stores). |
+| `fwd-status` | What upstream (or the replica fetching it) last answered, when it answered. It can differ from the response's status: a `304` that renewed an entry served as `200`, a `200` of which the client asked a range (`206`), a `401` the protocol answers as `404`. |
+| `stored` | The answer is stored: committed, or being streamed to its commit. |
+| `collapsed` | Served from another request's fetch: one in flight that this request joined, here or on another replica. |
+| `detail` | `stale`: a stored copy served past its freshness. |
+
+### Values
+
+| What happened | Access line `result` | `Cache-Status` |
+|---|---|---|
+| A fresh entry served (GET, HEAD or a range) | `hit` | `cachedaddy; hit` |
+| A remembered 404 or 410 | `negative` | `cachedaddy; hit` |
+| A stale copy served: upstream failed, was held, sent an older document, or a revalidation outlasted `revalidate_timeout` (`Warning` says which) | `stale` | `cachedaddy; hit; detail=stale` |
+| A miss fetched and stored (a HEAD that misses too: it starts the fetch) | `miss` | `cachedaddy; fwd=uri-miss; fwd-status=200; stored` |
+| The same, for a request that joined that fetch in flight | `coalesced` | `cachedaddy; fwd=uri-miss; fwd-status=200; stored; collapsed` |
+| A stale entry revalidated and renewed by a `304` | `revalidated` | `cachedaddy; fwd=stale; fwd-status=304; stored` |
+| A stale entry fetched again, its new body stored | `miss` | `cachedaddy; fwd=stale; fwd-status=200; stored` |
+| A miss whose fetch another replica leads, streamed from that replica | `miss` | `cachedaddy; fwd=uri-miss; fwd-status=200; stored; collapsed` |
+| A miss that waited for another replica's fetch and commit | `coalesced` | `cachedaddy; fwd=uri-miss; stored; collapsed` |
+| Upstream's 404 or 410 (or a final refusal the protocol words) passed on and remembered | `miss` | `cachedaddy; fwd=uri-miss; fwd-status=404` |
+| A pass-through path, forwarded every time | `pass` | `cachedaddy; fwd=bypass; fwd-status=200` |
+| A miss served uncached for want of room, or a rewritten document kept only in memory | `uncached`, `miss` | `cachedaddy; fwd=uri-miss; fwd-status=200` |
+| Upstream answered an error the cache answers as `502` | `miss` | `cachedaddy; fwd=uri-miss; fwd-status=503` (upstream's status) |
+
+A request that waited on a revalidation or a fetch another request led gets the leader's value with `collapsed` added. `fwd-status` is left out only where this process asked nothing itself (it waited for another replica's commit).
+
+**No field** on an answer the cache made without a lookup or an answer from upstream (RFC 9211 leaves those without one): a refusal (`forbidden`, `unauthorized`, `limited`, `rejected`, `not_allowed`, `denied`, `withheld`), a synthesised document, a listing the [minimum release age](/concepts/min-age) filtered, a write and its answer, a `502` or `504` when upstream could not be reached, a `503` while upstreams are held, and every answer outside a cache: an unknown host or path, a redirect to HTTPS, the documents a host serves about itself (`/llms.txt`, `/openapi.json`), and the admin listener's endpoints.
+
+**One member only.** Upstream's own `Cache-Status` is not passed on (an entry keeps a fixed set of upstream fields), so the field describes this cache alone. Replicas all identify as `cachedaddy`: they are one cache, and `collapsed` says when another replica's fetch answered.
+
+**Cost.** The head an entry's hits share already carries `cachedaddy; hit`, so a hit adds no field to its copy of it: no allocation and no lookup, only the field's 31 bytes on the wire. Any other answer from the entry has the value replaced; only an answer that went upstream formats one, beside the round trip it made. Nothing is done per chunk of a body, and `sendfile` and kernel TLS are used as before.
+
+**When to turn it off.** The field tells any client of the cache whether someone else fetched an object recently, which a client could otherwise only guess from timing. RFC 9211 (section 6) names omitting the field as the remedy where that matters, such as a cache shared by clients that should not learn of each other's downloads: set `cache_status = false`.
+
+## Warning
+
+A stale copy is served with `Warning: 110 cachedaddy "Response is Stale"`, and with `111 cachedaddy "Revalidation Failed"` beside it when upstream failed (see [*Negative and stale caching*](/concepts/fetcher/upstreams)).
