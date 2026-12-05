@@ -14,8 +14,14 @@
 //!   index older than the release file it serves (apt's "Hash Sum mismatch").
 //! - **`pool/`** files (`.deb`, `.dsc`, `.tar.*`, everything there) are immutable: an archive
 //!   never publishes two contents under one name and version.
-//! - Anything outside a configured repository, or outside its `paths`, is 404 without asking
-//!   upstream. Only GET and HEAD; a write is 405.
+//! - **Extra files** (`extra_files`, by default `*.asc`, `*.gpg`, `*.key` and `gpg` at the
+//!   repository's root): the signing keys a repository publishes beside its archive, which image
+//!   builds fetch before `apt update`. Mutable, fresh for `key_ttl` (an hour), then revalidated,
+//!   and passed through unchanged from the repository's own upstream: the same trust as fetching
+//!   them there. They never widen the archive layout: a release file, an index or a package
+//!   outside `paths` is still 404.
+//! - Anything outside a configured repository, or outside its `paths` and `extra_files`, is 404
+//!   without asking upstream. Only GET and HEAD; a write is 405.
 //!
 //! A request whose host is one of the repositories' upstream hosts (apt's
 //! `Acquire::http::Proxy`, which sends `GET http://archive.ubuntu.com/ubuntu/...`, or a name
@@ -70,6 +76,8 @@ enum Kind {
     Package,
     /// Anything else the allowlist admits: mutable, on its own.
     Other,
+    /// One of the repository's `extra_files` (a signing key): mutable, fresh for `key_ttl`.
+    Extra,
 }
 
 /// The digest length, in hex, of each hash apt names `by-hash` directories after (the release
@@ -235,19 +243,33 @@ impl cachedaddy_api::Protocol for Apt {
         let (repository, rest) =
             cachedaddy_mirror::find(&self.config.repositories, &request.base_url, &segments)
                 .ok_or(Error::NotFound)?;
-        if rest.is_empty() || directory || !repository.allows(rest) {
+        if rest.is_empty() || directory {
             return Err(Error::NotFound);
         }
+        // The archive layout keeps its own classes; `extra_files` only admit what it does not
+        // name, so they never let in a release file, an index or a package outside `paths`.
+        let kind = match (kind(rest)?, repository.allows(rest)) {
+            (Kind::Other, _) if repository.extra(rest) => Kind::Extra,
+            (kind, true) => kind,
+            (_, false) => return Err(Error::NotFound),
+        };
         let below = rest.join("/");
         let key = |path: &str| CacheKey::new(format!("{}/{path}", repository.path.as_str()));
         let mutable = Class::Mutable {
             ttl: self.ttl(repository),
         };
-        let (class, expected_digest, after) = match kind(rest)? {
+        let (class, expected_digest, after) = match kind {
             Kind::Release { after } | Kind::Index { after } => (mutable, None, after),
             Kind::ByHash(digest) => (Class::Immutable, digest, Vec::new()),
             Kind::Package => (Class::Immutable, None, Vec::new()),
             Kind::Other => (mutable, None, Vec::new()),
+            Kind::Extra => (
+                Class::Mutable {
+                    ttl: self.config.key_ttl.0,
+                },
+                None,
+                Vec::new(),
+            ),
         };
         let encoded: Vec<String> = rest.iter().map(|s| path::upstream(s)).collect();
         let encoded = encoded.join("/");

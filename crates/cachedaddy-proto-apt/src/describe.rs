@@ -23,6 +23,12 @@ pub(crate) fn describe(config: &AptConfig, base: &ClientBase) -> Description {
             format!("{path}/pool/{{file}}"),
             "A package file, kept once fetched (several segments)",
         ));
+        if !repository.extra_files.is_empty() {
+            paths.push(ApiPath::read(
+                format!("{path}/{{file}}"),
+                "A signing key beside the archive (`extra_files`), revalidated after `key_ttl`",
+            ));
+        }
     }
     if base.prefix().is_empty() {
         clients.push(ClientSetting::in_file(

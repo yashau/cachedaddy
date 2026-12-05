@@ -11,10 +11,12 @@ These are the keys of a `[[cache]]` with `type = "apt"`, besides the [common key
 | --- | --- | --- | --- |
 | `release_ttl` | duration | `"2m"` | How long a suite's `InRelease`, `Release`, `Release.gpg` and the index files fetched by name are fresh before they are revalidated. A repository's own `release_ttl` overrides it. |
 | `negative_ttl` | duration | `"1m"` | How long an upstream 404 or 410 is remembered. The cache's `fetch.negative_ttl` overrides it. |
+| `key_ttl` | duration | `"1h"` | How long a file served by a repository's `extra_files` (a signing key) is fresh before it is revalidated. Stale ones are served while upstream fails. |
 | `repository` | array of tables | required | The repositories. At least one; no two with the same `path`. |
 | `repository[].path` | string | required | Where the repository is served below the cache: `/ubuntu`, `/docker/ubuntu`, or `/` for a cache that is one repository. Starts with `/`; segments of letters, digits and `-._~+`, none `.` or `..`. A trailing `/` is dropped. A request is matched to the repository with the longest matching path. |
 | `repository[].upstream` | string or array of strings | required | The repository's root, the directory holding `dists/` and `pool/`, or a list of mirrors of it tried in order on a connect error, a timeout or a 5xx. Each URL is `http://` or `https://` with a host and an optional path; no query, fragment or credentials (put credentials in `fetch.headers`). A list names at least one URL. A request that names an upstream's host (a proxy request, or that name pointed at the cache) is matched against those upstreams' paths. |
 | `repository[].paths` | array of strings | `["/dists/**", "/pool/**"]` | The paths below the repository it serves; anything else is 404 without asking upstream. Each pattern starts with `/` and has no empty, `.` or `..` segment. In a segment `*` matches any run of characters and `?` one; `**` as a whole segment matches any number of segments. Matching is case-sensitive. A flat repository wants `["/**"]`. |
+| `repository[].extra_files` | array of strings | `["/*.asc", "/*.gpg", "/*.key", "/gpg"]` | Files outside the archive layout the repository serves too, fetched from its own `upstream` and passed through unchanged: the signing keys it publishes beside `dists/` and `pool/`. Patterns with the syntax of `paths`; the default matches only at the repository's root (`*` never crosses a `/`), and `"/**/*.asc"` or `"/keys/*.key"` reach deeper. A path the archive layout names (a release file, an index, a package) keeps its own class and is never admitted by `extra_files` alone. `[]` serves none. See [APT, *Signing keys*](/ecosystems/apt). |
 | `repository[].release_ttl` | duration | the cache's `release_ttl` | This repository's `release_ttl`. |
 
 ## Example
@@ -32,4 +34,10 @@ upstream = "https://deb.debian.org/debian"
 [[cache.repository]]
 path = "/ubuntu"
 upstream = ["http://archive.ubuntu.com/ubuntu", "https://mirror.example.org/ubuntu"]
+
+# A vendor repository whose key is at https://vendor.example.org/apt/keys/release.asc.
+[[cache.repository]]
+path = "/vendor"
+upstream = "https://vendor.example.org/apt"
+extra_files = ["/keys/*.asc"]
 ```
