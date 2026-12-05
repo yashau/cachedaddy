@@ -44,7 +44,8 @@ document of release times; `checksum`: a document naming a download's digest) an
 `revalidate_timeout`). The listing a filtered one is made from is the client's own count, since
 the client's request is answered from it alone. The evictor's:
 `cachedaddy.evictions` (entries, with `cache`, `ecosystem` and `reason`: `idle-age`,
-`max-size`, `budget`, `disk-full`, `missing-blob`), the gauges `cachedaddy.storage.used` (in
+`max-size`, `repository-size` (the Actions cache's `max_size_per_repository`), `budget`,
+`disk-full`, `missing-blob`), the gauges `cachedaddy.storage.used` (in
 `By`, per `cache`, and without `cache` the total, orphans included) and
 `cachedaddy.orphans.pending` (`By` of orphans waiting out the grace) and
 `cachedaddy.orphans.grace` (`s`, the grace in effect at the last sweep: shorter after an early
