@@ -18,7 +18,9 @@ use crate::settings::{BudgetSettings, UpstreamSettings};
 /// - `rated/<status>/<family>/<remaining>`, saying what is left of its rate limit with GitHub's
 ///   fields (`gh`, a reset 30 s on), Docker Hub's (`docker`, no reset), the IETF draft's
 ///   (`ietf`, 30 s), or none but `Retry-After: 30` (`retry`);
-/// - `budgeted/...`, a plain 200 the test protocol budgets ([`budget`]).
+/// - `budgeted/...`, a plain 200 the test protocol budgets ([`budget`]); with
+///   `budgeted/docker/<remaining>/...`, carrying Docker Hub's fields for a limit of 100 in 6 h
+///   of which `<remaining>` are left (an address allowed more than the anonymous figure).
 pub(super) fn answer(state: &UpstreamState, segments: &[&str]) -> http::Response<Body> {
     match segments {
         ["limited", status, after, rest @ ..] => {
@@ -49,6 +51,17 @@ pub(super) fn answer(state: &UpstreamState, segments: &[&str]) -> http::Response
                 _ => vec![("retry-after", "30")],
             };
             text(status.parse().unwrap(), &fields, "rated")
+        }
+        ["budgeted", "docker", remaining, ..] => {
+            let remaining = format!("{remaining};w=21600");
+            text(
+                200,
+                &[
+                    ("ratelimit-limit", "100;w=21600"),
+                    ("ratelimit-remaining", &remaining),
+                ],
+                "budgeted",
+            )
         }
         ["budgeted", ..] => text(200, &[], "budgeted"),
         _ => text(404, &[], "no such path"),
@@ -233,7 +246,10 @@ async fn the_protocols_budget_holds_without_credentials_and_a_table_replaces_it(
     let h = Harness::with(anonymous).await;
     assert_eq!(h.get("/i/budgeted/1").await.status, 200);
     assert_eq!(h.get("/i/budgeted/2").await.status, 200);
-    assert_eq!(h.get("/i/budgeted/3").await.status, 503);
+    let spent = h.get("/i/budgeted/3").await;
+    assert_eq!(spent.status, 503, "{spent:?}");
+    // An hour's wait, told as at most a minute.
+    assert_eq!(retry_after(&spent), 60, "{spent:?}");
     assert_eq!(h.upstream.count("/budgeted/3"), 0);
     assert_eq!(h.get("/i/hello").await.status, 200, "only its requests");
     h.stop().await;
@@ -271,5 +287,40 @@ async fn the_user_agent_carries_the_configured_suffix() {
             " (+mailto:ops@example.org)"
         )
     );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn the_upstreams_fields_decide_in_place_of_the_protocols_budget() {
+    let mut anonymous = Setup::default();
+    anonymous.fetch.headers = BTreeMap::new();
+    anonymous.fetch.rate_limit_hold = HumanDuration(Duration::from_millis(600));
+    let h = Harness::with(anonymous).await;
+    // The fields say 500 are left: past the budget's two an hour, every miss is fetched.
+    for i in 1..=5 {
+        let path = format!("/i/budgeted/docker/500/{i}");
+        let reply = h.get(&path).await;
+        assert_eq!(reply.status, 200, "{path}: {reply:?}");
+    }
+    assert_eq!(h.metric("cachedaddy_upstream_budget_spent_total"), 0);
+    assert_eq!(
+        h.metric_with(
+            "cachedaddy_upstream_rate_limit_remaining",
+            "source=\"headers\""
+        ),
+        500
+    );
+    // Fields that say none is left hold: the answer stands, the next miss is not sent.
+    assert_eq!(h.get("/i/budgeted/docker/0/6").await.status, 200);
+    let held = h.get("/i/budgeted/docker/500/7").await;
+    assert_eq!(held.status, 503, "{held:?}");
+    assert!((1..=60).contains(&retry_after(&held)), "{held:?}");
+    assert_eq!(h.upstream.count("/budgeted/docker/500/7"), 0);
+    // After `rate_limit_hold`, one request asks again, and its fields decide.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    for i in 8..=10 {
+        let path = format!("/i/budgeted/docker/500/{i}");
+        assert_eq!(h.get(&path).await.status, 200, "{path}");
+    }
     h.stop().await;
 }

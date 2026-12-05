@@ -106,9 +106,10 @@ pub(crate) struct UpstreamMetrics {
     /// `cache`, `origin` and `source`: `headers` as its last answer's rate-limit fields said,
     /// `budget` as the cache's request budget for it counts.
     pub(crate) remaining: Gauge<u64>,
-    /// `cachedaddy.upstream.budget_spent`: requests not sent upstream because the cache's
-    /// request budget for the origin was spent, by `cache` and `origin`; each was answered as
-    /// if the origin were held.
+    /// `cachedaddy.upstream.budget_spent`: requests not sent upstream because the request
+    /// budget for the origin was spent (by its figures, or by the upstream's own rate-limit
+    /// fields while they decide), by `cache` and `origin`; each was answered as if the origin
+    /// were held.
     pub(crate) budget_spent: Counter<u64>,
     /// `cachedaddy.held`: requests answered 503 with `Retry-After` because every upstream of
     /// their plan was held and nothing stale could be served.
@@ -395,7 +396,7 @@ impl UpstreamMetrics {
             budget_spent: counter(
                 meter,
                 "cachedaddy.upstream.budget_spent",
-                "Requests not sent upstream because the cache's request budget was spent.",
+                "Requests not sent upstream because the request budget was spent.",
             ),
             held: counter(
                 meter,

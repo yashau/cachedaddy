@@ -4,6 +4,7 @@
 
 use std::time::SystemTime;
 
+use cachedaddy_api::Budget;
 use http::{HeaderValue, header};
 use opentelemetry::KeyValue;
 use tokio::sync::OwnedSemaphorePermit;
@@ -42,9 +43,14 @@ impl Client {
                 until,
             });
         }
-        let slot = self.spend(call, &origin).await?;
+        let (slot, budget) = self.spend(call, &origin).await?;
         let mut answer = self.send(call).await?;
         answer.slot = slot;
+        let fetch = &call.route.fetch;
+        // What the upstream says of its limit is better evidence than the budget's figures.
+        if let (Some(budget), Some(signal)) = (&budget, &answer.rate) {
+            self.budgets.heard(budget, signal, fetch.rate_limit_hold.0);
+        }
         let now = SystemTime::now();
         let asked = answer
             .headers
@@ -63,7 +69,6 @@ impl Client {
                 &[cache, origin, KeyValue::new("source", "headers")],
             );
         }
-        let fetch = &call.route.fetch;
         let Some((hold, cause)) =
             ratelimit::hold(answer.status, asked, answer.rate.as_ref(), now, fetch)
         else {
@@ -115,13 +120,16 @@ impl Client {
 
     /// Takes the request's share of its upstream's request budget, if it has one: the cache's
     /// `fetch.upstreams` budget for it, else, unless the cache's credentials go with it, the
-    /// protocol's. A budget spent past `fetch.budget_wait` is a [`Failure::Held`] until it has
-    /// room again, warned of at most once a minute per cache and origin.
+    /// protocol's. While the upstream's own rate-limit fields, read off a recent answer, still
+    /// speak, they decide in place of its requests per window. A budget spent past
+    /// `fetch.budget_wait` is a [`Failure::Held`] until it has room again, warned of at most
+    /// once a minute per cache and origin. The concurrent slot taken, and the budget, for the
+    /// answer's fields.
     async fn spend(
         &self,
         call: Call<'_>,
         origin: &str,
-    ) -> Result<Option<OwnedSemaphorePermit>, Failure> {
+    ) -> Result<(Option<OwnedSemaphorePermit>, Option<Budget>), Failure> {
         let fetch = &call.route.fetch;
         let budget = match fetch.budget(&call.request.url) {
             Some(configured) => configured.budget(origin),
@@ -133,7 +141,7 @@ impl Client {
             None => call.route.protocol.upstream_budget(call.request),
         };
         let Some(budget) = budget else {
-            return Ok(None);
+            return Ok((None, None));
         };
         let labels = || {
             [
@@ -141,7 +149,11 @@ impl Client {
                 KeyValue::new("origin", origin.to_owned()),
             ]
         };
-        match self.budgets.take(&budget, fetch.budget_wait.0).await {
+        match self
+            .budgets
+            .take(&budget, fetch.budget_wait.0, fetch.rate_limit_hold.0)
+            .await
+        {
             Ok(taken) => {
                 if let Some(left) = taken.left {
                     let [cache, origin] = labels();
@@ -150,7 +162,7 @@ impl Client {
                         &[cache, origin, KeyValue::new("source", "budget")],
                     );
                 }
-                Ok(taken.slot)
+                Ok((taken.slot, Some(budget)))
             }
             Err(wait) => {
                 self.metrics.upstream.budget_spent.add(1, &labels());
@@ -161,11 +173,11 @@ impl Client {
                         scope = %budget.scope,
                         wait = ?wait,
                         suppressed,
-                        "the upstream's request budget is spent; not asking it until it has room: stale copies are served and misses answered 503 until then"
+                        "the upstream's request budget is spent (by the cache's figures, or by the upstream's own rate-limit fields while they speak); not asking it until it has room: stale copies are served and misses answered 503 until then"
                     );
                 }
                 Err(Failure::Held {
-                    message: format!("the cache's request budget for {origin} is spent"),
+                    message: format!("the request budget for {origin} is spent"),
                     until: SystemTime::now() + wait,
                 })
             }

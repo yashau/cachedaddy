@@ -13,6 +13,9 @@ use tokio::time::Instant;
 use super::shared::{BACKOFF, Ledger, MAX_BATCH, TIMEOUT};
 use super::{Budgets, Window};
 
+/// The `rate_limit_hold` the budgets are taken with: no fields are heard here, so it is unused.
+const PROBE: Duration = Duration::from_mins(1);
+
 /// A store the replicas share: each budget a [`Window`] by the store's one clock.
 struct Store {
     start: Instant,
@@ -100,7 +103,11 @@ async fn two_replicas_share_one_budget() {
     let hourly = per(1280, Duration::from_hours(1));
     let mut sent = [0_u32; 2];
     for i in 0..3000 {
-        if replicas[i % 2].take(&hourly, Duration::ZERO).await.is_ok() {
+        if replicas[i % 2]
+            .take(&hourly, Duration::ZERO, PROBE)
+            .await
+            .is_ok()
+        {
             sent[i % 2] += 1;
         }
     }
@@ -112,7 +119,7 @@ async fn two_replicas_share_one_budget() {
     assert!(store.calls() < 1280 / 4, "{} calls", store.calls());
     // Spent for the fleet: room again in about an hour, which is not waited for.
     let until = replicas[1]
-        .take(&hourly, Duration::from_secs(2))
+        .take(&hourly, Duration::from_secs(2), PROBE)
         .await
         .unwrap_err();
     assert!(until > Duration::from_mins(59), "{until:?}");
@@ -127,12 +134,15 @@ async fn a_spent_shared_budget_waits_briefly_for_room() {
         Budgets::shared(Arc::clone(&store)),
     );
     let two = per(2, Duration::from_secs(2));
-    let taken = a.take(&two, Duration::ZERO).await.unwrap();
+    let taken = a.take(&two, Duration::ZERO, PROBE).await.unwrap();
     assert_eq!(taken.left, Some(1));
-    assert_eq!(b.take(&two, Duration::ZERO).await.unwrap().left, Some(0));
+    assert_eq!(
+        b.take(&two, Duration::ZERO, PROBE).await.unwrap().left,
+        Some(0)
+    );
     // The third, on either replica, waits until the first two leave the window.
     let started = Instant::now();
-    a.take(&two, Duration::from_secs(3)).await.unwrap();
+    a.take(&two, Duration::from_secs(3), PROBE).await.unwrap();
     let waited = started.elapsed();
     assert!(
         waited >= Duration::from_secs(2) && waited < Duration::from_millis(2200),
@@ -150,14 +160,14 @@ async fn a_lease_grows_with_use_and_ends_with_its_slot() {
     let wait = Duration::ZERO;
     let mut calls = Vec::new();
     for _ in 0..8 {
-        budgets.take(&busy, wait).await.unwrap();
+        budgets.take(&busy, wait, PROBE).await.unwrap();
         calls.push(store.calls());
     }
     // Leases of 1, 2 and 4, each asked for once the last ran out.
     assert_eq!(calls, [1, 2, 2, 3, 3, 3, 3, 4]);
     // What is left of a lease is not sent once its slot has ended.
     tokio::time::advance(Duration::from_secs(1)).await;
-    budgets.take(&busy, wait).await.unwrap();
+    budgets.take(&busy, wait, PROBE).await.unwrap();
     assert_eq!(store.calls(), 5);
 }
 
@@ -170,17 +180,21 @@ async fn a_store_that_fails_is_counted_around_and_left_alone() {
     store.failing.store(true, Ordering::SeqCst);
     // Counted in this replica alone: two, then spent.
     assert_eq!(
-        budgets.take(&two, Duration::ZERO).await.unwrap().left,
+        budgets
+            .take(&two, Duration::ZERO, PROBE)
+            .await
+            .unwrap()
+            .left,
         Some(1)
     );
-    budgets.take(&two, Duration::ZERO).await.unwrap();
-    assert!(budgets.take(&two, Duration::ZERO).await.is_err());
+    budgets.take(&two, Duration::ZERO, PROBE).await.unwrap();
+    assert!(budgets.take(&two, Duration::ZERO, PROBE).await.is_err());
     // The store is not asked again until the back-off has passed.
     assert_eq!(store.calls(), 1);
     tokio::time::advance(BACKOFF).await;
     store.failing.store(false, Ordering::SeqCst);
     // It grants again, and the replica's own count still holds.
-    assert!(budgets.take(&two, Duration::ZERO).await.is_err());
+    assert!(budgets.take(&two, Duration::ZERO, PROBE).await.is_err());
     assert_eq!(store.calls(), 2);
 
     // A store that does not answer in time fails the same way.
@@ -188,7 +202,7 @@ async fn a_store_that_fails_is_counted_around_and_left_alone() {
     let other = per(5, Duration::from_hours(1));
     let started = Instant::now();
     tokio::time::advance(BACKOFF).await;
-    budgets.take(&other, Duration::ZERO).await.unwrap();
+    budgets.take(&other, Duration::ZERO, PROBE).await.unwrap();
     assert_eq!(started.elapsed(), BACKOFF + TIMEOUT);
 }
 
@@ -198,8 +212,8 @@ async fn a_store_that_does_not_share_is_asked_once() {
     let store = Store::new(true);
     let budgets = Budgets::shared(Arc::clone(&store));
     let two = per(2, Duration::from_hours(1));
-    budgets.take(&two, Duration::ZERO).await.unwrap();
-    budgets.take(&two, Duration::ZERO).await.unwrap();
-    assert!(budgets.take(&two, Duration::ZERO).await.is_err());
+    budgets.take(&two, Duration::ZERO, PROBE).await.unwrap();
+    budgets.take(&two, Duration::ZERO, PROBE).await.unwrap();
+    assert!(budgets.take(&two, Duration::ZERO, PROBE).await.is_err());
     assert_eq!(store.calls(), 1);
 }
