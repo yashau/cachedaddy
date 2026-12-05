@@ -981,3 +981,4 @@ fn the_github_api_spends_its_anonymous_hourly_limit() {
 }
 
 mod julia;
+mod playwright;
