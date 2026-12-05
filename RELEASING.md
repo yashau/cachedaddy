@@ -39,8 +39,10 @@ The workflow refuses a tag before building anything unless all of these hold:
      with `cargo auditable` on Ubuntu 22.04 (so glibc 2.35 or newer), on each architecture's own
      runner, and checks each binary's version and its embedded dependency list
      (`scripts/verify-auditable.sh`, `cargo audit bin`);
-   - `image` builds and pushes the container image (image.yml), tagged `2026.12.0`, `2026.12`,
-     `latest` and `sha-<commit>`, with its attestations;
+   - `image` builds the container image for both platforms (image.yml), checks each platform's
+     binary inside the image (its embedded dependency list, and that `cachedaddy --version`
+     says `cachedaddy <version>`; arm64 under QEMU), then pushes it, tagged `2026.12.0`,
+     `2026.12`, `latest` and `sha-<commit>`, with its attestations;
    - `package` writes `SHA256SUMS` and an SPDX SBOM (`cachedaddy-<version>.spdx.json`);
    - `publish` attests the archives (SLSA build provenance and the SBOM) and creates a **draft**
      release `cachedaddy <version>` holding the archives, `SHA256SUMS` and the SBOM. Its notes

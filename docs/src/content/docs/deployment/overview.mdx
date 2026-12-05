@@ -67,7 +67,10 @@ artifact attestations.
   filesystems and runs `cargo audit bin` on each binary, as the release workflow does on the
   release binaries (`scripts/verify-auditable.sh`); it fails unless the output has the line
   `Found 'cargo auditable' data in … (N dependencies)` with N of at least 100, and fails on any
-  known vulnerability or warning (unmaintained, unsound, yanked).
+  known vulnerability or warning (unmaintained, unsound, yanked). It also runs each platform's
+  binary inside that platform's image filesystem (the arm64 one under QEMU user-mode emulation)
+  and fails unless `cachedaddy --version` prints exactly `cachedaddy <version>` for a release, or
+  `cachedaddy 0.0.0-dev` for any other build, so no tag moves to an image with the wrong version.
   Matching that exact line matters: on a binary without the section, `cargo audit bin` guesses about
   100 crates from panic messages, warns that the report is incomplete and exits 0, which looks like
   a clean result. Ignores live in `.cargo/audit.toml`, each with why, what pulls the crate in, what
