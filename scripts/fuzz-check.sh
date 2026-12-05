@@ -7,7 +7,7 @@
 #      (`-runs=0`). An input that crashes now is a regression.
 #   2. Fuzz: the targets named run for a short while each, two at a time as `fuzz:all` does: 60 s
 #      each, or less when there are many, within a budget of 600 target-seconds and never under
-#      10 s (all 34 targets get 17 s each, about five minutes). New inputs go into fuzz/corpus,
+#      10 s (all 36 targets get 16 s each, about five minutes). New inputs go into fuzz/corpus,
 #      which CI throws away; growing the committed corpus is a long run by hand.
 #
 #   scripts/fuzz-check.sh all|<target>...

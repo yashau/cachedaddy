@@ -26,6 +26,7 @@ cachedaddy-api.workspace = true
 cachedaddy-core.workspace = true
 cachedaddy-jwt.workspace = true
 cachedaddy-proto-actions.workspace = true
+cachedaddy-proto-apk.workspace = true
 cachedaddy-proto-apt.workspace = true
 cachedaddy-proto-arch.workspace = true
 cachedaddy-proto-chef.workspace = true
@@ -49,6 +50,7 @@ cachedaddy-proto-npm.workspace = true
 cachedaddy-proto-oci.workspace = true
 cachedaddy-proto-pub.workspace = true
 cachedaddy-proto-pypi.workspace = true
+cachedaddy-proto-rpm.workspace = true
 cachedaddy-proto-rubygems.workspace = true
 cachedaddy-proto-swift.workspace = true
 cachedaddy-proto-terraform.workspace = true
@@ -113,6 +115,13 @@ bench = false
 [[bin]]
 name = "proto_actions"
 path = "fuzz_targets/proto_actions.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proto_apk"
+path = "fuzz_targets/proto_apk.rs"
 test = false
 doc = false
 bench = false
@@ -288,6 +297,13 @@ bench = false
 [[bin]]
 name = "proto_pypi"
 path = "fuzz_targets/proto_pypi.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proto_rpm"
+path = "fuzz_targets/proto_rpm.rs"
 test = false
 doc = false
 bench = false

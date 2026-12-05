@@ -9,8 +9,8 @@ name: Fuzz
 # gives the command that commits it. A maintainer commits it now and then (AGENTS.md, "Fuzzing").
 #
 # By hand only, to grow the corpus or to fuzz a branch for longer:
-# `gh workflow run fuzz.yml --ref <branch> -f seconds=120` (34 targets, two at a time: about
-# 17 minutes at 60 s each, plus the build). The checks on changes are in ci.yml's `fuzz` job,
+# `gh workflow run fuzz.yml --ref <branch> -f seconds=120` (36 targets, two at a time: about
+# 18 minutes at 60 s each, plus the build). The checks on changes are in ci.yml's `fuzz` job,
 # which replays every target's committed corpus and fuzzes the targets the change reaches
 # briefly, on pull requests and pushes to main; nothing runs on a schedule. Longer runs are done
 # on test machines (AGENTS.md, "Fuzzing"). Whoever starts a run reads its result.
