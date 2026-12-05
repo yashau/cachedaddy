@@ -197,12 +197,12 @@ repository for that, and let cachedaddy sit in front of the public upstreams.
 ## 📦 Supported ecosystems
 
 Every ecosystem is a protocol plugin, and a deployment runs any number of caches of each type
-(two npm registries, five PyPI indexes, a dozen HTTP upstreams). 26 of them are built, in four
+(two npm registries, five PyPI indexes, a dozen HTTP upstreams). 27 of them are built, in four
 groups:
 
 | Group | Ecosystems |
 |---|---|
-| 🧑‍💻 Language registries | npm · PyPI · Maven · Go · crates · Composer · RubyGems · Hex · NuGet · Conda · pub · Swift · CRAN |
+| 🧑‍💻 Language registries | npm · PyPI · Maven · Go · crates · Composer · RubyGems · Hex · NuGet · Conda · pub · Swift · CRAN · CPAN |
 | 🐧 OS packages | apt · RPM · apk · Homebrew |
 | 🏗️ Containers and infra | OCI · Helm · Terraform/OpenTofu |
 | 🧰 CI and tooling | GitHub Actions cache · git and Git LFS · Hugging Face Hub · Sigstore TUF · Go vulnerability database · Generic HTTP |
@@ -210,7 +210,7 @@ groups:
 Expand a group for what is cached and the one client setting that points at it.
 
 <details>
-<summary><b>🧑‍💻 Language registries</b> (13 ecosystems)</summary>
+<summary><b>🧑‍💻 Language registries</b> (14 ecosystems)</summary>
 
 | Ecosystem | What's cached | Point the client at it |
 |---|---|---|
@@ -227,6 +227,7 @@ Expand a group for what is cached and the one client setting that points at it.
 | **pub** (Dart, Flutter) | archives (kept, sha256-verified against the listing), package listings with every `archive_url` pointing at the cache, and advisories (10 min); pub.dev | `export PUB_HOSTED_URL=https://cache.example.org/pub` |
 | **Swift packages** | source archives (kept, sha256-verified against their release metadata) and manifests (kept), release lists and `/identifiers` (10 min), release metadata (1 h); any SE-0292 registry, links pointed at the cache | `swift package-registry set --global https://cache.example.org/swift` |
 | **CRAN** (R) | source packages (kept; one moved to `Archive/` since its index was read is fetched from there), binaries (1 day), `PACKAGES` indexes (5 min); CRAN, Bioconductor | `options(repos = c(CRAN = "https://cache.example.org/cran"))` in `Rprofile.site` |
+| **CPAN** (Perl) | distributions (kept, sha256-verified against their author's `CHECKSUMS`), `02packages.details.txt.gz` and the other indexes, `CHECKSUMS` (5 min); CPAN or a private tree in its layout | `cpanm --from https://cache.example.org/cpan`, or `cpm install --resolver 02packages,https://cache.example.org/cpan` |
 
 </details>
 
@@ -277,11 +278,11 @@ Not built yet, so not in the count above. The same plugin shape applies to each:
 feature and one registry line.
 
 <details>
-<summary><b>🔮 7 more ecosystems on the roadmap</b></summary>
+<summary><b>🔮 6 more ecosystems on the roadmap</b></summary>
 
 | Group | Planned |
 |---|---|
-| 🧑‍💻 Language registries | Julia · CPAN · Conan |
+| 🧑‍💻 Language registries | Julia · Conan |
 | 🐧 OS packages | pacman · FreeBSD pkg |
 | 🏗️ Containers and infra | Ansible Galaxy · Chef Supermarket |
 
@@ -391,6 +392,7 @@ tested with real clients; each example is a complete, `check-config`-tested conf
 | dart pub, flutter pub | [docs: pub](docs/src/content/docs/ecosystems/pub.mdx) | [pub.toml](docs/examples/pub.toml) |
 | Bundler, RubyGems | [docs: RubyGems](docs/src/content/docs/ecosystems/rubygems.mdx) | [rubygems.toml](docs/examples/rubygems.toml) |
 | Mix, rebar3 | [docs: Hex](docs/src/content/docs/ecosystems/hex.mdx) | [hex.toml](docs/examples/hex.toml) |
+| cpanm, cpm | [docs: CPAN](docs/src/content/docs/ecosystems/cpan.mdx) | [cpan.toml](docs/examples/cpan.toml) |
 | R (install.packages, renv, pak) | [docs: CRAN](docs/src/content/docs/ecosystems/cran.mdx) | [cran.toml](docs/examples/cran.toml) |
 | SwiftPM | [docs: Swift package registry](docs/src/content/docs/ecosystems/swift.mdx) | [swift.toml](docs/examples/swift.toml) |
 | git, Git LFS | [docs: git](docs/src/content/docs/ecosystems/git.mdx) | [git.toml](docs/examples/git.toml) |
@@ -545,7 +547,7 @@ default build has them all), and configuration builds any number of instances of
 
 | Plugin kind | In the box |
 |---|---|
-| Protocols | oci, apt, rpm, apk, cran, npm, pypi, maven, go, crates, composer, conda, pub, rubygems, hex, swift, git, actions, tuf, helm, terraform, huggingface, http |
+| Protocols | oci, apt, rpm, apk, cran, cpan, npm, pypi, maven, go, crates, composer, conda, pub, rubygems, hex, swift, git, actions, tuf, helm, terraform, huggingface, http |
 | Blob stores | fs, s3 |
 | Metadata stores | redb, postgres |
 | Coordination | in-process, postgres |

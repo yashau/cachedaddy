@@ -1,0 +1,37 @@
+GET /cpan/authors/id/E/EX/EXAMPLE/Foo-Bar-1.0.tar.gz
+--
+
+--
+
+0&&<<''; # this PGP-signed message is also valid perl
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+# CHECKSUMS file written for a test
+$cksum = {
+  'Foo-Bar-1.0.meta' => {
+    'cpan_path' => 'E/EX/EXAMPLE',
+    'mtime' => '2026-01-01',
+    'sha256' => 'abababababababababababababababababababababababababababababababab',
+    'size' => 512
+  },
+  'Foo-Bar-1.0.tar.gz' => {
+    'cpan_path' => 'E/EX/EXAMPLE',
+    'md5' => 'cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd',
+    'mtime' => '2026-01-01',
+    'sha256' => 'efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef',
+    'sha256-ungz' => '0101010101010101010101010101010101010101010101010101010101010101',
+    'size' => 4096
+  },
+  'It\'s-1.0.tar.gz' => {
+    'sha256' => '2323232323232323232323232323232323232323232323232323232323232323',
+  },
+  'sub' => {
+    'isdir' => 1
+  }
+};
+__END__
+-----BEGIN PGP SIGNATURE-----
+
+iQIzBAEBCgAdFiEE
+-----END PGP SIGNATURE-----

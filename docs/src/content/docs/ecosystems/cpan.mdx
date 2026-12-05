@@ -1,0 +1,96 @@
+---
+title: "CPAN"
+description: "A mirror by path of CPAN trees for cpanm and cpm, each distribution verified against its author's CHECKSUMS."
+sidebar:
+  order: 26
+---
+
+`cachedaddy-proto-cpan`, `type = "cpan"`: a mirror by path of any number of trees in CPAN's
+layout (CPAN itself, or a private one a DarkPAN tool writes), each under its own path below the
+cache, with its own upstream mirrors, for cpanm, cpm and every client that reads a CPAN mirror. A
+tree is the directory holding `modules/` and `authors/`: CPAN's is `https://www.cpan.org`. It
+shares with apt the repository paths, upstream lists, the path's one spelling and proxy-mode
+matching (crate `cachedaddy-mirror`; see *apt*). Pure configuration, classification and the
+reading of `CHECKSUMS`; the core does verification, revalidation, stale on failure, coalescing
+and negative caching.
+[examples/cpan.toml](https://github.com/yashau/cachedaddy/blob/main/docs/examples/cpan.toml) is a complete configuration, checked by `check-config` in
+the tests.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `index_ttl` | `5m` | how long the indexes, each author directory's `CHECKSUMS` and the documentation files an author may upload again are fresh |
+| `negative_ttl` | `1m` | how long an upstream 404 or 410 is remembered; the core's `fetch.negative_ttl` overrides it |
+| `[[cache.repository]]` | at least one | a tree: |
+| &nbsp;&nbsp;`path` | required | where it is served below the cache: `/cpan`, or `/`; segments of letters, digits and `-._~+` |
+| &nbsp;&nbsp;`upstream` | required | the tree's root, `http` or `https`, no query, fragment or credentials; or a list of mirrors, tried in order on a connect error, a timeout or a 5xx |
+| &nbsp;&nbsp;`index_ttl` | the cache's | this tree's |
+
+**Requests** are read as apt's (*apt*, Requests): GET and HEAD only (a write is 405), the path in
+one spelling, the longest repository `path` wins, a directory is 404, the query is dropped.
+
+| Path below the tree | Class |
+|---|---|
+| `modules/<file>` (`02packages.details.txt.gz`, `03modlist.data.gz`, `06perms.txt.gz`...) and `authors/<file>` (`01mailrc.txt.gz`...) | mutable, `index_ttl` |
+| `authors/id/<A>/<AB>/<AUTHOR>/…/CHECKSUMS` | mutable, `index_ttl` |
+| a documentation file below `authors/id/` an author may upload again: a name ending in `readme`, `.html`, `.txt`, `.xml`, `.yml`, `.json`, `.pdf`, `.rdf` or `.pod`, optionally `.gz` or `.bz2`, in any case | mutable, `index_ttl` |
+| any other file below `authors/id/` (a distribution's archive, its `.meta`) | immutable, verified against its directory's `CHECKSUMS` |
+| anything else (directory listings, `src/`, `ports/`, a file right below `authors/id/`) | 404, never asked upstream |
+
+The key is the tree's `path` plus the path below it; each upstream gets its base plus the path
+below. The stats group is the tree (`cpan`), and for a distribution's file the distribution's
+name (`cpan/App-cpanminus`), split from the version at the last `-` followed by a digit or by `v`
+and a digit. No document is rewritten or synthesised: every index is served as upstream wrote it.
+
+**Immutability.** PAUSE, which writes CPAN, never accepts a file under a name it has had before,
+even one since deleted, except documentation files (the names in the table above). So a
+distribution is kept until evicted, and a documentation file is revalidated like an index.
+
+**Verification.** Every author directory holds a `CHECKSUMS` file, which PAUSE rewrites when the
+directory changes: a Perl hash literal, inside an OpenPGP clear-signed message, naming for each
+file in the directory its `size`, `md5` and `sha256` (and, for a compressed archive, the digests
+of its uncompressed form, `sha256-ungz`). When the cache fetches a distribution's file it reads
+the `CHECKSUMS` beside it, through itself as a client's request for it would be (from storage
+when fresh, else fetched or revalidated, and kept as an entry clients read too), and the file's
+bytes must match the `sha256` it names, or nothing is stored and the client gets an aborted body.
+A directory without `CHECKSUMS` (a 404, as in many private trees), a `CHECKSUMS` that does not
+name the file yet (one read in the minutes before an upload reached it), or one the cache cannot
+read leaves the file unverified, as it would be without the cache. The cache reads only the
+subset of Perl PAUSE writes (single-quoted strings, bare numbers, `=>`, `,` and braces); it does
+not check the OpenPGP signature: a client that wants that checks it itself (`cpanm --verify`
+reads the same `CHECKSUMS` through the cache, and the `SIGNATURE` inside a distribution that has
+one).
+
+**Consistency.** A client reads `02packages.details.txt.gz`, then fetches each distribution by the
+path the index names below `authors/id/`. Distributions are immutable, so any index a client
+holds finds its files while the tree keeps them; a distribution its author has since deleted
+stays served from the cache. When every upstream fails, the last good indexes and `CHECKSUMS` are
+served (stale on failure), with the distributions they name that are cached.
+
+**Clients**, with only the mirror URL changed (the cache at `cache.example.org`, CPAN under
+`/cpan`):
+
+| Client | Setting |
+|---|---|
+| cpanm | `cpanm --from https://cache.example.org/cpan <modules>`: the cache is the only mirror (`--mirror` with `--mirror-only`), so cpanm asks it for `modules/02packages.details.txt.gz` (with `If-Modified-Since` once it has a copy) instead of the metadata database |
+| cpanm, for every run | `PERL_CPANM_OPT="--from https://cache.example.org/cpan"` |
+| cpanm, verified | `--verify` as well: cpanm reads the `CHECKSUMS` beside each distribution through the cache and checks the archive against it (needs Module::Signature and `cpansign`) |
+| cpm | `cpm install --resolver 02packages,https://cache.example.org/cpan <modules>`: the index from the cache, and each distribution from it too |
+| a private tree | its own `[[cache.repository]]` (`/darkpan`), and the client's mirror URL below it |
+
+**Choices.** `index_ttl` defaults to five minutes, CPAN's own `Cache-Control: max-age=300` on its
+indexes and `CHECKSUMS`: a burst of installs asks upstream once, and a release reaches clients
+five minutes late at most. The cache serves the layout clients read and nothing else, so it is not
+a full mirror for `rsync` or a browser.
+
+**Checked** on 2026-12-05: PAUSE's *About* page ("you will never be able to upload a file with
+identical name again"; documentation files, matched by
+`(readme|\.html|\.txt|\.[xy]ml|\.json|\.[pr]df|\.pod)(\.gz|\.bz2)?$` case insensitively, may be
+uploaded again); `www.cpan.org`'s answers (an author directory's `CHECKSUMS`, written by
+`CPAN::Checksums` 2.14, its keys as above; `ETag`, `Last-Modified` and
+`Cache-Control: public, max-age=300` on it); cpanm 1.7048's source (`--from` sets the mirror and
+`--mirror-only`; the index is `<mirror>/modules/02packages.details.txt.gz`, fetched with its
+`mirror` method; each distribution is `<mirror>/authors/id/<path from the index>`; `--verify`
+fetches the `CHECKSUMS` beside the archive and compares its `sha256`); cpm 1.1.7's source (the
+`02packages` resolver reads `<mirror>/modules/02packages.details.txt.gz` and fetches
+`<mirror>/authors/id/<path>`); and real runs of both through the cache on Ubuntu 26.04 (perl
+5.40.1, cpanm from the distribution, cpm installed through the cache).
