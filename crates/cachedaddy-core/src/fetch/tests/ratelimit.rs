@@ -324,3 +324,24 @@ async fn the_upstreams_fields_decide_in_place_of_the_protocols_budget() {
     }
     h.stop().await;
 }
+
+#[tokio::test]
+async fn a_configured_budget_is_a_ceiling_the_upstreams_fields_never_lift() {
+    let h = Harness::with(budgeted(BudgetSettings {
+        requests: Some(2),
+        window: Some(HumanDuration(Duration::from_hours(1))),
+        concurrent: None,
+    }))
+    .await;
+    // The fields say 500 are left, but the operator chose two an hour.
+    for i in 1..=2 {
+        let path = format!("/i/budgeted/docker/500/{i}");
+        assert_eq!(h.get(&path).await.status, 200, "{path}");
+    }
+    let spent = h.get("/i/budgeted/docker/500/3").await;
+    assert_eq!(spent.status, 503, "{spent:?}");
+    assert!((1..=60).contains(&retry_after(&spent)), "{spent:?}");
+    assert_eq!(h.upstream.count("/budgeted/docker/500/3"), 0);
+    assert_eq!(h.metric("cachedaddy_upstream_budget_spent_total"), 1);
+    h.stop().await;
+}

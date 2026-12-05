@@ -1,10 +1,11 @@
 //! What an upstream's own rate-limit fields last said of a budgeted upstream, and the verdict
 //! they give in place of the static budget's (the docs, *Request budgets*).
 //!
-//! A budget's figures are what an upstream publishes for an anonymous address; the upstream's
-//! fields say what it allows this one (an authenticated or allow-listed address, a paid plan),
-//! so while a reading is fresh it decides alone, in both directions: requests go while it says
-//! some are left, and none go while it says none are. A reading is fresh until its reset, or
+//! A built-in budget's figures are what an upstream publishes for an anonymous address; the
+//! upstream's fields say what it allows this one (an authenticated or allow-listed address, a
+//! paid plan), so while a reading is fresh it decides in that budget's place, in both
+//! directions: requests go while it says some are left, and none go while it says none are. A
+//! configured budget is a ceiling: there a reading only holds, the budget deciding too. A reading is fresh until its reset, or
 //! for its window when it names no reset (Docker Hub); one that names neither is not kept.
 //! Each request sent counts the reading down, so requests sent before the next answer arrives
 //! never exceed what it allowed; each answer replaces it. Once it is spent, one request goes

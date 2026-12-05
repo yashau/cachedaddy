@@ -9,6 +9,7 @@ use http::{HeaderValue, header};
 use opentelemetry::KeyValue;
 use tokio::sync::OwnedSemaphorePermit;
 
+use super::budget::Figures;
 use super::ratelimit::{self, Cause};
 use super::{Answer, Call, Client, Failure};
 use crate::fetch::hold;
@@ -121,7 +122,8 @@ impl Client {
     /// Takes the request's share of its upstream's request budget, if it has one: the cache's
     /// `fetch.upstreams` budget for it, else, unless the cache's credentials go with it, the
     /// protocol's. While the upstream's own rate-limit fields, read off a recent answer, still
-    /// speak, they decide in place of its requests per window. A budget spent past
+    /// speak, they decide in place of the protocol's requests per window, and only hold the
+    /// cache's own, a ceiling the operator chose ([`Figures`]). A budget spent past
     /// `fetch.budget_wait` is a [`Failure::Held`] until it has room again, warned of at most
     /// once a minute per cache and origin. The concurrent slot taken, and the budget, for the
     /// answer's fields.
@@ -132,15 +134,21 @@ impl Client {
     ) -> Result<(Option<OwnedSemaphorePermit>, Option<Budget>), Failure> {
         let fetch = &call.route.fetch;
         let budget = match fetch.budget(&call.request.url) {
-            Some(configured) => configured.budget(origin),
+            Some(configured) => configured
+                .budget(origin)
+                .map(|budget| (budget, Figures::Configured)),
             None if !fetch.headers.is_empty()
                 && call.route.protocol.upstream_credentials(call.request) =>
             {
                 None
             }
-            None => call.route.protocol.upstream_budget(call.request),
+            None => call
+                .route
+                .protocol
+                .upstream_budget(call.request)
+                .map(|budget| (budget, Figures::BuiltIn)),
         };
-        let Some(budget) = budget else {
+        let Some((budget, figures)) = budget else {
             return Ok((None, None));
         };
         let labels = || {
@@ -151,7 +159,12 @@ impl Client {
         };
         match self
             .budgets
-            .take(&budget, fetch.budget_wait.0, fetch.rate_limit_hold.0)
+            .take(
+                &budget,
+                figures,
+                fetch.budget_wait.0,
+                fetch.rate_limit_hold.0,
+            )
             .await
         {
             Ok(taken) => {
