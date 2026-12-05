@@ -13,8 +13,8 @@ sidebar:
 | `cachedaddy-bench` | the instruction-count benchmarks of the hit and write paths ([*Testing*](/development/testing)) |
 | `cachedaddy-core` | listeners, router, request pipeline, admin endpoints, metrics, the fetcher (coalescer, upstream client, spool, freshness, hot index, memory budget, touches), the pins, the evictor with the built-in policies, the orphan sweep and startup reconciliation, the in-process coordinator, the stats history, and the `Certificates` resolvers listeners take |
 | `cachedaddy-acme` | ACME: the manager (one task per certificate), orders, the DNS lookups around a challenge, its state in the metadata store; in every build, beside the core |
-| `cachedaddy-proto-{http,oci,apt,rpm,apk,cran,cpan,npm,pypi,maven,go,crates,composer,rubygems,swift,git,actions,tuf,helm,nuget,terraform}` | protocol plugins, one per ecosystem |
-| `cachedaddy-mirror` | what the mirror-by-path protocols (apt, rpm, apk, cran, cpan) share: repository paths, upstream lists, path allowlists, request paths, proxy-mode matching |
+| `cachedaddy-proto-{http,oci,apt,rpm,apk,cran,cpan,galaxy,npm,pypi,maven,go,crates,composer,rubygems,swift,git,actions,tuf,helm,nuget,terraform}` | protocol plugins, one per ecosystem |
+| `cachedaddy-mirror` | what the mirror-by-path protocols (apt, rpm, apk, cran, cpan, galaxy) share: repository paths, upstream lists, path allowlists, request paths, proxy-mode matching |
 | `cachedaddy-blob-{fs,s3}` | blob stores |
 | `cachedaddy-meta-{redb,pg}` | metadata stores |
 | `cachedaddy-coord-pg` | PostgreSQL leases |

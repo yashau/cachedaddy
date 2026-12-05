@@ -16,6 +16,7 @@
     feature = "proto-cpan",
     feature = "proto-crates",
     feature = "proto-cran",
+    feature = "proto-galaxy",
     feature = "proto-git",
     feature = "proto-go",
     feature = "proto-helm",
@@ -147,6 +148,16 @@ path_prefix = "/cran"
 [[cache.repository]]
 path = "/"
 upstream = "https://cloud.r-project.org"
+
+[[cache]]
+name = "galaxy"
+type = "galaxy"
+hosts = ["cache.example.org"]
+path_prefix = "/galaxy"
+
+[[cache.repository]]
+path = "/"
+upstream = "https://galaxy.ansible.com"
 
 [[cache]]
 name = "terraform"

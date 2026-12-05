@@ -32,6 +32,7 @@ cachedaddy-proto-conda.workspace = true
 cachedaddy-proto-cpan.workspace = true
 cachedaddy-proto-crates.workspace = true
 cachedaddy-proto-cran.workspace = true
+cachedaddy-proto-galaxy.workspace = true
 cachedaddy-proto-git.workspace = true
 cachedaddy-proto-go.workspace = true
 cachedaddy-proto-helm.workspace = true
@@ -150,6 +151,13 @@ bench = false
 [[bin]]
 name = "proto_cran"
 path = "fuzz_targets/proto_cran.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proto_galaxy"
+path = "fuzz_targets/proto_galaxy.rs"
 test = false
 doc = false
 bench = false

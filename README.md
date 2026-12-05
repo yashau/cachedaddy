@@ -197,14 +197,14 @@ repository for that, and let cachedaddy sit in front of the public upstreams.
 ## 📦 Supported ecosystems
 
 Every ecosystem is a protocol plugin, and a deployment runs any number of caches of each type
-(two npm registries, five PyPI indexes, a dozen HTTP upstreams). 27 of them are built, in four
+(two npm registries, five PyPI indexes, a dozen HTTP upstreams). 28 of them are built, in four
 groups:
 
 | Group | Ecosystems |
 |---|---|
 | 🧑‍💻 Language registries | npm · PyPI · Maven · Go · crates · Composer · RubyGems · Hex · NuGet · Conda · pub · Swift · CRAN · CPAN |
 | 🐧 OS packages | apt · RPM · apk · Homebrew |
-| 🏗️ Containers and infra | OCI · Helm · Terraform/OpenTofu |
+| 🏗️ Containers and infra | OCI · Helm · Terraform/OpenTofu · Ansible Galaxy |
 | 🧰 CI and tooling | GitHub Actions cache · git and Git LFS · Hugging Face Hub · Sigstore TUF · Go vulnerability database · Generic HTTP |
 
 Expand a group for what is cached and the one client setting that points at it.
@@ -244,12 +244,13 @@ Expand a group for what is cached and the one client setting that points at it.
 </details>
 
 <details>
-<summary><b>🏗️ Containers and infra</b> (3 ecosystems)</summary>
+<summary><b>🏗️ Containers and infra</b> (4 ecosystems)</summary>
 
 | Ecosystem | What's cached | Point the client at it |
 |---|---|---|
 | **OCI registries** | blobs and manifests by digest (kept), tags and tag lists (10 min), digests preserved | dockerd `"registry-mirrors"` (Docker Hub), containerd `hosts.toml`, or `registry.cache.example.org/docker.io/library/alpine:3.20` |
 | **Helm chart repositories** | charts and `.prov` files (kept, verified against the index's digest), `index.yaml` (10 min), one cache per repository | `helm repo add jetstack https://cache.example.org/helm/jetstack` |
+| **Ansible Galaxy** | collection artefacts (kept, sha256-verified against their version's document) and version documents (kept), the API root, collections and version lists (5 min), links pointed at the cache; galaxy.ansible.com or a private Galaxy NG; collections only, not roles | `ansible-galaxy collection install --server https://cache.example.org/galaxy/ community.general`, or `server` in `ansible.cfg`'s `[galaxy]` section |
 | **Terraform/OpenTofu** | provider packages (kept, sha256-verified) through the provider network mirror protocol, module archives (kept); version listings (10 min), a version's documents and module locations (24 h); registry.terraform.io, registry.opentofu.org and any registry configured; HTTPS only | `network_mirror { url = "https://cache.example.org/terraform/providers/" }` in `provider_installation` (`~/.terraformrc`, `~/.tofurc`); a `host` block's `modules.v1` for modules |
 
 </details>
@@ -278,13 +279,13 @@ Not built yet, so not in the count above. The same plugin shape applies to each:
 feature and one registry line.
 
 <details>
-<summary><b>🔮 6 more ecosystems on the roadmap</b></summary>
+<summary><b>🔮 5 more ecosystems on the roadmap</b></summary>
 
 | Group | Planned |
 |---|---|
 | 🧑‍💻 Language registries | Julia · Conan |
 | 🐧 OS packages | pacman · FreeBSD pkg |
-| 🏗️ Containers and infra | Ansible Galaxy · Chef Supermarket |
+| 🏗️ Containers and infra | Chef Supermarket |
 
 > [!NOTE]
 > Anything else with a plain HTTP upstream can be cached today with Generic HTTP.
@@ -398,6 +399,7 @@ tested with real clients; each example is a complete, `check-config`-tested conf
 | git, Git LFS | [docs: git](docs/src/content/docs/ecosystems/git.mdx) | [git.toml](docs/examples/git.toml) |
 | GitHub Actions | [docs: GitHub Actions cache](docs/src/content/docs/actions-cache/overview.mdx) | [actions.toml](docs/examples/actions.toml) |
 | helm (HTTP repositories) | [docs: Helm chart repositories](docs/src/content/docs/ecosystems/helm.mdx) | [helm.toml](docs/examples/helm.toml) |
+| ansible-galaxy (collections) | [docs: Ansible Galaxy](docs/src/content/docs/ecosystems/galaxy.mdx) | [galaxy.toml](docs/examples/galaxy.toml) |
 | terraform, tofu | [docs: Terraform and OpenTofu](docs/src/content/docs/ecosystems/terraform.mdx) | [terraform.toml](docs/examples/terraform.toml) |
 | huggingface_hub, hf, transformers | [docs: Hugging Face Hub](docs/src/content/docs/ecosystems/huggingface.mdx) | [huggingface.toml](docs/examples/huggingface.toml) |
 | cosign, sigstore | [docs: TUF repositories](docs/src/content/docs/ecosystems/tuf.mdx) | [tuf.toml](docs/examples/tuf.toml) |
@@ -547,7 +549,7 @@ default build has them all), and configuration builds any number of instances of
 
 | Plugin kind | In the box |
 |---|---|
-| Protocols | oci, apt, rpm, apk, cran, cpan, npm, pypi, maven, go, crates, composer, conda, pub, rubygems, hex, swift, git, actions, tuf, helm, terraform, huggingface, http |
+| Protocols | oci, apt, rpm, apk, cran, cpan, galaxy, npm, pypi, maven, go, crates, composer, conda, pub, rubygems, hex, swift, git, actions, tuf, helm, terraform, huggingface, http |
 | Blob stores | fs, s3 |
 | Metadata stores | redb, postgres |
 | Coordination | in-process, postgres |
