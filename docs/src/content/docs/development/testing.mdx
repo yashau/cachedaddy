@@ -64,11 +64,16 @@ sidebar:
   never more than a plain `*-remaining` field sent, a hold lasts at most `max_hold` and is never
   zero, and an answer whose fields leave requests is held only for its status. Allocations over 512 MiB at once, or 2 GiB resident,
   and inputs slower than 10 s are crashes. Seeds (`fuzz/seeds/`) are written for the purpose, in
-  the shape of real documents, so no third-party data is committed. `fuzz.yml` runs every target
-  for 60 s once a week on main, two at a time, from the committed corpus (`fuzz/corpus.tar.zst`,
-  one deterministic archive of inputs derived from the seeds), and minimises the corpus after; a
-  changed corpus is uploaded, and a maintainer commits a new archive now and then (when coverage
-  grows a lot or a crash is found), not weekly. Longer runs happen on the test VMs. The DNS messages of RFC 2136
+  the shape of real documents, so no third-party data is committed. The committed corpus
+  (`fuzz/corpus.tar.zst`, one deterministic archive of inputs derived from the seeds) is CI's
+  regression set: `ci.yml`'s `fuzz` job, on every pull request and push to main that can reach a
+  target, replays every target over it, adding no input, then fuzzes the targets the change
+  reaches for 60 s each, two at a time (less each when there are many: within 600
+  target-seconds, at least 10 s; all of them get about five minutes). The corpus grows only by
+  hand: a long run on a test machine, or `fuzz.yml` (`gh workflow run fuzz.yml --ref <branch> -f
+  seconds=<n>`), which fuzzes every target from it, minimises it after and uploads it when it
+  changed; a maintainer commits a new archive now and then (when coverage grows a lot or a crash
+  is found). The DNS messages of RFC 2136
   answers have no target: they are parsed by hickory-proto, which has fuzz targets of its own,
   and cachedaddy reads only the parsed message's id, response code and signature.
 - **Instruction counts** ([crates/cachedaddy-bench](https://github.com/yashau/cachedaddy/blob/main/crates/cachedaddy-bench/benches/insn.rs),
@@ -138,7 +143,9 @@ sidebar:
   `lint:features`) and `test` (`cargo test`), plus `servers` (`ci:servers`: `test:s3`, then
   `test:pg`, with `test:acme` beside them, each starting its own servers), `miri` (`test:miri`
   in four parallel shards, `proto-a`, `proto-b`, `core` and `bin`, when the change touches library
-  code, the manifests or the toolchain pins) and `insn`. Clippy and
+  code, the manifests or the toolchain pins), `fuzz` (`fuzz:check`, when the change can reach a
+  fuzz target: a protocol crate reaches its own target and the configuration's, core, the plugin
+  API, `fuzz/`, the lockfiles or the pins reach them all) and `insn`. Clippy and
   the tests each keep a build cache of their own, which only main saves; `servers` reads the
   tests' cache. A final job named `ci`, the required check, waits for all of them
   and passes only when each passed or was skipped because the change does not need it. A change
@@ -151,21 +158,11 @@ sidebar:
   toolchain and the runner image's own stable moves with each image. Miri has no schedule: its
   nightly is date-pinned in `mise.toml`, so an unchanged main has nothing new to find, and a new
   nightly arrives only through a pin change, which runs Miri in its pull request. `miri.yml` runs
-  every shard by hand on any branch (`gh workflow run miri.yml --ref <branch>`). GitHub's
-  schedules are best effort (a daily one, first due 2026-11-30, was never created, with nothing
-  wrong in the workflow or the repository), so on a push to main
-  `housekeeping.yml` (not part of the gate, and the only workflow holding `actions: write`)
-  dispatches each scheduled workflow whose last run on main is older than its period plus a
-  margin. **Releases** (`release.yml`, `RELEASING.md`): a CalVer tag `vYYYY.M.N` pushed by the
+  every shard by hand on any branch (`gh workflow run miri.yml --ref <branch>`). No workflow
+  runs on a schedule, so a failure always shows on the pull request or push that caused it, or to
+  whoever started a run by hand. On a push to main `housekeeping.yml` (not part of the gate, and
+  the only workflow holding `actions: write`) deletes superseded caches. **Releases** (`release.yml`, `RELEASING.md`): a CalVer tag `vYYYY.M.N` pushed by the
   owner is checked (`scripts/release-version.sh`), the gate runs on it (ci.yml, called), the
   binaries for x86_64 and aarch64 Linux and the image are built with the version stamped from the
   tag, and a draft GitHub Release is made with checksums, an SBOM and attestations; by hand, the
   same as a dry run that publishes nothing.
-  **Failures surface as issues:** a scheduled or dispatched run that
-  fails on main opens an issue with a fixed title per workflow ("Fuzzing failed on main"), labelled
-  `ci-failure` and assigned to the account in the workflow's `FAILURE_ISSUE_ASSIGNEE`, with the
-  run, the commit and the first error lines of the failed steps; a later failure comments on it
-  while it is open, and the next run on main that passes closes it with a link. A separate
-  `report` job does it (`scripts/ci-issue.sh`, with `gh` and the job's token), the only job given
-  `issues: write`; runs on other branches report nothing. `fuzz.yml` (weekly) is the scheduled
-  workflow that does so, and housekeeping.yml's dispatch covers it with an eight-day period.

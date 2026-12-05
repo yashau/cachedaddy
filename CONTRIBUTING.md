@@ -60,8 +60,9 @@ identical.
 - **Fuzzing:** every parser of untrusted input has a target in `fuzz/` (a protocol plugin as
   `fuzz_targets/proto_<name>.rs`). `mise run fuzz:run <target> [seconds]` runs one; locally, run a
   few seconds at most and `cargo clean` afterwards. Seeds are written for the purpose, never
-  third-party data. A crash in `fuzz/artifacts/<target>/` becomes a unit test in the crate it broke,
-  seen to fail first.
+  third-party data. CI's `fuzz` job replays every target's committed corpus and fuzzes the
+  targets a change reaches briefly (`mise run fuzz:check`). A crash in `fuzz/artifacts/<target>/`
+  becomes a unit test in the crate it broke, seen to fail first.
 
 ## Performance
 
