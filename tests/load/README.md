@@ -76,7 +76,9 @@ revalidations run under load), PyPI and PyTorch's index, OCI (Docker Hub and GHC
 HTTP, GitHub releases, Node.js and HashiCorp downloads, and the GitHub Actions cache with its real
 job-token validator. The Actions tokens come from a test issuer [ci-load/mint.py](ci-load/mint.py)
 makes for the run (a new RSA key in `LOAD_STATE`, deleted by `clean`); the server pins its key set
-in a file, so no token or key is ever committed or reused.
+in a file, so no token or key is ever committed or reused. The scripts' Python (the issuer and the
+analysis on the orchestrating machine, the drivers on the clients) runs as mise tasks through uv
+on the repository's pinned Python ([tests/e2e/README.md](../e2e/README.md#python-helpers)).
 
 The mix per worker ([ci-load/driver.py](ci-load/driver.py)): `npm ci` of a 268-package lockfile
 (twice as often as the rest), `pnpm install` of five packages, `pip download` of six wheels with

@@ -53,7 +53,8 @@
 #
 # Everything runs on E2E_SERVER, the clients too (E2E_CLIENT defaults to it): the S3 service is
 # the only thing over the network, so a route's numbers are the store's and the link's. The host
-# needs curl, perf, python3, openssl, systemd and passwordless sudo, and apt-get and dpkg for nginx.
+# needs curl, perf, mise (tests/e2e/lib.sh: the listings, the statistics), jq, openssl, systemd
+# and passwordless sudo, and apt-get and dpkg for nginx.
 # No step runs on a shared client, so none takes LOAD_CLIENT_LOCK (lib.sh); the run directory,
 # meta.json and checks are lib.sh's, as for every script here.
 # Variables: E2E_BINARY (the cachedaddy binary on the host, relative to the SSH user's home; the
@@ -152,7 +153,9 @@ route_env() { # <env>: the route's variables into this shell
 }
 auth() { printf 'user = "%s:%s"\n' "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY"; }
 ca_args() { if [ -n "${S3_CA_FILE:-}" ]; then echo "--cacert $S3_CA_FILE"; fi; }
-enc() { python3 -I -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$1"; }
+enc() { jq -rn --arg v "$1" '$v | @uri'; }
+# The repository's Python (tests/e2e/README.md, *Python helpers*): setup syncs its copy here.
+py() { mise -C "$HOME/.cache/cachedaddy-e2e/repo" run --raw -q e2e:py -- "$@"; }
 s3() { # <env> <method> <key or ?query> [curl args]
   local env=$1 method=$2 path=$3; shift 3
   route_env "$env"
@@ -163,7 +166,7 @@ s3() { # <env> <method> <key or ?query> [curl args]
     "$S3_ENDPOINT/$S3_BUCKET/${path#/}" "$@"
 }
 page() { # objects|uploads: a listing page's entries, then `NEXT <marker...>` or `END`
-  python3 -I -c '
+  py -I -c '
 import sys, xml.etree.ElementTree as E
 n = {"s": "http://s3.amazonaws.com/doc/2006-03-01/"}
 r = E.fromstring(sys.stdin.read())
@@ -224,7 +227,7 @@ case $cmd in
         sed 's/:[0-9]*$//; s/^\[//; s/\]$//' | sort | uniq -c | awk '{ printf "%s%s:%d", (NR > 1 ? " " : ""), $2, $1 }')
       peers=${peers:--}
     fi
-    cat "$out"/c.* | python3 -I -c '
+    cat "$out"/c.* | py -I -c '
 import json, sys
 s0, s1, cpu, peers = float(sys.argv[1]), float(sys.argv[2]), int(sys.argv[3]) / 1e6, sys.argv[4]
 rows = [l.split() for l in sys.stdin if l.strip()]
@@ -261,6 +264,7 @@ EOF
 
 setup() {
   record_run "$@"
+  sync_repo "$E2E_SERVER"
   ssh -o BatchMode=yes "$E2E_SERVER" "mkdir -p $(printf %q "$DIR") && cat > $(printf %q "$DIR")/helper.sh" <<<"$HELPER"
   on_server "$UNIT" "$DIR" "$PORT" "$SERVER_CPUS" "$NAME" "$MID_MIB" "$BIG_MIB" <<'EOF' | tee "$LOAD_RUN/setup.txt"
 set -eu
@@ -668,7 +672,7 @@ EOF
 set -eu
 h="bash $HOME/$1/helper.sh"
 $h uploads "$2" "$3" | while read -r key id; do
-  $h s3 "$2" DELETE "$key?uploadId=$(python3 -I -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$id")" -f && echo "aborted $key"
+  $h s3 "$2" DELETE "$key?uploadId=$(jq -rn --arg v "$id" '$v | @uri')" -f && echo "aborted $key"
 done
 $h ls "$2" "$3" >"$HOME/$1/listing"
 echo "listed $(wc -l <"$HOME/$1/listing") objects under $3"

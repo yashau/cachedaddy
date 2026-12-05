@@ -3,14 +3,14 @@
 lockfile_version = 4
 
 [[tools."aqua:astral-sh/uv"]]
-version = "0.13.11"
+version = "0.13.13"
 backend = "aqua:astral-sh/uv"
-specifiers = ["0.13.11"]
+specifiers = ["0.13.13"]
 
 [tools."aqua:astral-sh/uv"."platforms.linux-x64"]
-checksum = "sha256:302504ac093f11a479d0618c2ebacd08ebeae16eb396b95a306a303a1a5ae6e3"
-url = "https://github.com/astral-sh/uv/releases/download/0.13.11/uv-x86_64-unknown-linux-gnu.tar.gz"
-url_api = "https://api.github.com/repos/astral-sh/uv/releases/assets/818783888"
+checksum = "sha256:f5721ccf97321af0b405ca7d615a830a332848e3dfb293bcd93e95c829ab37a9"
+url = "https://github.com/astral-sh/uv/releases/download/0.13.13/uv-x86_64-unknown-linux-gnu.tar.gz"
+url_api = "https://api.github.com/repos/astral-sh/uv/releases/assets/832744071"
 provenance = "github-attestations"
 
 [[tools."aqua:google/go-containerregistry"]]
@@ -56,11 +56,11 @@ checksum = "sha256:518674de2b621728a5e4486f5fb3b7d2900bb3cc4aa97969edaa463db99f9
 url = "https://nodejs.org/dist/v26.13.1/node-v26.13.1-linux-x64.tar.gz"
 
 [[tools.python]]
-version = "3.15.1"
+version = "3.15.2"
 backend = "core:python"
-specifiers = ["3.15.1"]
+specifiers = ["3.15.2"]
 
 [tools.python."platforms.linux-x64"]
-checksum = "sha256:01d901e09ca673c99a6c9bd9ec2cfbd58dbe8813d07514c36cb73cfd20b18bd8"
-url = "https://github.com/astral-sh/python-build-standalone/releases/download/20261021/cpython-3.15.1+20261021-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"
+checksum = "sha256:45b4e4173efa8ffffa57af181517e4d62fed031c26e6dcff7962b356a0e34e21"
+url = "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.15.2+20261201-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"
 provenance = "github-attestations"

@@ -5,7 +5,8 @@ Each worker loops until the time is up: it saves a fresh entry and, if that work
 at once. Small workers save SMALL_MIB (default 200 MiB) entries, six repositories shared between
 them, so one repository's saves overlap and its size limit evicts while they upload; big workers
 save BIG_MIB (default 1536 MiB) entries, a repository each (from 7). One CSV line per step in
-jobs-<label>.csv: label, worker, step, key, start, end, seconds, exit code, last output line."""
+jobs-<label>.csv: label, worker, step, key, start, end, seconds, exit code, last output line.
+tokens.json and the CSV are in the working directory; client.py is beside this file."""
 import json
 import multiprocessing
 import os
@@ -17,7 +18,7 @@ SMALL, BIG, SECONDS, LABEL = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]
 SMALL_MIB = int(os.environ.get("SMALL_MIB", "200"))
 BIG_MIB = int(os.environ.get("BIG_MIB", "1536"))
 HERE = os.path.dirname(os.path.abspath(__file__))
-TOKENS = json.load(open(os.path.join(HERE, "tokens.json")))
+TOKENS = json.load(open("tokens.json"))
 
 
 def step(out, worker, name, mode, token, key, mib):
@@ -48,7 +49,7 @@ def work(worker, until, out):
 
 if __name__ == "__main__":
     until = time.time() + SECONDS
-    out = os.path.join(HERE, "jobs-%s.csv" % LABEL)
+    out = os.path.abspath("jobs-%s.csv" % LABEL)
     workers = [multiprocessing.Process(target=work, args=(i, until, out)) for i in range(SMALL + BIG)]
     for w in workers:
         w.start()

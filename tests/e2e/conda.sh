@@ -31,7 +31,8 @@
 #             (verified), and 404 for anything else.
 #   stop      stops the unit and uninstalls it: data, configuration, binary, user.
 # Needs sudo on the server; on the client micromamba and pixi (installed by mise at the pinned
-# versions E2E_CONDA_MICROMAMBA and E2E_CONDA_PIXI), jq and python3. Usage: conda.sh <step>...
+# versions E2E_CONDA_MICROMAMBA and E2E_CONDA_PIXI), jq and mise (lib.sh: the checks).
+# Usage: conda.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
 # shellcheck disable=SC2016
 E2E_UNIT=${E2E_CONDA_UNIT:-cachedaddy-conda}
@@ -269,6 +270,7 @@ EOF
 
   pixi)
     before=$(upstream_fetches)
+    sync_repo "$E2E_CLIENT"
     on_client "$DIR" "$PIXI" "$UPSTREAM" "$BASE/conda" "$CHANNEL" "$SPECS" "$CLIENT_LOCK" <<'EOF'
 set -uo pipefail
 base=$HOME/$1 pixi=$(mise where "pixi@$2")/pixi upstream=$3 cache=$4 channel=$5 specs=$6 lock=$7
@@ -301,7 +303,7 @@ else
   echo "  pixi.lock through the cache equals the direct one ($(grep -c "^- conda: $upstream/" "$base/pixi-cached/project/pixi.lock") URLs naming $upstream)"
 fi
 # Every package in the environment is the one its lock entry names.
-python3 -I - "$base/pixi-cached/project" <<'PY' || fail=1
+mise -C "$HOME/.cache/cachedaddy-e2e/repo" run --raw -q e2e:py -- -I - "$base/pixi-cached/project" <<'PY' || fail=1
 import json, pathlib, sys
 project = pathlib.Path(sys.argv[1])
 bad = 0
@@ -398,6 +400,7 @@ EOF
     ;;
 
   minage)
+    sync_repo "$E2E_CLIENT"
     on_client "$BASE/conda-held" "$BASE/conda" "$DIR" "$MICROMAMBA" "$PIXI" "$UPSTREAM" "$CHANNEL" "$MIN_AGE" "$SPECS" "$CLIENT_LOCK" <<'EOF'
 set -uo pipefail
 held=$1 open=$2 base=$HOME/$3 version=$4 pixi_version=$5 upstream=$6 channel=$7 age=$8 specs=$9 lock=${10}
@@ -431,7 +434,7 @@ for form in linux-64/repodata.json.zst noarch/repodata.json.zst noarch/repodata.
   curl -fsS -o "$work/open.$$" "$open/$channel/$form" || code=fetch-failed
   echo "  $form through the policy: $code, $size bytes in $took s"
   if [ "$code" != 200 ]; then fail=1; continue; fi
-  python3 -I - "$work/held.$$" "$work/open.$$" "$form" "$cutoff" "$work/undated.txt" <<'PY' || fail=1
+  mise -C "$HOME/.cache/cachedaddy-e2e/repo" run --raw -q e2e:py -- -I - "$work/held.$$" "$work/open.$$" "$form" "$cutoff" "$work/undated.txt" <<'PY' || fail=1
 import bz2, json, sys
 from compression import zstd
 held_path, open_path, form, cutoff, undated_out = sys.argv[1:6]
@@ -485,7 +488,7 @@ else
   echo "  micromamba create through the policy FAILED:"; tail -5 "$work/create.log" | sed 's/^/    /'; fail=1
 fi
 check_env() { # label env-dir direct-env-dir
-  python3 -I - "$1" "$2" "$3" "$cutoff" <<'PY'
+  mise -C "$HOME/.cache/cachedaddy-e2e/repo" run --raw -q e2e:py -- -I - "$1" "$2" "$3" "$cutoff" <<'PY'
 import json, pathlib, sys, time
 label, env, direct, cutoff = sys.argv[1], pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]), int(sys.argv[4])
 def files(root):

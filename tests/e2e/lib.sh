@@ -56,6 +56,51 @@ remote() {
 on_server() { remote "$E2E_SERVER" "$@"; }
 on_client() { remote "$E2E_CLIENT" "$@"; }
 
+# The Python helpers the scripts start (README.md, *Python helpers*) are mise tasks of this
+# repository, run by uv on the Python tests/e2e/.python-version pins, never the host's python3.
+# On a host they run from a copy of this checkout's mise.toml, mise.lock and tests/ (the files git
+# tracks, as they are in the working tree) in ~/.cache/cachedaddy-e2e/repo, which sync_repo brings
+# up to date on each run; the hosts need only mise (tests/lab). On a host, from any directory:
+#
+#   mise -C ~/.cache/cachedaddy-e2e/repo run --raw -q e2e:<helper> -- <arguments>
+#
+# `--raw` passes standard input and output through untouched, `-q` adds nothing to them, the exit
+# code is the helper's, and the helper runs in the directory mise was started in. The copy's
+# mise.local.toml stops `mise run` installing the repository's other tools there (Rust and the
+# rest): only uv, which sync_repo installs.
+synced_hosts=" "
+sync_repo() { # <target>...
+  local target
+  for target; do
+    case $synced_hosts in *" $target "*) continue ;; esac
+    git -C "$E2E_DIR/../.." ls-files -z -- mise.toml mise.lock tests |
+      tar -C "$E2E_DIR/../.." --null -T - -cf - | zstd -q |
+      ssh -o BatchMode=yes "$target" 'set -e
+repo=$HOME/.cache/cachedaddy-e2e/repo
+mkdir -p "$repo"
+if [ -e "$repo.new" ]; then rm -r --one-file-system -- "$repo.new"; fi
+mkdir "$repo.new" && zstd -dq | tar -x -C "$repo.new"
+rsync -rlc --delete --exclude=/mise.local.toml "$repo.new/" "$repo/"
+rm -r --one-file-system -- "$repo.new"
+printf "[settings.task]\nrun_auto_install = false\n" > "$repo/mise.local.toml"
+cd "$repo"
+mise trust -q mise.toml && mise trust -q mise.local.toml
+MISE_LOCKED=1 mise install -q aqua:astral-sh/uv
+mise run --raw -q e2e:py -- -c "import sys" >/dev/null' || return 1
+    synced_hosts+="$target "
+  done
+}
+
+# Runs a task of this checkout here, on the orchestrating machine (the analysis steps): mise
+# installs uv for it if missing, and nothing else.
+local_uv=
+local_task() { # <task> [arguments]
+  local repo
+  repo=$(cd "$E2E_DIR/../.." && pwd)
+  if [ -z "$local_uv" ]; then MISE_LOCKED=1 mise -C "$repo" install -q aqua:astral-sh/uv && local_uv=1 || return 1; fi
+  MISE_TASK_RUN_AUTO_INSTALL=false mise -C "$repo" run --raw -q "$1" -- "${@:2}"
+}
+
 # Removes everything a script's own unit installed on the server: the unit (stopped, disabled,
 # its file deleted), its configuration /etc/<unit>, binary /usr/local/lib/<unit>, data
 # /var/lib/<unit> and system user <unit>, each skipped when missing. Only a `cachedaddy-*` unit:

@@ -13,7 +13,7 @@ if command -v cloud-init >/dev/null; then cloud-init status --wait >/dev/null ||
 
 apt-get update -q >/dev/null
 apt-get install -y -q --no-install-recommends ca-certificates curl git jq bc unzip zstd xz-utils \
-  python3 openssl nftables sysstat iperf3 rsync build-essential pkg-config "$@" >/dev/null
+  openssl nftables sysstat iperf3 rsync build-essential pkg-config "$@" >/dev/null
 timedatectl set-timezone UTC
 
 # mise, the release CI pins, checked against the digest above and the release's SHASUMS256.txt.

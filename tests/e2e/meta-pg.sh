@@ -187,13 +187,15 @@ EOF
 for step in "$@"; do
   case "$step" in
     origin)
+      sync_repo "$E2E_CLIENT"
       on_client "$ORIGIN_DIR" "$CLIENT_ADDR" "$ORIGIN_PORT" <<'EOF'
 mkdir -p "$HOME/$1/www"; cd "$HOME/$1/www"
 for f in warm:256 par:256 pair:256; do
   [ -f "${f%%:*}.bin" ] || head -c "${f##*:}M" /dev/urandom > "${f%%:*}.bin"
 done
 pkill -f "http.server $3" || true
-nohup python3 -m http.server "$3" --bind "$2" > ../origin.log 2>&1 < /dev/null &
+nohup mise -C "$HOME/.cache/cachedaddy-e2e/repo" run --raw -q e2e:http-server -- "$3" --bind "$2" \
+  > ../origin.log 2>&1 < /dev/null &
 sleep 1; curl -fsS -o /dev/null "http://$2:$3/warm.bin"
 EOF
       # The CA of the server's certificate, once, from the server itself.

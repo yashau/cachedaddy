@@ -44,13 +44,13 @@ usage() { # storage per cache from /metrics, the orphans pending, and the disk
 }
 set_github_max() { # <size or none>: the github cache's max_size in the configuration file
   on_server "$E2E_CONFIG" "$1" <<'EOF'
-sudo python3 - "$1" "$2" <<'PY'
-import re, sys
-path, size = sys.argv[1], sys.argv[2]
-text = open(path).read()
-text = re.sub(r'(name = "github"\n)(max_size = "[^"]*"\n)?', r'\1' + ('' if size == 'none' else 'max_size = "%s"\n' % size), text)
-open(path, 'w').write(text)
-PY
+# The line after `name = "github"` becomes `max_size = "<size>"` (or goes, for none); the file is
+# rewritten in place, so it keeps its owner and mode.
+new=$(sudo awk -v size="$2" '
+skip { skip = 0; if (/^max_size = "[^"]*"$/) next }
+{ print }
+$0 == "name = \"github\"" { skip = 1; if (size != "none") printf "max_size = \"%s\"\n", size }' "$1")
+printf '%s\n' "$new" | sudo tee "$1" >/dev/null
 sudo grep -A1 'name = "github"' "$1"
 EOF
 }

@@ -66,7 +66,7 @@ eco=$1 token=$2 base=$4 authority=$5
 m=$HOME/.local/share/mise/installs
 newest() { find "$m/$1" -mindepth 1 -maxdepth 1 -name '[0-9]*.*.*' | sort -V | tail -1; }
 export RUSTUP_HOME=$HOME/.rustup RUSTUP_TOOLCHAIN=$(basename "$(newest rust)")
-PATH=$(newest uv)/uv-x86_64-unknown-linux-gnu:$(newest rust):$(newest node)/bin:$PATH
+PATH=$(newest uv)/uv-x86_64-unknown-linux-gnu:$(newest rust):$(newest node)/bin:$(newest python)/bin:$PATH
 work=$HOME/$3/$eco
 if [ -e "$work" ]; then rm -r -- "$work"; fi
 mkdir -p "$work" && cd "$work" || exit 1

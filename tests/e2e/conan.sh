@@ -137,14 +137,11 @@ end=$(date +%s.%N)
 if [ "$status" != 0 ]; then echo "conan install FAILED ($status):"; tail -20 "$base/$run/install.log"; exit 1; fi
 printf "TIME %.1f\n" "$(echo "$end - $start" | bc)"
 conan list "*:*#*" --format=json 2>/dev/null >"$base/$run/list.json"
-python3 -I - "$base/$run/list.json" <<"PY" | while read -r pref; do
-import json, sys
-for ref, recipe in json.load(open(sys.argv[1]))["Local Cache"].items():
-    for rrev, revision in recipe.get("revisions", {}).items():
-        for pid, package in revision.get("packages", {}).items():
-            for prev in package.get("revisions", {}):
-                print(f"{ref}#{rrev}:{pid}#{prev}")
-PY
+jq -r -f /dev/stdin "$base/$run/list.json" <<"JQ" | while read -r pref; do
+."Local Cache" | to_entries[] | .key as $ref | (.value.revisions // {}) | to_entries[] |
+  .key as $rrev | (.value.packages // {}) | to_entries[] | .key as $pid |
+  (.value.revisions // {}) | keys_unsorted[] | "\($ref)#\($rrev):\($pid)#\(.)"
+JQ
   folder=$(conan cache path "$pref")
   sum=$(cd "$folder" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16)
   echo "PKG $pref $sum"
@@ -339,6 +336,7 @@ EOF
     ;;
 
   list)
+    sync_repo "$E2E_CLIENT"
     on_client "$DIR" "$BASE" "$UPSTREAM" <<EOF >"$E2E_OUT/conan-list.txt"
 set -uo pipefail
 $ENVIRONMENT
@@ -346,13 +344,13 @@ $HOME_SETUP
 cache=\$2 upstream=\$3
 home list "\$cache"
 conan remote add center "\$upstream" >/dev/null
-rrev=\$(conan list "zlib/1.3.1#latest" -r center --format=json 2>/dev/null | python3 -I -c 'import json,sys; print(next(iter(json.load(sys.stdin)["center"]["zlib/1.3.1"]["revisions"])))')
-pid=\$(conan list "zlib/1.3.1#\$rrev:*" -r center --format=json 2>/dev/null | python3 -I -c 'import json,sys; print(sorted(json.load(sys.stdin)["center"]["zlib/1.3.1"]["revisions"]["'\$rrev'"]["packages"])[0])')
+rrev=\$(conan list "zlib/1.3.1#latest" -r center --format=json 2>/dev/null | jq -r '.center["zlib/1.3.1"].revisions | keys_unsorted[0]')
+pid=\$(conan list "zlib/1.3.1#\$rrev:*" -r center --format=json 2>/dev/null | jq -r --arg r "\$rrev" '.center["zlib/1.3.1"].revisions[\$r].packages | keys[0]')
 for pattern in "zlib/*" "zlib/1.3.1#*" "zlib/1.3.1#\$rrev:*" "zlib/1.3.1#\$rrev:\$pid#*"; do
   conan list "\$pattern" -r cache --format=json >"\$base/list/cache.json" 2>"\$base/list/cache.err"
   conan list "\$pattern" -r center --format=json >"\$base/list/center.json" 2>"\$base/list/center.err"
   # The same entries, each a recipe, revision, package or package revision; never none.
-  python3 -I - "\$base/list" "\$pattern" <<'PY'
+  mise -C "\$HOME/.cache/cachedaddy-e2e/repo" run --raw -q e2e:py -- -I - "\$base/list" "\$pattern" <<'PY'
 import json, sys
 base, pattern = sys.argv[1], sys.argv[2]
 def entries(remote):
@@ -509,10 +507,10 @@ publish() { # <greeting>: a new revision, uploaded; prints its revision
   echo "#define HELLO \"\$1\"" >hello.h
   conan create . --version \$version >"\$base/publisher/create.log" 2>&1 || { tail -10 "\$base/publisher/create.log" >&2; return 1; }
   conan upload "hello-e2e/\$version" -r local -c >"\$base/publisher/upload.log" 2>&1 || { tail -10 "\$base/publisher/upload.log" >&2; return 1; }
-  conan list "hello-e2e/\$version#latest" -r local --format=json 2>/dev/null | python3 -I -c 'import json,sys; print(next(iter(json.load(sys.stdin)["local"][sys.argv[1]]["revisions"])))' "hello-e2e/\$version"
+  conan list "hello-e2e/\$version#latest" -r local --format=json 2>/dev/null | jq -r --arg r "hello-e2e/\$version" '.local[\$r].revisions | keys_unsorted[0]'
 }
 installed() { # the revision the consumer's Conan home holds
-  CONAN_HOME=\$base/consumer/home conan list "hello-e2e/\$version#latest" --format=json 2>/dev/null | python3 -I -c 'import json,sys; print(next(iter(json.load(sys.stdin)["Local Cache"][sys.argv[1]]["revisions"])))' "hello-e2e/\$version"
+  CONAN_HOME=\$base/consumer/home conan list "hello-e2e/\$version#latest" --format=json 2>/dev/null | jq -r --arg r "hello-e2e/\$version" '."Local Cache"[\$r].revisions | keys_unsorted[0]'
 }
 install() { # [--update]
   CONAN_HOME=\$base/consumer/home conan install --requires=hello-e2e/\$version "\$@" >"\$base/consumer/install.log" 2>&1 || { tail -10 "\$base/consumer/install.log" >&2; return 1; }

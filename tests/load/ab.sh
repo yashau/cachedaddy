@@ -40,8 +40,8 @@
 # LOAD_AB_ADMIN_PORT + i; nginx on LOAD_AB_NGINX_PORT and + 1, its origin on LOAD_AB_ORIGIN_PORT.
 # LOAD_AB_KX, when set, is every build's listener `key_exchange` (builds that predate the setting
 # refuse it). Everything runs as the SSH user; the host needs systemd, passwordless sudo, curl,
-# openssl, python3, apt-get and dpkg; the client curl (with OpenSSL 3.5 or later for the hs-pq
-# case) and python3.
+# openssl, apt-get and dpkg; the client curl (with OpenSSL 3.5 or later for the hs-pq case) and
+# mise (tests/e2e/lib.sh: the mix's URL list).
 # results.jsonl, one object per run: round, case, server, requests, bytes, seconds, cpu_seconds,
 # mb_per_cpu_s, req_per_cpu_s, steal_pct, client_cpu_pct, p50_ms, p99_ms (responses under 1 MiB),
 # not_200.
@@ -253,7 +253,7 @@ list() { # <worker>: the URLs one worker fetches, one per line
   case $files in
     big) for _ in $(seq $([ "$streams" = 1 ] && echo 3 || echo 1)); do echo "$base/big.bin"; done ;;
     small | hs) for _ in $(seq "$([ "$files" = hs ] && echo "$hs" || echo "$small")"); do echo "$base/small.bin"; done ;;
-    mix) python3 -I -c '
+    mix) mise -C "$HOME/.cache/cachedaddy-e2e/repo" run --raw -q e2e:py -- -I -c '
 import random, sys
 r = random.Random(int(sys.argv[2]))
 sizes = [(2048, 262), (14336, 519), (307200, 151), (5242880, 55), (104857600, 12), (0, 1)]
@@ -317,6 +317,7 @@ measure() { # <round> <case> <label> <plain> <tls> <unit>
 
 compare() {
   local round case all count k label plain tls unit
+  sync_repo "$E2E_CLIENT" # the mix's URL list is the repository's Python (lib.sh)
   mapfile -t all < <(servers)
   count=${#all[@]}
   : >"$LOAD_RUN/runs.txt"

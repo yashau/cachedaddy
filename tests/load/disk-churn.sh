@@ -97,14 +97,14 @@ ORIGIN_ADDR=${E2E_CLIENT_ADDR:-${E2E_CLIENT#*@}}
 
 setup() {
   on_client "$CLIENT_DIR" <<<'mkdir -p -m 0700 "$HOME/$1"'
-  scp -q -o BatchMode=yes "$LOAD_DIR/disk-churn/content.py" "$LOAD_DIR/disk-churn/origin.py" \
-    "$LOAD_DIR/disk-churn/drive.py" "$E2E_CLIENT:$CLIENT_DIR/"
+  sync_repo "$E2E_CLIENT" # the origin and the driver are the repository's Python (lib.sh)
   on_client "$E2E_UNIT" "$CLIENT_DIR" "$ORIGIN_PORT" <<'EOF'
 set -eu
 unit=$1-origin dir=$HOME/$2 port=$3
 sudo systemctl stop "$unit" 2>/dev/null || true
 sudo systemctl reset-failed "$unit" 2>/dev/null || true
-sudo systemd-run --quiet --unit="$unit" -p User="$(id -un)" -p WorkingDirectory="$dir" python3 origin.py "$port"
+sudo systemd-run --quiet --unit="$unit" -p User="$(id -un)" -p WorkingDirectory="$dir" -E HOME="$HOME" \
+  "$(command -v mise)" -C "$HOME/.cache/cachedaddy-e2e/repo" run --raw -q load:disk-churn-origin -- "$port"
 for _ in $(seq 50); do curl -fs -o /dev/null "http://127.0.0.1:$port/files/probe-1.bin" && exit 0; sleep 0.2; done
 echo "the origin did not answer on :$port" >&2
 exit 1
@@ -263,7 +263,7 @@ cd "$HOME/$dir"
 lock=()
 if [ -n "$lock_file" ]; then lock=(flock "$lock_file"); fi
 CHURN_ADDR=$addr CHURN_HOST=$host CHURN_RUN=$run \
-  "${lock[@]}" python3 drive.py "$workers" "$seconds" "$mib" "$hits" "$chunked" requests.csv
+  "${lock[@]}" mise -C "$HOME/.cache/cachedaddy-e2e/repo" run --raw -q load:disk-churn-drive -- "$workers" "$seconds" "$mib" "$hits" "$chunked" requests.csv
 EOF
 }
 
@@ -282,7 +282,7 @@ check_() {
       >>"$LOAD_RUN/journal.jsonl"
   done
   local verdict rc=0
-  verdict=$(python3 -I - "$LOAD_RUN" "$LABEL" "$EVICTION" <<'EOF'
+  verdict=$(local_task e2e:py -I - "$LOAD_RUN" "$LABEL" "$EVICTION" <<'EOF'
 import collections, csv, datetime, json, re, sys
 out, label, eviction = sys.argv[1], sys.argv[2], sys.argv[3]
 gib = 1 << 30

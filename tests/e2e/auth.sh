@@ -72,7 +72,7 @@ host=${authority%:*}
 m=$HOME/.local/share/mise/installs
 newest() { find "$m/$1" -mindepth 1 -maxdepth 1 -name '[0-9]*.*.*' | sort -V | tail -1; }
 export RUSTUP_HOME=$HOME/.rustup RUSTUP_TOOLCHAIN=$(basename "$(newest rust)")
-PATH=$(newest go)/bin:$(newest uv)/uv-x86_64-unknown-linux-gnu:$(newest rust):$(newest node)/bin:$PATH
+PATH=$(newest go)/bin:$(newest uv)/uv-x86_64-unknown-linux-gnu:$(newest rust):$(newest node)/bin:$(newest python)/bin:$PATH
 PATH=$(find "$(newest gradle)" -maxdepth 2 -name bin):$(newest aqua-sigstore-cosign):$(newest aqua-google-go-containerregistry):$PATH
 cd "$HOME/$5" || exit 1
 work=$dir/$eco-$mode
@@ -191,22 +191,22 @@ for step in "$@"; do
   echo "== $step"
   case $step in
   setup)
-    scp -q "$E2E_DIR/auth-logger.py" "$E2E_SERVER:auth-logger.py"
+    sync_repo "$E2E_SERVER" # the logger is the repository's Python (lib.sh)
     on_server "$E2E_BINARY" "$E2E_UNIT" "$PORT" "$LOGGER_PORT" "$INNER_PORT" "$E2E_ADMIN" "$HOST" "$OCI_HOST" "$CERT" "$KEY" \
       >"$SECRETS.new" 2>"$E2E_OUT/auth-setup.log" <<'EOF'
 set -eu
 binary=$HOME/$1 unit=$2 port=$3 logger=$4 inner=$5 admin=$6 host=$7 oci=$8 cert=$9 key=${10}
-user=$unit data=/var/lib/$unit
+user=$unit data=/var/lib/$unit me=$(id -un)
 id "$user" >/dev/null 2>&1 ||
   sudo useradd --system --home-dir "$data" --no-create-home --shell /usr/sbin/nologin "$user"
 sudo install -d -m 0755 "/usr/local/lib/$unit"
 sudo install -m 0755 "$binary" "/usr/local/lib/$unit/cachedaddy"
 sudo install -d -m 0750 -o root -g "$user" "/etc/$unit"
 sudo install -d -m 0750 -o "$user" -g "$user" "$data"
+# The logger runs as this (SSH) user, through this user's mise, and writes its log here.
+sudo install -d -m 0750 -o "$me" -g "$me" "$data-logger"
 sudo install -m 0640 -o root -g "$user" "$cert" "/etc/$unit/cert.pem"
 sudo install -m 0640 -o root -g "$user" "$key" "/etc/$unit/key.pem"
-sudo install -m 0644 "$HOME/auth-logger.py" "/usr/local/lib/$unit/auth-logger.py"
-rm "$HOME/auth-logger.py"
 tokens=$("/usr/local/lib/$unit/cachedaddy" new-token)
 token=$(echo "$tokens" | sed -n 1p) digest=$(echo "$tokens" | sed -n 2p)
 password=$(head -c 18 /dev/urandom | base64 | tr -d '/+=')
@@ -441,8 +441,9 @@ sudo tee "/etc/systemd/system/$unit-logger.service" >/dev/null <<UNIT
 [Unit]
 Description=cachedaddy auth e2e: upstream request logger
 [Service]
-User=$user
-ExecStart=/usr/bin/python3 /usr/local/lib/$unit/auth-logger.py $logger $inner $data/upstream.jsonl
+User=$me
+Environment=HOME=$HOME
+ExecStart=$(command -v mise) -C $HOME/.cache/cachedaddy-e2e/repo run --raw -q e2e:auth-logger -- $logger $inner $data-logger/upstream.jsonl
 UNIT
 sudo tee "/etc/systemd/system/$unit.service" >/dev/null <<UNIT
 [Unit]
@@ -516,7 +517,7 @@ EOF
   upstream)
     on_server "$DATA" "$(token)" "$(password)" >"$E2E_OUT/auth-upstream.log" 2>&1 <<'EOF'
 data=$1 token=$2 password=$3
-log=$data/upstream.jsonl
+log=$data-logger/upstream.jsonl
 sudo test -s "$log" || { echo "no upstream requests logged"; exit 1; }
 echo "requests the caches under test sent upstream, by cache:"
 sudo jq -r '.path | split("/")[1]' "$log" | sort | uniq -c
@@ -542,10 +543,10 @@ unit=$1 data=$2
 sudo systemctl disable --now "$unit" "$unit-logger" 2>/dev/null
 for f in "/etc/systemd/system/$unit.service" "/etc/systemd/system/$unit-logger.service" \
   "/etc/$unit/config.toml" "/etc/$unit/cert.pem" "/etc/$unit/key.pem" \
-  "/usr/local/lib/$unit/cachedaddy" "/usr/local/lib/$unit/auth-logger.py"; do sudo rm -f -- "$f"; done
+  "/usr/local/lib/$unit/cachedaddy"; do sudo rm -f -- "$f"; done
 sudo rmdir "/etc/$unit" "/usr/local/lib/$unit" 2>/dev/null
 sudo systemctl daemon-reload
-if sudo test -e "$data"; then sudo rm -r -- "$data"; fi
+for d in "$data" "$data-logger"; do if sudo test -e "$d"; then sudo rm -r -- "$d"; fi; done
 EOF
     check $? "auth: the unit and its data are gone"
     on_client "$HOST" "$DIR" <<'EOF'

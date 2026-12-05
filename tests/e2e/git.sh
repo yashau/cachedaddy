@@ -36,7 +36,8 @@
 #             push URLs on the server.
 #   stop      stops the client's server, stops the unit and uninstalls it: data, configuration,
 #             binary, user.
-# Needs sudo on the server; git, python3 and curl on the client. Usage: git.sh <step>...
+# Needs sudo on the server; git, mise (lib.sh: the server) and curl on the client.
+# Usage: git.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
 # shellcheck disable=SC2016
 E2E_UNIT=${E2E_GIT_UNIT:-cachedaddy-git}
@@ -244,12 +245,13 @@ EOF
     ;;
 
   origin)
+    sync_repo "$E2E_CLIENT"
     on_client "$DIR" "$ORIGIN_PORT" <<'EOF'
 set -euo pipefail
 base=$HOME/$1 port=$2
 mkdir -p "$base/origin"
 cd "$base/origin"
-if [ -f server.pid ] && kill -0 "$(cat server.pid)" 2>/dev/null; then kill "$(cat server.pid)"; sleep 0.5; fi
+if [ -f server.pid ] && kill -0 "$(cat server.pid)" 2>/dev/null; then kill -- -"$(cat server.pid)"; sleep 0.5; fi
 for d in repo.git work; do if [ -d "$d" ]; then rm -r -- "$d"; fi; done
 git init -q --bare -b main repo.git
 git -C repo.git config http.uploadpack true
@@ -304,7 +306,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 http.server.ThreadingHTTPServer(("0.0.0.0", int(sys.argv[1])), Handler).serve_forever()
 PY
-nohup python3 -I server.py "$port" "$base/origin" >server.log 2>&1 &
+# The repository's Python (lib.sh), in a session of its own: the pid is its process group's.
+setsid nohup mise -C "$HOME/.cache/cachedaddy-e2e/repo" run --raw -q e2e:py -- -I server.py "$port" "$base/origin" \
+  >server.log 2>&1 &
 echo $! >server.pid
 sleep 1
 git ls-remote "http://127.0.0.1:$port/repo.git" | sed 's/^/  /'
@@ -534,7 +538,7 @@ EOF
   stop)
     on_client "$DIR" <<'EOF'
 base=$HOME/$1
-if [ -f "$base/origin/server.pid" ]; then kill "$(cat "$base/origin/server.pid")" 2>/dev/null; rm -f -- "$base/origin/server.pid"; fi
+if [ -f "$base/origin/server.pid" ]; then kill -- -"$(cat "$base/origin/server.pid")" 2>/dev/null; rm -f -- "$base/origin/server.pid"; fi
 EOF
     on_server "$E2E_UNIT" "$DATA" <<'EOF'
 set -eu

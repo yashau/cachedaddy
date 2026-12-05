@@ -107,10 +107,11 @@ for step in "$@"; do
       address del "$E2E_BACKENDS" "$V6_BACKENDS"
       ;;
     origin)
-      scp -q "$E2E_DIR/ipv6-origin.py" "$E2E_BACKENDS:ipv6-origin.py"
+      sync_repo "$E2E_BACKENDS" # the origin is the repository's Python (lib.sh)
       on_backends "$V6_BACKENDS" <<'EOF'
 sudo systemctl stop ipv6-origin 2>/dev/null || true; sudo systemctl reset-failed ipv6-origin 2>/dev/null || true
-sudo systemd-run --quiet --unit=ipv6-origin -p User="$(id -un)" /usr/bin/python3 "$HOME/ipv6-origin.py" "$1" 18181
+sudo systemd-run --quiet --unit=ipv6-origin -p User="$(id -un)" -E HOME="$HOME" "$(command -v mise)" -C "$HOME/.cache/cachedaddy-e2e/repo" \
+  run --raw -q e2e:ipv6-origin -- "$1" 18181
 sleep 1; ss -ltn | grep 18181
 EOF
       ;;
@@ -348,10 +349,11 @@ EOF
       ;;
     nat64)
       # An IPv4-only origin on the client, reached from the backends host through tayga.
-      scp -q "$E2E_DIR/ipv6-origin.py" "$E2E_CLIENT:ipv6-origin.py"
+      sync_repo "$E2E_CLIENT"
       on_client "$CLIENT_ADDR" <<'EOF'
 sudo systemctl stop ipv4-origin 2>/dev/null || true; sudo systemctl reset-failed ipv4-origin 2>/dev/null || true
-sudo systemd-run --quiet --unit=ipv4-origin -p User="$(id -un)" /usr/bin/python3 "$HOME/ipv6-origin.py" "$1" 18182
+sudo systemd-run --quiet --unit=ipv4-origin -p User="$(id -un)" -E HOME="$HOME" "$(command -v mise)" -C "$HOME/.cache/cachedaddy-e2e/repo" \
+  run --raw -q e2e:ipv6-origin -- "$1" 18182
 EOF
       on_backends "$NAT64_PREFIX" "$V6_BACKENDS" "$CLIENT_ADDR" "$E2E_SERVER_ADDR" "$BIN_B" "$IFACE" <<'EOF' | tee -a "$out"
 set -u
@@ -418,7 +420,7 @@ sudo nft delete table ip ipv6e2e; sudo ip link delete nat64
 sudo sysctl -q -w "net.ipv4.ip_forward=$forward4" "net.ipv6.conf.all.forwarding=$forward6"
 sudo rm -r -- "$d"
 EOF
-      on_client <<<'sudo systemctl stop ipv4-origin; sudo systemctl reset-failed ipv4-origin 2>/dev/null; rm -f "$HOME/ipv6-origin.py"'
+      on_client <<<'sudo systemctl stop ipv4-origin; sudo systemctl reset-failed ipv4-origin 2>/dev/null'
       ;;
     k3s)
       root=$(cd "$E2E_DIR/../.." && pwd)
@@ -522,7 +524,7 @@ EOF
 sudo systemctl stop ipv6-origin 2>/dev/null; sudo systemctl reset-failed ipv6-origin 2>/dev/null
 sudo rm -f "$1/conf.d/zz-ipv6-e2e.conf"
 [ -f "$1/pg_hba.conf.pre-ipv6-e2e" ] && sudo cp "$1/pg_hba.conf.pre-ipv6-e2e" "$1/pg_hba.conf" && sudo rm -f "$1/pg_hba.conf.pre-ipv6-e2e"
-sudo systemctl restart "$2"; rm -f "$HOME/ipv6-origin.py"
+sudo systemctl restart "$2"
 true
 EOF
       ;;

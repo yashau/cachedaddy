@@ -630,6 +630,7 @@ EOF
 
   republish)
     since=$(server_now)
+    sync_repo "$E2E_CLIENT"
     on_client "$DIR" "$BASE" "$REPO_PORT" "$PUBLISH_EVERY" "$REPUBLISH_FOR" <<'EOF'
 set -uo pipefail
 base=$HOME/$1 cache=$2 port=$3 every=$4 duration=$5
@@ -667,7 +668,10 @@ publish() {
   rm -f -- "$work/Release.new"
 }
 publish 1
-(cd "$work/repo" && exec python3 -m http.server -b 0.0.0.0 "$port" >"$work/http.log" 2>&1) &
+# The repository's static file server (a mise task: lib.sh), in a session of its own so the whole
+# of it stops with its process group.
+(cd "$work/repo" && exec setsid mise -C "$HOME/.cache/cachedaddy-e2e/repo" run --raw -q e2e:http-server -- \
+  -b 0.0.0.0 "$port" >"$work/http.log" 2>&1) &
 server=$!
 sleep 1
 # A client per URL: through the cache, and directly.
@@ -706,7 +710,7 @@ while [ "$(date +%s)" -lt "$end" ]; do
 done
 touch "$work/stop"
 wait "$a" "$b"
-kill "$server"
+kill -- -"$server"
 echo "  published $version releases, one every $every s, for $duration s"
 fail=0
 for mode in cache direct; do

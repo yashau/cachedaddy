@@ -20,7 +20,7 @@
 #            revalidations finish behind them.
 #   stop     stops and disables the unit and the proxy, deletes their files and the
 #            unit's user.
-# Needs sudo on the server; python3, npm, pip, podman and mise (rust, go) on the client.
+# Needs sudo on the server; npm, pip, podman and mise (rust, go; lib.sh: the proxies) on the client.
 # Usage: policy.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
 # shellcheck disable=SC2016
@@ -245,18 +245,19 @@ sudo systemctl restart "$unit"
 EOF
     check $? "policy: $E2E_UNIT installed"
     wait_ready
-    scp -q "$E2E_DIR/throttle-proxy.py" "$E2E_CLIENT:throttle-proxy.py"
+    sync_repo "$E2E_CLIENT" # the proxies are the repository's Python (lib.sh)
     on_client "$DIR" "$PROXY_PORT" "$OCI_PROXY_PORT" <<'EOF'
 set -eu
 dir=$HOME/$1
-mkdir -p "$dir" && mv "$HOME/throttle-proxy.py" "$dir/"
+mkdir -p "$dir"
+# Each proxy in a session of its own: the pid is its process group's, which stops all of it.
 for port in "$2" "$3"; do
-  if [ -e "$dir/proxy-$port.pid" ]; then kill "$(cat "$dir/proxy-$port.pid")" 2>/dev/null || true; fi
+  if [ -e "$dir/proxy-$port.pid" ]; then kill -- -"$(cat "$dir/proxy-$port.pid")" 2>/dev/null || true; fi
 done
-setsid python3 "$dir/throttle-proxy.py" "$2" /npm=https://registry.npmjs.org /pypi=https://pypi.org \
+setsid mise -C "$HOME/.cache/cachedaddy-e2e/repo" run --raw -q e2e:throttle-proxy -- "$2" /npm=https://registry.npmjs.org /pypi=https://pypi.org \
   /crates-index=https://index.crates.io /crates-dl=https://static.crates.io /go=https://proxy.golang.org \
   >"$dir/proxy-$2.log" 2>&1 </dev/null & echo $! >"$dir/proxy-$2.pid"
-setsid python3 "$dir/throttle-proxy.py" "$3" /=https://ghcr.io >"$dir/proxy-$3.log" 2>&1 </dev/null &
+setsid mise -C "$HOME/.cache/cachedaddy-e2e/repo" run --raw -q e2e:throttle-proxy -- "$3" /=https://ghcr.io >"$dir/proxy-$3.log" 2>&1 </dev/null &
 echo $! >"$dir/proxy-$3.pid"
 sleep 1
 curl -fsS "http://127.0.0.1:$2/_counts" && curl -fsS "http://127.0.0.1:$3/_counts"
@@ -350,7 +351,7 @@ EOF
     on_client "$DIR" "$PROXY_PORT" "$OCI_PROXY_PORT" <<'EOF'
 dir=$HOME/$1
 for port in "$2" "$3"; do
-  if [ -e "$dir/proxy-$port.pid" ]; then kill "$(cat "$dir/proxy-$port.pid")" 2>/dev/null; fi
+  if [ -e "$dir/proxy-$port.pid" ]; then kill -- -"$(cat "$dir/proxy-$port.pid")" 2>/dev/null; fi
 done
 chmod -R u+w "$dir" 2>/dev/null
 rm -r -- "$dir"

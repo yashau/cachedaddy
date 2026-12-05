@@ -84,7 +84,7 @@ each_client() { # <script> [args]: the script on standard input on every client,
 
 setup() {
   install -d -m 0700 "$STATE"
-  python3 -I "$LOAD_DIR/ci-load/mint.py" "$STATE" "$ISSUER" "$OWNER" 12 "${LOAD_TOKEN_HOURS:-12}"
+  local_task load:ci-load-mint "$STATE" "$ISSUER" "$OWNER" 12 "${LOAD_TOKEN_HOURS:-12}"
   sed -e "s|@DOMAIN@|$DOMAIN|g" -e "s|@PORT@|$PORT|g" -e "s|@TLS_PORT@|$TLS_PORT|g" \
     -e "s|@ADMIN@|$LOAD_ADMIN|g" -e "s|@DATA@|/var/lib/$E2E_UNIT|g" -e "s|@CONF@|/etc/$E2E_UNIT|g" \
     -e "s|@MEMORY@|$MEMORY|g" -e "s|@MAX_SIZE@|$MAX_SIZE|g" -e "s|@ACTIONS_MAX_SIZE@|$ACTIONS_MAX_SIZE|g" \
@@ -137,7 +137,7 @@ EOF
   env=$(cache_env)
   for c in $CLIENTS; do
     ssh -o BatchMode=yes "$c" "mkdir -p $CLIENT_DIR/apt"
-    scp -q -o BatchMode=yes "$LOAD_DIR"/ci-load/{driver.py,actions.py,ocipull.py,sample.sh,package.json,package-lock.json,pnpm-package.json} \
+    scp -q -o BatchMode=yes "$LOAD_DIR"/ci-load/{actions.py,ocipull.py,sample.sh,package.json,package-lock.json,pnpm-package.json} \
       "$c:$CLIENT_DIR/"
     (umask 077; scp -q -o BatchMode=yes "$STATE/tokens.json" "$c:$CLIENT_DIR/")
   done
@@ -184,6 +184,8 @@ ENV
 run_step() {
   local label=$1 workers=$2 secs=$3 n k=0 c pids=() a b
   shift 3
+  # shellcheck disable=SC2086 # a list of SSH targets
+  sync_repo $CLIENTS # the driver is the repository's Python (lib.sh)
   n=$(wc -w <<<"$CLIENTS")
   a=$(on_server <<<'date +%s.%N')
   on_server "$E2E_UNIT" "$label" "$PORT" "$TLS_PORT" <<'EOF'
@@ -196,7 +198,7 @@ EOF
 dir=$HOME/$1 w=$2 secs=$3 label=$4 k=$5; shift 5
 nohup bash "$dir/sample.sh" "$dir/samples-$label.txt" >/dev/null 2>&1 &
 sampler=$!
-if [ "$w" -gt 0 ]; then python3 "$dir/driver.py" "$dir" "$w" "$secs" "$label" "$k" "$@"; fi
+if [ "$w" -gt 0 ]; then mise -C "$HOME/.cache/cachedaddy-e2e/repo" run --raw -q load:ci-load-driver -- "$dir" "$w" "$secs" "$label" "$k" "$@"; fi
 kill "$sampler"
 EOF
     pids+=($!)
@@ -253,7 +255,7 @@ EOF
 analyse() {
   local cpus
   cpus=$(on_server "$CPUS" <<<'n=0; IFS=,; for r in $1; do a=${r%-*}; b=${r#*-}; n=$((n + b - a + 1)); done; echo $n')
-  python3 -I "$LOAD_DIR/ci-load/analyse.py" "$LOAD_RUN" "$TARGET" "$cpus" "$FACTOR" "$CPU_PCT" "$P99_MS" "$SMALL_BYTES" |
+  local_task load:ci-load-analyse "$LOAD_RUN" "$TARGET" "$cpus" "$FACTOR" "$CPU_PCT" "$P99_MS" "$SMALL_BYTES" |
     tee -a "$LOAD_RUN/results.txt"
 }
 
