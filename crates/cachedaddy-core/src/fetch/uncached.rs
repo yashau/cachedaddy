@@ -15,14 +15,14 @@ use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
 use bytes::Bytes;
-use cachedaddy_api::{ByteStream, Checksum, Headers, Plan, Request, Stream};
+use cachedaddy_api::{Algorithm, ByteStream, Checksum, Headers, Plan, Request, Stream};
 use http::{HeaderMap, StatusCode};
 use tokio::task::JoinHandle;
 use tracing::{error, warn};
 
 use super::checksums::Wanted;
 use super::waits::{entry_key, own_checksum_document};
-use super::{Counted, Hashes, Inner, Lookup, attributes, plain};
+use super::{Counted, Hashes, Inner, Lookup, attributes, checksum_listed, plain};
 use crate::handler::Response;
 use crate::route::Route;
 
@@ -41,6 +41,9 @@ pub(crate) struct Checks {
     /// The digests its checksum documents name, being read; why the body fails instead, when
     /// a document waits on it ([`super::waits`]).
     later: Option<Later>,
+    /// The algorithms the protocol lists for the plan
+    /// ([`cachedaddy_api::Protocol::checksum_algorithms`]): a checksum in another is dropped.
+    algorithms: &'static [Algorithm],
 }
 
 impl Checks {
@@ -53,7 +56,7 @@ impl Checks {
             }
         }
         for checksum in route.protocol.answer_checksums(plan, &fields) {
-            if !self.expected.contains(&checksum) {
+            if checksum_listed(route, plan, &checksum) && !self.expected.contains(&checksum) {
                 self.expected.push(checksum);
             }
         }
@@ -66,12 +69,19 @@ impl Checks {
         if self.expected.is_empty() && self.later.is_none() {
             return body;
         }
+        // While the documents are read, hashed in every algorithm their digests may be in.
+        let every = if self.later.is_some() {
+            self.algorithms
+        } else {
+            &[]
+        };
         ByteStream::new(Verified {
-            hashes: Some(Hashes::new(&self.expected, self.later.is_some())),
+            hashes: Some(Hashes::new(&self.expected, every)),
             held: None,
             body,
             expected: self.expected,
             later: self.later,
+            algorithms: self.algorithms,
             ended: false,
         })
     }
@@ -85,6 +95,8 @@ struct Verified {
     hashes: Option<Hashes>,
     expected: Vec<Checksum>,
     later: Option<Later>,
+    /// [`Checks::algorithms`].
+    algorithms: &'static [Algorithm],
     held: Option<Bytes>,
     /// The body has ended: what is left is to wait for `later`, then check.
     ended: bool,
@@ -124,7 +136,9 @@ impl Stream for Verified {
             };
             self.later = None;
             for checksum in more {
-                if !self.expected.contains(&checksum) {
+                if self.algorithms.contains(&checksum.algorithm)
+                    && !self.expected.contains(&checksum)
+                {
                     self.expected.push(checksum);
                 }
             }
@@ -220,11 +234,15 @@ impl Inner {
             .into_iter()
             .collect();
         for checksum in given {
-            if !expected.contains(&checksum) {
+            if checksum_listed(route, plan, &checksum) && !expected.contains(&checksum) {
                 expected.push(checksum);
             }
         }
-        let checks = Checks { expected, later };
+        let checks = Checks {
+            expected,
+            later,
+            algorithms: route.protocol.checksum_algorithms(plan),
+        };
         Box::pin(self.pass_through(route, request, plan, Some(checks))).await
     }
 }

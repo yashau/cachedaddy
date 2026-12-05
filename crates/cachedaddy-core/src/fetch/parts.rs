@@ -356,7 +356,7 @@ impl Inner {
             spool.clone(),
             follow,
             size,
-            Hashes::new(expected, all),
+            Hashes::new(expected, super::every_algorithm(job, all)),
         )));
         let object = Object {
             job,
@@ -434,7 +434,12 @@ impl Inner {
             drop(hashing);
             let at = progress.prefix();
             let mut hashes = spool
-                .fold(0, at, Hashes::new(expected, all), Hashes::update)
+                .fold(
+                    0,
+                    at,
+                    Hashes::new(expected, super::every_algorithm(job, all)),
+                    Hashes::update,
+                )
                 .await
                 .map_err(|error| {
                     self.spool_failed(route, &error, "cannot read the spool back");
@@ -492,7 +497,7 @@ impl Inner {
             // Hashed as it arrives, in order from byte 0: past the floor the spool's tail is in
             // memory, which the hasher could not read back.
             drop(hashing);
-            let mut hashes = Hashes::new(expected, all);
+            let mut hashes = Hashes::new(expected, super::every_algorithm(job, all));
             let mut body = whole.into_stream(&self.metrics);
             let mut written = 0u64;
             while let Some(chunk) = next(&mut body).await {

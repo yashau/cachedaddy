@@ -158,7 +158,7 @@ impl Inner {
     ) -> std::result::Result<(Hashes, u64), String> {
         let route = &job.route;
         let mut body = answer.into_stream(&self.metrics);
-        let mut hasher = Hashes::new(expected, all);
+        let mut hasher = Hashes::new(expected, super::every_algorithm(job, all));
         let mut written = 0u64;
         while let Some(chunk) = next(&mut body).await {
             let chunk = chunk.map_err(|error| {

@@ -277,7 +277,7 @@ impl Inner {
     ) -> Result<u64, String> {
         let route = &job.route;
         let idle = route.fetch.read_timeout.0;
-        let mut hasher = Hashes::new(expected, false);
+        let mut hasher = Hashes::new(expected, &[]);
         let mut tail = BytesMut::new();
         let mut written = 0u64;
         loop {
