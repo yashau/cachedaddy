@@ -311,6 +311,16 @@ max_idle = "30d"
 path = "/cpan"
 upstream = "https://www.cpan.org"
 
+# Chef cookbooks from supermarket.chef.io: source "https://chef.cache.example.org" in a
+# Berksfile, or default_source :supermarket, "https://chef.cache.example.org" in a Policyfile.
+[[cache]]
+name = "chef"
+type = "chef"
+hosts = ["chef.cache.example.org"]
+listeners = ["https"]
+max_size = "10GiB"
+max_idle = "30d"
+
 # Ansible Galaxy collections:
 # ansible-galaxy collection install --server https://galaxy.cache.example.org/galaxy/ community.general.
 [[cache]]
