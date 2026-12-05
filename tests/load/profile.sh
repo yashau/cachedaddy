@@ -9,7 +9,7 @@
 # profiles too, with shallower stacks.
 #
 # Usage: profile.sh <name> [command]
-#   <name>     names the files: <name>.top (perf report, self time by library and symbol),
+#   <name>     names the files: <name>.top (perf report, self time by thread, library and symbol),
 #              <name>.folded (collapsed stacks) and <name>.svg (the flame graph), in the run
 #              directory
 #   [command]  optional: a command run on the client while perf records (the load); without
@@ -17,6 +17,13 @@
 # E2E_UNIT names the unit (default cachedaddy), LOAD_PROFILE_SECONDS the length (default 15),
 # LOAD_PROFILE_HZ the sampling rate (default 999). perf_event_paranoid must allow it or sudo is
 # used (tests/lab's server role sets it to 1).
+# LOAD_PROFILE_CPUS (a perf CPU list, e.g. 0-3): record every process on those CPUs instead of the
+# unit's, the kernel's work on them included (softirqs, other tasks), so two servers pinned to the
+# same CPUs (tests/load/ab.sh's LOAD_AB_SERVER_CPUS) compare whole; E2E_UNIT then only says the
+# unit must be running. A second load is then counted with perf stat over the same CPUs into
+# <name>.stat: user and kernel cycles and instructions, system calls and context switches, to
+# divide by the requests the load made (cycles and instructions need a PMU, which a VM may not
+# offer). It needs the command (the load) and runs it twice.
 # LOAD_PROFILE_EXPECT: frames (substrings of a function's name, space-separated) that must be in
 # the profile, or the run fails: a guard that the path meant to be measured was the one taken.
 # A plain-HTTP warm hit is served by the listener's own HTTP/1.1 path with sendfile, so its
@@ -62,24 +69,48 @@ HZ=${LOAD_PROFILE_HZ:-999}
 case $name in *[!A-Za-z0-9._-]*) echo "name: letters, digits, . _ - only" >&2; exit 2 ;; esac
 
 record_run "$@"
-on_server "$E2E_UNIT" "$name" "$SECONDS_" "$HZ" <<'EOF' &
+CPUS=${LOAD_PROFILE_CPUS:-}
+case $CPUS in *[!0-9,-]*) echo "LOAD_PROFILE_CPUS: a CPU list such as 0-3 or 0,2" >&2; exit 2 ;; esac
+[ -z "$CPUS" ] || [ -n "$command" ] || { echo "LOAD_PROFILE_CPUS needs the command (the load)" >&2; exit 2; }
+# Runs the load on the client while <what> (perf record or perf stat) runs on the server.
+measure() { # <what>
+  on_server "$E2E_UNIT" "$name" "$SECONDS_" "$HZ" "$CPUS" "$1" <<'EOF' &
 set -eu
 pid=$(systemctl show -p MainPID --value "$1")
 [ "$pid" != 0 ] || { echo "$1 is not running" >&2; exit 1; }
 sudo=""; [ "$(cat /proc/sys/kernel/perf_event_paranoid)" -le 1 ] || sudo=sudo
+[ -z "$5" ] || sudo=sudo
 mkdir -p ~/load-profile
-$sudo perf record -F "$4" -g -p "$pid" -o ~/load-profile/"$2".data -- sleep "$3" >/dev/null 2>&1
-EOF
-recording=$!
-if [ -n "$command" ]; then
-  sleep 1
-  on_client "$command" "$SECONDS_" <<<'timeout "$2" bash -c "$1" >/dev/null 2>&1 || true'
+if [ "$6" = stat ]; then
+  $sudo perf stat -a -C "$5" -x, -o ~/load-profile/"$2".stat \
+    -e cycles:u,cycles:k,instructions:u,instructions:k,raw_syscalls:sys_enter,context-switches \
+    -- sleep "$3" >/dev/null 2>&1
+elif [ -n "$5" ]; then
+  $sudo perf record -F "$4" -g -a -C "$5" -o ~/load-profile/"$2".data -- sleep "$3" >/dev/null 2>&1
+else
+  $sudo perf record -F "$4" -g -p "$pid" -o ~/load-profile/"$2".data -- sleep "$3" >/dev/null 2>&1
 fi
-wait "$recording"
+EOF
+  local recording=$!
+  if [ -n "$command" ]; then
+    sleep 1
+    on_client "$command" "$SECONDS_" <<<'timeout "$2" bash -c "$1" >/dev/null 2>&1 || true'
+  fi
+  wait "$recording"
+}
+measure record
+if [ -n "$CPUS" ]; then
+  measure stat
+  on_server "$name" <<'EOF' >"$LOAD_RUN/$name.stat"
+cd ~/load-profile
+sudo=""; [ -O "$1.stat" ] || sudo=sudo
+$sudo cat "$1.stat"; $sudo rm -f "$1.stat"
+EOF
+fi
 on_server "$name" <<'EOF' >"$LOAD_RUN/$1.top"
 cd ~/load-profile
 sudo=""; [ -O "$1.data" ] || sudo=sudo
-$sudo perf report -i "$1.data" --no-children -g none --sort dso,symbol --stdio 2>/dev/null | grep -E '^ +[0-9]' | head -40
+$sudo perf report -i "$1.data" --no-children -g none --sort comm,dso,symbol --stdio 2>/dev/null | grep -E '^ +[0-9]' | head -40 | sed -E 's/ +- +- *$//; s/ +$//'
 EOF
 on_server "$name" <<'EOF' >"$LOAD_RUN/$name.folded"
 cd ~/load-profile

@@ -361,7 +361,6 @@ impl Inner {
         let (flight, leader, stale, pin) = loop {
             // A fetch leaves only after its commit: see `join_or_lead`.
             let was_in_flight = self.in_flight(&key).is_some();
-            let now = SystemTime::now();
             let found = self.traced_lookup(&route, &key).await?;
             let mut stale = None;
             let mut current = None;
@@ -381,7 +380,7 @@ impl Inner {
                             entry
                                 .fetched_at
                                 .checked_add(ttl)
-                                .is_some_and(|until| now < until)
+                                .is_some_and(|until| SystemTime::now() < until)
                                 && self
                                     .after(&route, &plan.fresh_after, entry.fetched_at)
                                     .await?
@@ -484,6 +483,8 @@ impl Inner {
             let _ = flight.stale_fetched_at.set(stale.fetched_at);
         }
         flights.insert(key.clone(), Arc::clone(&flight));
+        self.flying
+            .store(flights.len(), std::sync::atomic::Ordering::Release);
         Some((flight, true))
     }
 

@@ -12,6 +12,10 @@ publish.workspace = true
 base64.workspace = true
 bytes.workspace = true
 futures-core.workspace = true
+# The coarse clocks (src/clock.rs). The vDSO is found through libc's `getauxval`, which a process
+# run under Valgrind sees without one (falling back to the system call), rather than through
+# `/proc/self/auxv`, which names a vDSO Valgrind has not mapped.
+rustix = { workspace = true, features = ["time", "use-libc-auxv"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
