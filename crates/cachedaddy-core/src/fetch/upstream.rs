@@ -765,12 +765,12 @@ impl Client {
         }
     }
 
-    /// Counts an upstream call that failed (no connection, no answer, a 5xx) in the stats
-    /// history, for the cache and the fetch's group.
-    fn failed(&self, route: &Route, group: Option<&str>) {
+    /// Counts an upstream call in the stats history, for the cache and the fetch's group: one
+    /// request, whether it `failed` (no connection, no answer, a 5xx) or was `not_found`.
+    fn called(&self, route: &Route, group: Option<&str>, failed: bool, not_found: bool) {
         self.metrics
             .stats
-            .upstream(route.name.as_str(), group, 0, true);
+            .upstream_call(route.name.as_str(), group, failed, not_found);
     }
 
     /// One HTTP exchange, to the response head; `guarded` for a redirect to another host.
@@ -915,7 +915,7 @@ impl Client {
                 };
                 attributes.push(KeyValue::new("error.type", kind));
                 duration.record(started.elapsed().as_secs_f64(), &attributes);
-                self.failed(route, group);
+                self.called(route, group, true, false);
                 let cause = chain(&error);
                 let message = format!("{} {uri}: {kind} failed: {cause}", verb.as_str());
                 // The guard refused every address: no network fault, so not retried elsewhere.
@@ -928,7 +928,7 @@ impl Client {
             Err(_) => {
                 attributes.push(KeyValue::new("error.type", "timeout"));
                 duration.record(started.elapsed().as_secs_f64(), &attributes);
-                self.failed(route, group);
+                self.called(route, group, true, false);
                 return Err(Failure::Unreachable(format!(
                     "{} {uri}: no response within {}",
                     verb.as_str(),
@@ -946,8 +946,9 @@ impl Client {
                 "error.type",
                 parts.status.as_u16().to_string(),
             ));
-            self.failed(route, group);
         }
+        let not_found = matches!(parts.status, StatusCode::NOT_FOUND | StatusCode::GONE);
+        self.called(route, group, parts.status.is_server_error(), not_found);
         // An answer other than 200 or 206 is a redirect, a challenge or a status: its duration
         // ends at its head. A 200's (or a part's) ends with its body.
         let recorded = !matches!(parts.status, StatusCode::OK | StatusCode::PARTIAL_CONTENT);

@@ -208,6 +208,7 @@ impl Oci {
         let repository = self.repository(name, request.query.as_deref())?;
         let group = Some(format!("{}/{}", repository.registry, repository.name));
         let base = format!("{}/{}", repository.registry, repository.name);
+        let stats_type = Some(stats_type(&object));
         let (key, class, upstream, expected_digest) = match object {
             Object::Tag(tag) => {
                 // containers/image (podman, skopeo) sends one `Accept` field per type: all count.
@@ -284,6 +285,7 @@ impl Oci {
             rewrite: false,
             group,
             fresh_after: Vec::new(),
+            stats_type,
         })
     }
 
@@ -296,6 +298,18 @@ impl Oci {
             .registries
             .contains_key(registry)
             .then_some((registry, name))
+    }
+}
+
+/// The type the stats history counts a request under (`Plan::stats_type`): `manifest` (by tag
+/// or by digest: the manifest rows' `revalidated` and `refetched` are the tags' syncs, a
+/// digest's manifest never changing), `blob`, `tags` (a tag list) or `referrers`.
+const fn stats_type(object: &Object) -> &'static str {
+    match object {
+        Object::Tag(_) | Object::Manifest(_) => "manifest",
+        Object::Blob(_) | Object::Upload => "blob",
+        Object::Tags => "tags",
+        Object::Referrers(_) => "referrers",
     }
 }
 
@@ -363,6 +377,7 @@ impl cachedaddy_api::Protocol for Oci {
                 rewrite: false,
                 group: None,
                 fresh_after: Vec::new(),
+                stats_type: None,
             }),
             Some(Target::Object { name, object }) => self.plan(request, &name, object),
         }

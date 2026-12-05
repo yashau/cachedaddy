@@ -78,6 +78,9 @@ pub struct Note {
     pub served: Option<Served>,
     /// What the cache's minimum release age did, if anything.
     pub min_age: Option<MinAgeNote>,
+    /// The stats group a write counts under, known only once its job token or signed URL is
+    /// verified (the Actions cache's repository); a plan's group is the router's already.
+    pub(crate) group: Option<String>,
     /// The response is the upstream's own answer, or a write's answer the protocol worded
     /// itself ([`cachedaddy_api::Protocol::write_answer`]), which the protocol's error wording
     /// ([`cachedaddy_api::Protocol::error_document`]) leaves alone.

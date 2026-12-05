@@ -161,7 +161,9 @@ struct StatsLine {
     counts: CountsLine,
 }
 
-/// A stats row's counts, every one by name: nothing defaults, so a field left out is an error.
+/// A stats row's counts, every one by name: nothing defaults, so a field left out is an error,
+/// but for the counts added after the format's first stats rows, which a dump written before
+/// them lacks (they were zero then).
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CountsLine {
@@ -177,6 +179,16 @@ struct CountsLine {
     upstream_bytes: u64,
     upstream_errors: u64,
     evictions: u64,
+    #[serde(default)]
+    upstream_requests: u64,
+    #[serde(default)]
+    upstream_not_found: u64,
+    #[serde(default)]
+    saves: u64,
+    #[serde(default)]
+    saved_bytes: u64,
+    #[serde(default)]
+    refetched: u64,
     storage_bytes: Option<u64>,
 }
 
@@ -195,6 +207,11 @@ impl From<&StatsCounts> for CountsLine {
             upstream_bytes: c.upstream_bytes,
             upstream_errors: c.upstream_errors,
             evictions: c.evictions,
+            upstream_requests: c.upstream_requests,
+            upstream_not_found: c.upstream_not_found,
+            saves: c.saves,
+            saved_bytes: c.saved_bytes,
+            refetched: c.refetched,
             storage_bytes: c.storage_bytes,
         }
     }
@@ -215,6 +232,11 @@ impl From<CountsLine> for StatsCounts {
             upstream_bytes: c.upstream_bytes,
             upstream_errors: c.upstream_errors,
             evictions: c.evictions,
+            upstream_requests: c.upstream_requests,
+            upstream_not_found: c.upstream_not_found,
+            saves: c.saves,
+            saved_bytes: c.saved_bytes,
+            refetched: c.refetched,
             storage_bytes: c.storage_bytes,
         }
     }
@@ -602,7 +624,7 @@ fn stats_record(stats: StatsLine) -> Result<Record> {
         .map_err(|_| Error::Invalid(format!("cache name {:?}", stats.cache)))?;
     let dimension = Dimension::from_stored(&stats.kind, &stats.name).ok_or_else(|| {
         Error::Invalid(format!(
-            "stats kind {:?}; it is cache, group or client",
+            "stats kind {:?}; it is cache, group, client or type",
             stats.kind
         ))
     })?;
@@ -844,5 +866,46 @@ mod tests {
             let error = refusal(&text.replace(from, to));
             assert!(error.contains(expect), "{from} -> {to}: {error}");
         }
+    }
+
+    #[test]
+    fn counts_added_since_read_as_zero_and_types_round_trip() {
+        let text = String::from_utf8(written()).unwrap();
+        // A dump written before the upstream request, not-found, save and refetch counts.
+        let older = text.replace(
+            ",\"upstream_requests\":0,\"upstream_not_found\":0,\"saves\":0,\"saved_bytes\":0,\"refetched\":0",
+            "",
+        );
+        assert_ne!(older, text);
+        let read: Vec<_> = DumpReader::new(older.as_bytes())
+            .collect::<Result<_>>()
+            .unwrap();
+        let [hourly, daily] = stats();
+        assert_eq!(read[3], (5, Record::Stats(hourly)));
+        assert_eq!(read[4], (6, Record::Stats(daily)));
+
+        let typed = DumpStats {
+            period: Period::Hour,
+            start_s: 1_764_403_200,
+            cache: CacheName::new("oci").unwrap(),
+            dimension: Dimension::Type("manifest".to_owned()),
+            counts: StatsCounts {
+                requests: 4,
+                upstream_requests: 2,
+                upstream_not_found: 1,
+                saves: 3,
+                saved_bytes: 7,
+                refetched: 1,
+                ..StatsCounts::default()
+            },
+        };
+        let mut out = Vec::new();
+        let mut writer = DumpWriter::new(&mut out).unwrap();
+        writer.stats(&typed).unwrap();
+        writer.finish().unwrap();
+        let read: Vec<_> = DumpReader::new(out.as_slice())
+            .collect::<Result<_>>()
+            .unwrap();
+        assert_eq!(read, [(2, Record::Stats(typed))]);
     }
 }

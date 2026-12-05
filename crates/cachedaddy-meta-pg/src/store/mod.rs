@@ -574,6 +574,36 @@ impl MetadataStore for PgMetadataStore {
         })
     }
 
+    fn stats_start(
+        &self,
+        period: Period,
+        cache: Option<CacheName>,
+    ) -> BoxFuture<'_, Result<Option<SystemTime>>> {
+        Box::pin(async move {
+            let table = match period {
+                Period::Hour => "stats_hourly",
+                Period::Day => "stats_daily",
+            };
+            // The primary key starts with `start`, so the minimum is read off the index's start.
+            // Safe: the table is one of two constants; the cache is bound.
+            let start: Option<i64> = sqlx::query_scalar(AssertSqlSafe(format!(
+                "select min(start) from {table} \
+                 where kind = 'cache' and ($1::text is null or cache = $1)"
+            )))
+            .bind(cache.as_ref().map(CacheName::as_str))
+            .fetch_one(&self.pool)
+            .await
+            .map_err(db)?;
+            start
+                .map(|secs| {
+                    u64::try_from(secs)
+                        .map(|secs| UNIX_EPOCH + Duration::from_secs(secs))
+                        .map_err(|_| corrupt("a stats bucket before 1970"))
+                })
+                .transpose()
+        })
+    }
+
     fn state(&self, key: String) -> BoxFuture<'_, Result<Option<cachedaddy_api::Bytes>>> {
         Box::pin(async move {
             let value: Option<(Vec<u8>,)> =

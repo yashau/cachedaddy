@@ -14,24 +14,25 @@
 //! | `group_blobs` | (cache, group, digest) | how many of the group's entries refer to the blob |
 //! | `group_sizes` | (cache, group) | bytes of the distinct blobs the group refers to, its entries |
 //! | `orphans` | (orphaned-at, digest) | none: unreferenced blobs, oldest first |
-//! | `stats_hourly`, `stats_daily` | (bucket start in seconds, cache, kind, name) | the twelve counts, the storage level |
+//! | `stats_hourly`, `stats_daily` | (bucket start in seconds, cache, kind, name) | the counts (`StatsCounts::counts`), the storage level |
 //! | `state` | key | a state document (ACME accounts and certificates) |
 //!
 //! `state` joined after schema version 2 without raising it (a read finds a store without it
 //! empty); the stats tables raised it to 3, the entries' stats group and the group and object
-//! counts to 4, so every store of this build has all of them.
+//! counts to 4, the upstream request, not-found and save counts to 5, so every store of this
+//! build has all of them.
 //!
 //! Times are nanoseconds since the Unix epoch. Every index is maintained in the same
 //! transaction as the rows it indexes, so none can drift from them.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use cachedaddy_api::{Error, Result};
+use cachedaddy_api::{Error, Result, StatsCounts};
 use redb::{ReadableTable, Table, TableDefinition, WriteTransaction};
 
 /// This build's table layout. Raised with every change to a table or its encoding; a store with
 /// another version is refused at open, and moved across by export and import.
-pub(crate) const SCHEMA_VERSION: u64 = 4;
+pub(crate) const SCHEMA_VERSION: u64 = 5;
 
 /// The redb major version, which is its file format: redb promises no compatibility across
 /// majors. Kept equal to the major of the `redb` dependency.
@@ -78,11 +79,12 @@ pub(crate) const STATS_DAILY: TableDefinition<StatsKey, StatsValue> =
     TableDefinition::new("stats_daily");
 
 /// A stats row's key: its bucket's start in seconds since the Unix epoch, the cache, the kind
-/// (`cache`, `group`, `client`) and the group's or client's name (empty for the cache).
+/// (`cache`, `group`, `client`, `type`) and the group's, client's or type's name (empty for the
+/// cache).
 pub(crate) type StatsKey = (u64, &'static str, &'static str, &'static str);
 
-/// A stats row: the twelve counts in `StatsCounts::counts` order, and the storage level.
-pub(crate) type StatsValue = ([u64; 12], Option<u64>);
+/// A stats row: the counts in `StatsCounts::counts` order, and the storage level.
+pub(crate) type StatsValue = ([u64; StatsCounts::LEN], Option<u64>);
 pub(crate) const STATE: TableDefinition<&str, &[u8]> = TableDefinition::new("state");
 
 pub(crate) const SCHEMA_KEY: &str = "schema";
@@ -247,7 +249,7 @@ impl<'t> Tables<'t> {
         &mut self,
         daily: bool,
         key: (u64, &str, &str, &str),
-        counts: [u64; 12],
+        counts: [u64; StatsCounts::LEN],
         storage: Option<u64>,
     ) -> Result<()> {
         let table = if daily {
@@ -258,7 +260,7 @@ impl<'t> Tables<'t> {
         let (mut sum, mut level) = table
             .get(key)
             .map_err(backend)?
-            .map_or(([0; 12], None), |row| row.value());
+            .map_or(([0; StatsCounts::LEN], None), |row| row.value());
         for (total, count) in sum.iter_mut().zip(counts) {
             *total = total.saturating_add(count);
         }

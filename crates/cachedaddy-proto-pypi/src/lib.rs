@@ -167,6 +167,7 @@ impl Pypi {
             rewrite: true,
             group,
             fresh_after: Vec::new(),
+            stats_type: None,
         })
     }
 
@@ -188,6 +189,7 @@ impl Pypi {
             rewrite: false,
             group: files::project_of(&file.filename),
             fresh_after: Vec::new(),
+            stats_type: None,
         })
     }
 

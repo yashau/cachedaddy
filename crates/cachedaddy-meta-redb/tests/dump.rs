@@ -269,7 +269,8 @@ async fn the_dump_format_is_exactly_as_documented() {
     let counts = concat!(
         "\"requests\":5,\"hits\":4,\"misses\":0,\"revalidated\":0,\"stale\":0,\"coalesced\":0,",
         "\"negative\":0,\"errors\":0,\"bytes_served\":500,\"upstream_bytes\":77,\"upstream_errors\":0,",
-        "\"evictions\":1,\"storage_bytes\":30",
+        "\"evictions\":1,\"upstream_requests\":0,\"upstream_not_found\":0,\"saves\":0,",
+        "\"saved_bytes\":0,\"refetched\":0,\"storage_bytes\":30",
     );
     let expected = format!(
         concat!(

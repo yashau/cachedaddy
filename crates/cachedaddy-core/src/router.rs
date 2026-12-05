@@ -127,6 +127,7 @@ impl Service for Router {
             metrics,
             note: Note::default(),
             group: std::sync::OnceLock::new(),
+            stats_type: std::sync::OnceLock::new(),
             principal: None,
             written: false,
         };
@@ -327,6 +328,9 @@ async fn serve(
             .record("cachedaddy.class", class_name(&plan.class));
         if let Some(group) = &plan.group {
             let _ = record.group.set(group.clone());
+        }
+        if let Some(kind) = plan.stats_type {
+            let _ = record.stats_type.set(kind);
         }
         match handler.serve(Arc::clone(route), request, plan).await {
             Ok(response) => response,
@@ -604,6 +608,9 @@ async fn upload(
     if let Some(group) = &plan.group {
         let _ = record.group.set(group.clone());
     }
+    if let Some(kind) = plan.stats_type {
+        let _ = record.stats_type.set(kind);
+    }
     match handler.upload(Arc::clone(route), request, plan, body).await {
         Ok(response) => response,
         Err(error) => failure(route, &error, "not_found", record),
@@ -748,6 +755,8 @@ struct Record {
     note: Note,
     /// The stats group the protocol named for the request, once classified.
     group: std::sync::OnceLock<String>,
+    /// The stats type the protocol named for the request (`Plan::stats_type`), once classified.
+    stats_type: std::sync::OnceLock<&'static str>,
     /// Who the cache's auth schemes allowed the request as, if it has schemes.
     principal: Option<String>,
     /// The line and the point are written.

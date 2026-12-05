@@ -40,6 +40,11 @@ fn counts(requests: u64, bytes_served: u64, storage_bytes: Option<u64>) -> Stats
         upstream_bytes: bytes_served / 4,
         upstream_errors: 1,
         evictions: 2,
+        upstream_requests: requests + 3,
+        upstream_not_found: 1,
+        saves: requests / 3,
+        saved_bytes: bytes_served * 2,
+        refetched: requests / 4,
         storage_bytes,
         ..StatsCounts::default()
     }
@@ -157,7 +162,8 @@ pub async fn stats_flushes_add_up<H: MetadataHarness>() {
 }
 
 /// A query reads the bucket starts in `[from, to)` of its period, only the cache, kind and name
-/// it names, ordered by start, cache, kind (`cache`, `client`, `group`, by bytes) and name.
+/// it names, ordered by start, cache, kind (`cache`, `client`, `group`, `type`, by bytes) and
+/// name.
 #[expect(
     clippy::too_many_lines,
     reason = "one case: its rows, then each query in turn"
@@ -188,6 +194,11 @@ pub async fn stats_queries_filter_and_order<H: MetadataHarness>() {
                 stats_row(
                     "npm",
                     Dimension::Client("apps".to_owned()),
+                    counts(n, n, None),
+                ),
+                stats_row(
+                    "npm",
+                    Dimension::Type("tarball".to_owned()),
                     counts(n, n, None),
                 ),
                 stats_row("npm", Dimension::Cache, counts(n, n, Some(n))),
@@ -232,9 +243,23 @@ pub async fn stats_queries_filter_and_order<H: MetadataHarness>() {
             (2, s("npm"), "client", s("apps"), 2),
             (2, s("npm"), "group", s("lodash"), 2),
             (2, s("npm"), "group", s("react"), 2),
+            (2, s("npm"), "type", s("tarball"), 2),
             (2, s("pypi"), "group", s("numpy"), 2),
         ],
         "one hour, every row, in order"
+    );
+    assert_eq!(
+        read(StatsQuery {
+            kind: Some(DimensionKind::Type),
+            ..query(0, 10)
+        })
+        .await,
+        vec![
+            (1, s("npm"), "type", s("tarball"), 1),
+            (2, s("npm"), "type", s("tarball"), 2),
+            (3, s("npm"), "type", s("tarball"), 3),
+        ],
+        "the types' rows"
     );
     assert_eq!(
         read(StatsQuery {
@@ -296,6 +321,56 @@ pub async fn stats_queries_filter_and_order<H: MetadataHarness>() {
         Some(2),
         "the last flush's level (hours flushed 3, 1, 2)"
     );
+}
+
+/// Where the history begins: the earliest bucket of a period with a whole-cache row, of any
+/// cache or of one; not a group's, client's or type's row; none in an empty store; later once
+/// pruning took the earlier ones.
+pub async fn stats_start_is_the_first_cache_row<H: MetadataHarness>() {
+    let h = H::new().await;
+    let store = open(&h).await;
+    for period in [Period::Hour, Period::Day] {
+        assert_eq!(store.stats_start(period, None).await.unwrap(), None);
+    }
+    // Hour 1: only a group's and a type's rows; hour 2: pypi's cache row; hour 30: npm's too.
+    add_stats(
+        &*store,
+        1,
+        vec![
+            stats_row("npm", Dimension::Group("x".to_owned()), counts(1, 1, None)),
+            stats_row("npm", Dimension::Type("y".to_owned()), counts(1, 1, None)),
+        ],
+    )
+    .await;
+    add_stats(
+        &*store,
+        2,
+        vec![stats_row("pypi", Dimension::Cache, counts(1, 1, None))],
+    )
+    .await;
+    add_stats(
+        &*store,
+        30,
+        vec![
+            stats_row("npm", Dimension::Cache, counts(1, 1, None)),
+            stats_row("pypi", Dimension::Cache, counts(1, 1, None)),
+        ],
+    )
+    .await;
+    let start = |period, name: Option<&str>| {
+        let store = Arc::clone(&store);
+        let name = name.map(cache);
+        async move { store.stats_start(period, name).await.unwrap() }
+    };
+    assert_eq!(start(Period::Hour, None).await, Some(hour(2)));
+    assert_eq!(start(Period::Hour, Some("pypi")).await, Some(hour(2)));
+    assert_eq!(start(Period::Hour, Some("npm")).await, Some(hour(30)));
+    assert_eq!(start(Period::Hour, Some("maven")).await, None);
+    assert_eq!(start(Period::Day, None).await, Some(day_of(2)));
+    assert_eq!(start(Period::Day, Some("npm")).await, Some(day_of(30)));
+    store.prune_stats(hour(3), day_of(0)).await.unwrap();
+    assert_eq!(start(Period::Hour, None).await, Some(hour(30)));
+    assert_eq!(start(Period::Day, None).await, Some(day_of(2)));
 }
 
 /// Pruning deletes the hourly rows before one bound and the daily rows before another, says

@@ -287,6 +287,14 @@ impl MetadataStore for Releasable {
         call!(self.prune_stats(hours_before, days_before))
     }
 
+    fn stats_start(
+        &self,
+        period: cachedaddy_api::Period,
+        cache: Option<CacheName>,
+    ) -> BoxFuture<'_, Result<Option<SystemTime>>> {
+        call!(self.stats_start(period, cache))
+    }
+
     fn cache_objects(&self, cache: CacheName) -> BoxFuture<'_, Result<u64>> {
         call!(self.cache_objects(cache))
     }

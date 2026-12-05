@@ -39,7 +39,7 @@ pub type Config = Connection;
 
 /// This build's schema version: the number of its last migration. A store migrated further, by a
 /// newer build, is refused.
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 /// The migrations, embedded at build time.
 pub static MIGRATOR: Migrator = sqlx::migrate!();

@@ -121,6 +121,7 @@ impl Crates {
             rewrite: false,
             group: None,
             fresh_after: Vec::new(),
+            stats_type: None,
         })
     }
 
@@ -160,6 +161,7 @@ impl cachedaddy_api::Protocol for Crates {
                 rewrite: true,
                 group: None,
                 fresh_after: Vec::new(),
+                stats_type: None,
             },
             Target::Index(below, name) => Plan {
                 key: CacheKey::new(format!("/index/{below}")),
@@ -169,6 +171,7 @@ impl cachedaddy_api::Protocol for Crates {
                 rewrite: false,
                 group: Some(name.to_owned()),
                 fresh_after: Vec::new(),
+                stats_type: None,
             },
             Target::Crate {
                 name,
@@ -201,6 +204,7 @@ impl cachedaddy_api::Protocol for Crates {
                     rewrite: false,
                     group: Some(name.to_ascii_lowercase()),
                     fresh_after: Vec::new(),
+                    stats_type: None,
                 }
             }
         })

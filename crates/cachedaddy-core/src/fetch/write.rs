@@ -166,8 +166,8 @@ fn getrandom(bytes: &mut [u8]) -> Result<()> {
         .map_err(Error::Io)
 }
 
-/// An entry of `size` bytes in blob `digest`, made now. In no stats group: the Actions cache
-/// names none.
+/// An entry of `size` bytes in blob `digest`, made now. In no stats group: only a committed
+/// entry is in one, its repository's (`finalize`).
 fn new_entry(digest: Digest, size: u64, headers: Headers, now: SystemTime) -> Entry {
     Entry {
         digest,
@@ -215,11 +215,15 @@ impl Inner {
         body: Option<ByteStream>,
     ) -> Result<Response> {
         let call = route.protocol.write_call(&request)?;
+        // The stats group: the repository a signed URL or a verified token names.
+        let mut group = None;
         let outcome = match &call {
             WriteCall::Download { record, range } => {
-                return self
+                let mut response = self
                     .serve_record(&route, &request, record, range.as_deref())
-                    .await;
+                    .await?;
+                response.body_mut().note_mut().group = Some(record.repository.clone());
+                return Ok(response);
             }
             WriteCall::Upload {
                 upload,
@@ -232,16 +236,23 @@ impl Inner {
                 let declared = request.headers.get("content-length");
                 let declared = declared.and_then(|length| length.trim().parse().ok());
                 let body = Declared { body, declared };
+                group = Some(upload.record.repository.clone());
                 self.upload(&route, upload, block.as_deref(), *limit, body)
                     .await?
             }
-            WriteCall::Assemble { upload, blocks } => self.assemble(&route, upload, blocks).await?,
+            WriteCall::Assemble { upload, blocks } => {
+                group = Some(upload.record.repository.clone());
+                self.assemble(&route, upload, blocks).await?
+            }
             WriteCall::Reserve {
                 token,
                 key,
                 version,
             } => match self.scope(&route, token).await? {
-                Ok(scope) => self.reserve(&route, &scope, key, version).await?,
+                Ok(scope) => {
+                    group = Some(scope.repository.clone());
+                    self.reserve(&route, &scope, key, version).await?
+                }
                 Err(refused) => refused,
             },
             WriteCall::Finalize {
@@ -250,7 +261,10 @@ impl Inner {
                 version,
                 size,
             } => match self.scope(&route, token).await? {
-                Ok(scope) => self.finalize(&route, &scope, key, version, *size).await?,
+                Ok(scope) => {
+                    group = Some(scope.repository.clone());
+                    self.finalize(&route, &scope, key, version, *size).await?
+                }
                 Err(refused) => refused,
             },
             WriteCall::Lookup {
@@ -258,7 +272,10 @@ impl Inner {
                 keys,
                 version,
             } => match self.scope(&route, token).await? {
-                Ok(scope) => self.find(&route, &scope, keys, version).await?,
+                Ok(scope) => {
+                    group = Some(scope.repository.clone());
+                    self.find(&route, &scope, keys, version).await?
+                }
                 Err(refused) => refused,
             },
         };
@@ -277,6 +294,7 @@ impl Inner {
         }
         // Worded by the protocol already: the router's error wording leaves it alone.
         response.body_mut().note_mut().verbatim = true;
+        response.body_mut().note_mut().group = group;
         Ok(with_outcome(response, "write", None))
     }
 
@@ -779,6 +797,7 @@ impl Inner {
         let mut headers = Headers::new();
         headers.append("content-type", "application/octet-stream");
         let mut entry = new_entry(uploaded.digest, uploaded.size, headers, now);
+        entry.group = Some(record.repository.clone());
         entry.validators.etag = Some(format!("\"{}\"", uploaded.digest));
         entry.validators.last_modified = Some(httpdate::fmt_http_date(now));
         // The upload's blob is pinned until the entry refers to it, so the orphan sweep cannot
@@ -793,6 +812,11 @@ impl Inner {
         if !committed {
             return Ok(WriteOutcome::Exists);
         }
+        let (cache, size) = (route.name.as_str(), uploaded.size);
+        self.metrics.actions.saved(cache, size);
+        self.metrics
+            .stats
+            .saved(cache, Some(&record.repository), size);
         Ok(WriteOutcome::Committed {
             id: entry_id(&uploaded.digest),
         })
@@ -926,6 +950,7 @@ impl Inner {
             rewrite: false,
             group: None,
             fresh_after: Vec::new(),
+            stats_type: None,
         };
         loop {
             let Some(Cached::Entry(entry)) = self.lookup(&HashedKey::new(at.clone())).await? else {

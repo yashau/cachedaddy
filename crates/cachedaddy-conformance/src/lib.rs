@@ -167,6 +167,7 @@ macro_rules! metadata_store_tests {
             stats_flushes_add_up,
             stats_queries_filter_and_order,
             stats_pruned_by_period,
+            stats_start_is_the_first_cache_row,
             concurrent_stats_flushes_sum,
             group_usage_follows_the_entries,
             concurrent_group_writers_keep_counts,

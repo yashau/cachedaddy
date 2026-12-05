@@ -168,6 +168,7 @@ impl Git {
             rewrite: false,
             group: Some(group(repo)),
             fresh_after: Vec::new(),
+            stats_type: None,
         })
     }
 
@@ -231,6 +232,7 @@ impl Git {
             rewrite: false,
             group: Some(group(repo)),
             fresh_after: Vec::new(),
+            stats_type: None,
         })
     }
 }

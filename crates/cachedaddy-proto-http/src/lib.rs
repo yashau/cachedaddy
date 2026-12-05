@@ -164,6 +164,7 @@ impl Http {
             rewrite: self.config.rewrite_links && class != Class::PassThrough,
             group: self.group(normal),
             fresh_after: Vec::new(),
+            stats_type: None,
         })
     }
 
@@ -196,6 +197,7 @@ impl Http {
             rewrite: false,
             group: Some(format!("{owner}/{repo}")),
             fresh_after: Vec::new(),
+            stats_type: None,
         })
     }
 }

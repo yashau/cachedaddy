@@ -232,6 +232,7 @@ impl Rpm {
             rewrite: false,
             group,
             fresh_after,
+            stats_type: None,
         }
     }
 }

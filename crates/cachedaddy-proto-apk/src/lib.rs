@@ -152,6 +152,7 @@ impl cachedaddy_api::Protocol for Apk {
             rewrite: false,
             group,
             fresh_after: Vec::new(),
+            stats_type: None,
         })
     }
 

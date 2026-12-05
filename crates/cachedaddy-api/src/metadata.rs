@@ -161,6 +161,36 @@ pub trait MetadataStore: EvictionView {
         days_before: SystemTime,
     ) -> BoxFuture<'_, Result<u64>>;
 
+    /// The start of the earliest bucket of `period` that has a whole-cache row (of `cache`, if
+    /// given): where the kept history begins. Every flush writes each configured cache's row,
+    /// traffic or not, so this is the bucket the history started in, or the oldest retention
+    /// kept. `None` if there is none.
+    ///
+    /// The default reads every such row; a backend answers it from the start of its index.
+    ///
+    /// # Errors
+    ///
+    /// The backend's error.
+    fn stats_start(
+        &self,
+        period: crate::Period,
+        cache: Option<CacheName>,
+    ) -> BoxFuture<'_, Result<Option<SystemTime>>> {
+        Box::pin(async move {
+            let rows = self
+                .stats(StatsQuery {
+                    period,
+                    from: SystemTime::UNIX_EPOCH,
+                    to: SystemTime::UNIX_EPOCH + Duration::from_secs(u64::from(u32::MAX) * 4),
+                    cache,
+                    kind: Some(crate::DimensionKind::Cache),
+                    name: None,
+                })
+                .await?;
+            Ok(rows.iter().map(|row| row.start).min())
+        })
+    }
+
     /// How many entries `cache` has.
     ///
     /// # Errors

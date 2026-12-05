@@ -48,6 +48,7 @@ impl Protocol for Proto {
             rewrite: false,
             group: None,
             fresh_after: Vec::new(),
+            stats_type: None,
         };
         match kind {
             // `j`: its errors are worded by the protocol; `q`: so are they, and a final 401 or

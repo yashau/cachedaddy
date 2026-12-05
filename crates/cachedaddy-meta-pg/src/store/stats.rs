@@ -33,13 +33,14 @@ pub(super) struct StatsColumns {
     caches: Vec<String>,
     kinds: Vec<&'static str>,
     names: Vec<String>,
-    counts: [Vec<i64>; 12],
+    counts: [Vec<i64>; StatsCounts::LEN],
     storage: Vec<Option<i64>>,
 }
 
 impl StatsColumns {
     pub(super) fn of(rows: &[StatsRow]) -> Self {
-        let mut counts: [Vec<i64>; 12] = std::array::from_fn(|_| Vec::with_capacity(rows.len()));
+        let mut counts: [Vec<i64>; StatsCounts::LEN] =
+            std::array::from_fn(|_| Vec::with_capacity(rows.len()));
         for row in rows {
             for (column, count) in counts.iter_mut().zip(row.counts.counts()) {
                 column.push(stored_count(count));
@@ -58,21 +59,9 @@ impl StatsColumns {
     }
 }
 
-/// The stats columns, as the `add_stats` statement names them, in `StatsCounts::counts` order.
-pub(super) const STATS_COUNTS: [&str; 12] = [
-    "requests",
-    "hits",
-    "misses",
-    "revalidated",
-    "stale",
-    "coalesced",
-    "negative",
-    "errors",
-    "bytes_served",
-    "upstream_bytes",
-    "upstream_errors",
-    "evictions",
-];
+/// The stats columns, as the `add_stats` statement names them, in `StatsCounts::counts` order:
+/// the counts' own names.
+pub(super) const STATS_COUNTS: [&str; StatsCounts::LEN] = StatsCounts::NAMES;
 
 /// Adds a flush's rows to one table's bucket at `start`: one statement, rows in key order.
 pub(super) async fn add_stats(
@@ -91,10 +80,11 @@ pub(super) async fn add_stats(
         .map(|c| format!("{c} = s.{c} + excluded.{c}"))
         .collect::<Vec<_>>()
         .join(", ");
+    let storage = STATS_COUNTS.len() + 5;
     let statement = format!(
         "insert into {table} as s (start, cache, kind, name, {counts}, storage_bytes) \
-         select $1, t.* from unnest($2::text[], $3::text[], $4::text[], {arrays}, $17::int8[]) \
-         as t order by 2, 3, 4 \
+         select $1, t.* from unnest($2::text[], $3::text[], $4::text[], {arrays}, \
+         ${storage}::int8[]) as t order by 2, 3, 4 \
          on conflict (start, cache, kind, name) do update set {sums}, \
          storage_bytes = coalesce(excluded.storage_bytes, s.storage_bytes)"
     );
@@ -117,7 +107,7 @@ pub(super) type StatsColumnsRow = (i64, String, String, String, Vec<i64>, Option
 pub(super) fn stats_row(row: StatsColumnsRow) -> Result<StatsRow> {
     let count = |n: i64| u64::try_from(n).map_err(|_| corrupt("a stats count is negative"));
     let (start, cache, kind, name, stored, storage) = row;
-    let mut counts = [0; 12];
+    let mut counts = [0; StatsCounts::LEN];
     if stored.len() != counts.len() {
         return Err(corrupt("a stats row has the wrong number of counts"));
     }

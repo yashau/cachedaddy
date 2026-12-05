@@ -125,9 +125,9 @@ pub async fn export_from(pool: &PgPool, out: impl Write) -> Result<Counts> {
     }
     for (period, table) in [(Period::Hour, "stats_hourly"), (Period::Day, "stats_daily")] {
         let query = format!(
-            "select start, cache, kind, name, requests, hits, misses, revalidated, stale, \
-             coalesced, negative, errors, bytes_served, upstream_bytes, upstream_errors, \
-             evictions, storage_bytes from {table} order by start, cache, kind, name"
+            "select start, cache, kind, name, array[{counts}] as counts, storage_bytes \
+             from {table} order by start, cache, kind, name",
+            counts = StatsCounts::NAMES.join(", ")
         );
         let mut rows =
             sqlx::query_as::<_, StatsColumns>(sqlx::AssertSqlSafe(query)).fetch(&mut *tx);
@@ -146,18 +146,8 @@ struct StatsColumns {
     cache: String,
     kind: String,
     name: String,
-    requests: i64,
-    hits: i64,
-    misses: i64,
-    revalidated: i64,
-    stale: i64,
-    coalesced: i64,
-    negative: i64,
-    errors: i64,
-    bytes_served: i64,
-    upstream_bytes: i64,
-    upstream_errors: i64,
-    evictions: i64,
+    /// In `StatsCounts::counts` order.
+    counts: Vec<i64>,
     storage_bytes: Option<i64>,
 }
 
@@ -165,6 +155,15 @@ fn stats_of(period: Period, row: &StatsColumns) -> Result<DumpStats> {
     let count = |stored: i64| {
         u64::try_from(stored).map_err(|_| crate::store::corrupt("a negative stats count"))
     };
+    let mut counts = [0; StatsCounts::LEN];
+    if row.counts.len() != counts.len() {
+        return Err(crate::store::corrupt(
+            "a stats row has the wrong number of counts",
+        ));
+    }
+    for (slot, &stored) in counts.iter_mut().zip(&row.counts) {
+        *slot = count(stored)?;
+    }
     Ok(DumpStats {
         period,
         start_s: u64::try_from(row.start)
@@ -172,23 +171,7 @@ fn stats_of(period: Period, row: &StatsColumns) -> Result<DumpStats> {
         cache: cache_name(&row.cache)?,
         dimension: Dimension::from_stored(&row.kind, &row.name)
             .ok_or_else(|| crate::store::corrupt("a stats row of an unknown kind"))?,
-        counts: StatsCounts::from_counts(
-            [
-                count(row.requests)?,
-                count(row.hits)?,
-                count(row.misses)?,
-                count(row.revalidated)?,
-                count(row.stale)?,
-                count(row.coalesced)?,
-                count(row.negative)?,
-                count(row.errors)?,
-                count(row.bytes_served)?,
-                count(row.upstream_bytes)?,
-                count(row.upstream_errors)?,
-                count(row.evictions)?,
-            ],
-            row.storage_bytes.map(count).transpose()?,
-        ),
+        counts: StatsCounts::from_counts(counts, row.storage_bytes.map(count).transpose()?),
     })
 }
 
@@ -355,14 +338,16 @@ async fn insert_stats(conn: &mut PgConnection, number: usize, row: &DumpStats) -
             ))
         })
     };
+    let values = (1..=StatsCounts::LEN + 5)
+        .map(|i| format!("${i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
     let query = format!(
-        "insert into {table} (start, cache, kind, name, requests, hits, misses, revalidated, \
-         stale, coalesced, negative, errors, bytes_served, upstream_bytes, upstream_errors, \
-         evictions, storage_bytes) \
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) \
-         on conflict (start, cache, kind, name) do nothing"
+        "insert into {table} (start, cache, kind, name, {counts}, storage_bytes) \
+         values ({values}) on conflict (start, cache, kind, name) do nothing",
+        counts = StatsCounts::NAMES.join(", ")
     );
-    // The table is one of two names, never input.
+    // The table is one of two names and the columns the counts' names, never input.
     let mut insert = sqlx::query(sqlx::AssertSqlSafe(query))
         .bind(big(row.start_s)?)
         .bind(row.cache.as_str())

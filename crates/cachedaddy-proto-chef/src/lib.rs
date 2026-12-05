@@ -95,6 +95,7 @@ impl Chef {
             rewrite,
             group: group.map(str::to_owned),
             fresh_after: Vec::new(),
+            stats_type: None,
         }
     }
 

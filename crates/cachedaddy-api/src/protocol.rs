@@ -859,6 +859,10 @@ pub struct Plan {
     /// "Hash Sum mismatch"). Empty for no such bond. When none of them is cached, the entry is
     /// revalidated whatever its TTL. Other classes ignore it.
     pub fresh_after: Vec<CacheKey>,
+    /// The type of request the stats history counts it under beside its group (an OCI
+    /// `manifest` or `blob`), if the protocol names one. A few names fixed in the protocol's
+    /// code, never derived from the request, so their number stays small.
+    pub stats_type: Option<&'static str>,
 }
 
 /// How an object is cached.

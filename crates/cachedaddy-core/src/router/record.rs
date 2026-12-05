@@ -111,11 +111,16 @@ impl Tap for Record {
         if let Some(route) = &self.cache {
             let tallies = &self.metrics.cache.requests.tallies;
             tallies.add(route, Count::BytesServed, self.bytes);
+            // A write names its group once its token or signed URL is verified (the Actions
+            // cache's repository), in the note; any other request when it is classified.
+            let group = self.group.get().or(self.note.group.as_ref());
             self.metrics.stats.request(&Finished {
                 cache: route.name.as_str(),
-                group: self.group.get().map(String::as_str),
+                group: group.map(String::as_str),
+                kind: self.stats_type.get().copied(),
                 client: self.client,
                 result,
+                stale: stale_fetched_at_ms.is_some(),
                 status: self.status,
                 bytes: self.bytes,
             });

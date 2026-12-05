@@ -144,6 +144,7 @@ impl Go {
             rewrite: false,
             group: Some(group),
             fresh_after: Vec::new(),
+            stats_type: None,
         })
     }
 
@@ -193,6 +194,7 @@ impl Go {
             rewrite: false,
             group: group.or_else(|| Some(format!("sumdb/{name}"))),
             fresh_after: Vec::new(),
+            stats_type: None,
         })
     }
 }
