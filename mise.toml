@@ -626,7 +626,7 @@ description = "Tests of fuzz-check's crash report: the panic and the crashing in
 run = "scripts/fuzz-check.test.sh"
 
 [tasks."test:assign-alerts"]
-description = "Tests of assign-alerts: open alerts with no assignee listed per kind, each assigned, failures reported"
+description = "Tests of assign-alerts: open code scanning alerts with no assignee listed, each assigned, failures reported"
 run = "scripts/assign-alerts.test.sh"
 
 [tasks."release:next"]

@@ -3,12 +3,11 @@ name: Alerts
 # Assigns every open, unassigned code scanning alert on main to one person: the repository
 # variable ALERTS_ASSIGNEE, or else the repository's owner. GitHub assigns no alert by itself, and
 # no alert event (code_scanning_alert, dependabot_alert) can start a workflow, so this runs when
-# a code scanning analysis (CodeQL's default setup, the workflow named "CodeQL") finishes, on each
+# a code scanning analysis (the workflow named "CodeQL") finishes, on each
 # push to main to catch up anything an earlier run missed, and by hand. Not part of the gate.
 #
-# Dependabot alerts are not assigned here: a workflow's GITHUB_TOKEN can only read them
-# (`vulnerability-alerts` has no write), and assigning one needs a person's or an app's token.
-# Dependabot's own pull requests are assigned by .github/dependabot.yml.
+# Dependabot alerts are not assigned here: each comes with a security-update pull request, which
+# .github/dependabot.yml assigns to the owner.
 on:
   # zizmor flags workflow_run because a privileged run that checks out and runs the triggering
   # run's code is a known hole. Nothing of the triggering run is used here: the run is main's
@@ -48,4 +47,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
           ASSIGNEE: ${{ vars.ALERTS_ASSIGNEE || github.repository_owner }}
-        run: scripts/assign-alerts.sh "$REPOSITORY" code-scanning "$ASSIGNEE"
+        run: scripts/assign-alerts.sh "$REPOSITORY" "$ASSIGNEE"

@@ -30,7 +30,8 @@ Code comments cite the docs by section name: `(the docs, *Compression*)`.
   and sets what both kinds of Dependabot pull request get: the owner assigned, grouped per
   ecosystem. `alerts.yml` assigns every open, unassigned code scanning alert to the variable
   `ALERTS_ASSIGNEE` or else the owner (`scripts/assign-alerts.sh`), after each CodeQL run on
-  main and each push to main; a workflow's token cannot assign Dependabot alerts. The Rust
+  main and each push to main. Dependabot alerts are covered by their security-update pull
+  requests, which `dependabot.yml` assigns to the owner. The Rust
   toolchain and mise's tools are not Dependabot's: move them by hand.
 - Scratch files stay out of the repository and out of a RAM-backed `/tmp`. Never `rm -rf`;
   delete by exact path.
