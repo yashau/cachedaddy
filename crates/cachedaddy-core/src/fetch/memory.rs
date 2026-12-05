@@ -342,6 +342,26 @@ impl Memory {
         }
     }
 
+    /// Puts back touches taken that the store did not record (it failed), each keeping the later
+    /// of its time and one recorded since, for the next flush. Unlike [`Self::touch`] this does
+    /// not ask for an early flush: one that fails again would only spin.
+    pub(crate) fn put_back_touches(&self, touches: Vec<Touch>) {
+        let mut inner = self.lock();
+        let inner = &mut *inner;
+        for Touch { key, at } in touches {
+            let key = HashedKey::new(key);
+            if let Some(last) = inner.touches.get_mut(&key) {
+                *last = (*last).max(at);
+                continue;
+            }
+            inner.touch_bytes +=
+                TOUCH_OVERHEAD + (key.cache.as_str().len() + key.key.as_str().len()) as u64;
+            inner.touches.insert(key, at);
+        }
+        let room = self.room(inner);
+        Self::shrink(inner, room);
+    }
+
     /// Every pending touch, taken.
     pub(crate) fn take_touches(&self) -> Vec<Touch> {
         let mut inner = self.lock();
@@ -513,5 +533,24 @@ mod tests {
         assert_eq!(touches.len(), 1);
         assert_eq!(touches[0].at, late);
         assert_eq!(memory.take_touches(), Vec::new());
+    }
+
+    /// Touches put back after a failed flush are taken by the next, each at the later of its
+    /// time and one recorded meanwhile.
+    #[test]
+    fn touches_put_back_are_flushed_next_with_the_latest_time() {
+        let memory = Memory::new(1 << 20, 0).unwrap();
+        let early = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        let late = SystemTime::UNIX_EPOCH + Duration::from_secs(2);
+        memory.touch(&key(0), early);
+        memory.touch(&key(1), late);
+        let failed = memory.take_touches();
+        memory.touch(&key(0), late);
+        memory.put_back_touches(failed);
+        let mut touches = memory.take_touches();
+        touches.sort_by(|a, b| a.key.key.as_str().cmp(b.key.key.as_str()));
+        let times: Vec<_> = touches.iter().map(|t| t.at).collect();
+        assert_eq!(times, [late, late]);
+        assert_eq!(touches.len(), 2);
     }
 }
