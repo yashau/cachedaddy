@@ -36,7 +36,7 @@ use self::shared::{Fleet, Lease, Ledger, Shared};
 use super::ratelimit::Signal;
 
 /// How many slots a window is counted in. A request leaves the count once its slot is wholly
-/// older than the window, so a budget comes back at most a sixteenth of a window late.
+/// older than the window, so a budget comes back at most a thirty-second of a window late.
 pub(crate) const SLOTS: u64 = cachedaddy_api::BUDGET_SLOTS;
 
 /// The counters a window keeps: its slots and the current one.
@@ -369,7 +369,7 @@ mod tests {
                     "every {step} ms: {within} within 1 s of {start:?}"
                 );
             }
-            // At most a sixteenth of a window late: nearly the whole budget is used.
+            // At most a thirty-second of a window late: nearly the whole budget is used.
             assert!(sent.len() >= 40, "every {step} ms: {}", sent.len());
         }
         assert_eq!(SLOTS, 32);

@@ -24,7 +24,7 @@ deny_file = "/etc/cachedaddy/npm-deny.txt"
 ```
 
 It goes through the protocol hooks the minimum release age uses (`Protocol::aged`, `withhold`),
-so where a protocol rewrites listings for `min_age` (npm, PyPI, crates, Go, Composer, pub, NuGet, Ansible Galaxy; not a
+so where a protocol rewrites listings for `min_age` (npm, PyPI, crates, Go, Composer, RubyGems, Hex, pub, NuGet, Ansible Galaxy; not a
 listing of several packages, such as conda's repodata, whose denied files are refused at their
 download alone):
 - *Listings* are served without the denied versions, so a range resolves to another one, and a
@@ -58,6 +58,9 @@ then fails on it).
 | OCI | manifests, by tag or digest (blobs are named by a refused manifest) | `<registry>/<name>` as the stats group names it (`docker.io/library/alpine`), lowercase; the tag as written (`v1.2` and `1.2` are two tags), or `sha256:<hex>` |
 | Maven | a version's files, a release's or a SNAPSHOT's, with their checksums and signatures | `groupId:artifactId` and the base version, compared as Maven's `ComparableVersion` does: case, trailing zeros and a final `final`, `ga` or `release` qualifier ignored (`1.0`, `1.0.0` and `1.0-Final` are one version) |
 | TUF | a consistent snapshot's target files (`targets/<dir>/<hex>.<name>`) | the target `<dir>/<name>` and its digest, lowercase |
+| Chef | a version's archive (`/api/v1/cookbooks/<name>/versions/<version>/download`; `latest` is not judged) | the cookbook and the version with dots (Berkshelf's `7_5_22` is `7.5.22`) |
+| Conan | a recipe or package revision's files (not its `metadata/` files) | the recipe's name and version |
+| Swift | a release's archive and manifests | `scope.name` in lowercase and the version |
 
 Cached copies of a denied version are kept, never served while it is denied; `POST /purge` (see
 [*Eviction*](/concepts/eviction/overview)) drops them if wanted. The generic cache names no versions, so it has no denylist.

@@ -38,8 +38,9 @@ pub(super) fn serving(caches: usize) -> String {
 /// Applies a reloaded configuration: the caches' protocols are built anew and the route table
 /// swapped; listeners follow (see [`Server::reload`]); the shutdown grace period is taken; the
 /// caches' own eviction limits (`max_size`, `max_idle`) apply, and `[log] level` (unless
-/// `serve --log-level` set it). The rest (the log format, `[limits]`,
-/// `[eviction]`, storage, exporters, `[admin]`) needs a restart.
+/// `serve --log-level` set it). The rest needs a restart: the sections in
+/// [`config::RESTART_ONLY`], and what [`Server::reload`] lists (`[admin]`, a kept listener's
+/// `max_connections` and `ipv6_only`, `[docs] openapi` on the admin listener).
 /// Returns the number of caches if it was applied, `None` (logged) if it was rejected.
 pub(super) async fn reload(
     running: &Running<'_>,
