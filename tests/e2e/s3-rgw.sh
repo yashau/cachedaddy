@@ -41,7 +41,7 @@
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
 # shellcheck disable=SC2016
 E2E_UNIT=${E2E_RGW_UNIT:-cachedaddy-rgw}
-E2E_ADMIN=${E2E_RGW_ADMIN:-127.0.0.1:28122}
+E2E_ADMIN=${E2E_RGW_ADMIN:-127.0.0.1:28261}
 # shellcheck source=lib.sh
 . "$(dirname "$0")/lib.sh"
 # A failed check is recorded as a FAIL, and the run goes on.
@@ -50,11 +50,11 @@ set +e
 E2E_BINARY=${E2E_BINARY:-cachedaddy/target/release/cachedaddy} # on the server, from its home
 S3_ENV=${E2E_S3_ENV:-/etc/cachedaddy-test/s3.env}
 S3_PREFIX=${E2E_S3_PREFIX:-s3-rgw-test/}
-PORT=${E2E_RGW_PORT:-18122}
+PORT=${E2E_RGW_PORT:-18261}
 PART_SIZE=${E2E_RGW_PART_SIZE:-16MiB}
 DIR=${E2E_RGW_CLIENT_DIR:-e2e-rgw} # on the client, under its home
 CLIENT_ADDR=${E2E_CLIENT_ADDR:-${E2E_CLIENT#*@}}
-ORIGIN_PORT=${E2E_RGW_ORIGIN_PORT:-18191}
+ORIGIN_PORT=${E2E_RGW_ORIGIN_PORT:-18262}
 BIG_MIB=${E2E_RGW_BIG_MIB:-1024}
 NPM_HOST=${E2E_RGW_NPM_HOST:-npm.rgw.test}
 OCI_HOST=${E2E_RGW_OCI_HOST:-oci.rgw.test}

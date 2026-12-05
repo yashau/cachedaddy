@@ -108,6 +108,17 @@ impl Protocol for Proto {
                 plan.upstreams
                     .insert(0, upstream(format!("{}/{rest}", self.dead)));
             }
+            // `u` and `un`: first an upstream that answers 404, then the object's; `u`'s 404
+            // moves on to it ([`Proto::missing_tries_next`]), `un`'s stands.
+            "u" | "un" => {
+                plan.upstreams
+                    .insert(0, upstream(format!("{}/missing", self.upstream)));
+                if kind == "u" {
+                    for upstream in &mut plan.upstreams {
+                        upstream.headers.append("x-kind", kind);
+                    }
+                }
+            }
             // `x/<path>`: planned from the document at `/<path>`, which names the object's path.
             "x" => {
                 plan.class = Class::Dependent;
@@ -204,7 +215,11 @@ impl Protocol for Proto {
         challenge: &Challenge,
     ) -> Option<TokenRequest> {
         let realm = challenge.param("realm")?;
-        let scope = challenge.param("scope")?;
+        // A `/repo/<name>/` object's scope is named from its URL when the challenge names none.
+        let scope = challenge
+            .param("scope")
+            .map(str::to_owned)
+            .or_else(|| repo_scope(&upstream.url))?;
         // `/own/` objects take the protocol's own credentials, not the cache's.
         let own = upstream.url.contains("/own/");
         Some(TokenRequest {
@@ -219,8 +234,10 @@ impl Protocol for Proto {
     }
 
     fn token_scope(&self, upstream: &UpstreamRequest) -> Option<String> {
-        (upstream.url.contains("/scoped/") || upstream.url.contains("/own/"))
-            .then(|| "repo:pull".to_owned())
+        if upstream.url.contains("/scoped/") || upstream.url.contains("/own/") {
+            return Some("repo:pull".to_owned());
+        }
+        repo_scope(&upstream.url)
     }
 
     fn head_validator(&self, plan: &Plan) -> Option<&'static str> {
@@ -303,6 +320,10 @@ impl Protocol for Proto {
 
     fn redirect_fields(&self, _upstream: &UpstreamRequest) -> &'static [&'static str] {
         &["x-sum-sha1"]
+    }
+
+    fn missing_tries_next(&self, upstream: &UpstreamRequest) -> bool {
+        upstream.headers.get("x-kind") == Some("u")
     }
 
     fn redirect_keeps_post(&self, upstream: &UpstreamRequest) -> bool {
@@ -396,4 +417,11 @@ impl Protocol for Proto {
             expires_in: expires.parse().ok().map(Duration::from_secs),
         })
     }
+}
+
+/// The scope of a `/repo/<name>/` object: `repo:<name>:pull`, one per repository.
+fn repo_scope(url: &str) -> Option<String> {
+    let (_, rest) = url.split_once("/repo/")?;
+    let (name, _) = rest.split_once('/')?;
+    Some(format!("repo:{name}:pull"))
 }

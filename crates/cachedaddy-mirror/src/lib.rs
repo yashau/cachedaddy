@@ -1,5 +1,5 @@
-//! What the protocols that mirror package repositories by path (apt, rpm, apk, freebsd) share:
-//! a repository's place below the cache ([`RepoPath`]), its upstream root and ordered mirrors
+//! What the protocols that mirror package repositories by path (apt, rpm, apk, freebsd, cran, cpan)
+//! share: a repository's place below the cache ([`RepoPath`]), its upstream root and ordered mirrors
 //! ([`Upstreams`]), the allowlist of paths below it ([`Pattern`]), the one spelling a request
 //! path is keyed by ([`path`]), and which repository a request is for, by its own path or, for a
 //! request naming an upstream's host (a client using the cache as its proxy), by that upstream's

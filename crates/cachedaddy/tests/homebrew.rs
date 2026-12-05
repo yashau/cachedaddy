@@ -441,13 +441,18 @@ async fn bottles_and_their_manifests_come_from_ghcr_verified_and_kept() {
     }
     let again = cache.get(&manifest_path, &accept).await;
     assert_eq!(again.body, manifest.as_bytes());
-    // The manifest met the challenge; the bottle, of the same repository, used its token
-    // straight away. Neither is asked again once kept.
+    // The first repository (`liar`) met ghcr.io's challenge; the manifest, of a new one, had its
+    // token fetched for that challenge before it was sent, and the bottle, of the same
+    // repository, used that token: neither met a 401. Neither is asked again once kept.
+    assert_eq!(
+        cache.upstream.authorizations(&manifest_path),
+        ["Bearer anonymous"]
+    );
     assert_eq!(
         cache.upstream.authorizations(&bottle_path),
         ["Bearer anonymous"]
     );
-    assert_eq!(cache.upstream.count(&manifest_path), 2);
+    assert_eq!(cache.upstream.count(&manifest_path), 1);
     cache.stop().await;
 }
 

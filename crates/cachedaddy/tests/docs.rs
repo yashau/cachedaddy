@@ -13,7 +13,9 @@
     feature = "proto-apt",
     feature = "proto-composer",
     feature = "proto-conda",
+    feature = "proto-cpan",
     feature = "proto-crates",
+    feature = "proto-cran",
     feature = "proto-freebsd",
     feature = "proto-git",
     feature = "proto-go",
@@ -126,6 +128,26 @@ name = "hex"
 type = "hex"
 hosts = ["cache.example.org"]
 path_prefix = "/hex"
+
+[[cache]]
+name = "cpan"
+type = "cpan"
+hosts = ["cache.example.org"]
+path_prefix = "/cpan"
+
+[[cache.repository]]
+path = "/"
+upstream = "https://www.cpan.org"
+
+[[cache]]
+name = "cran"
+type = "cran"
+hosts = ["cache.example.org"]
+path_prefix = "/cran"
+
+[[cache.repository]]
+path = "/"
+upstream = "https://cloud.r-project.org"
 
 [[cache]]
 name = "terraform"
