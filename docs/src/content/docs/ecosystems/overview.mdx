@@ -35,5 +35,5 @@ grouping for stats (package, image, module...). Defaults below are configurable 
 | http | per pattern; by preset (see [*Generic HTTP*](/ecosystems/http)); a tagged GitHub release asset verified by its release's JSON | per pattern (10 min); the GitHub API's release listings (5 min, ETag) and a release's JSON (1 h) | a listing's `Link` pointed at the cache (`github-api`) |
 
 Codeload tarballs, mise's version lists, GitHub release downloads, the GitHub API's release
-listings, Homebrew's JSON API and the Go vulnerability database ([*Go vulnerability database*](/ecosystems/govulndb)) are presets of the generic `http` module (see [*Generic HTTP*](/ecosystems/http)). The Maven module verifies an artefact against the SHA-256
+listings, Homebrew's JSON API, the Go vulnerability database ([*Go vulnerability database*](/ecosystems/govulndb)) and Julia's package servers ([*Julia*](/ecosystems/julia)) are presets of the generic `http` module (see [*Generic HTTP*](/ecosystems/http)). The Maven module verifies an artefact against the SHA-256
 its repository gives, in a field or a `.sha256` file, before committing it (see [*Maven*](/ecosystems/maven)).

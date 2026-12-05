@@ -3191,6 +3191,326 @@
         ]
       }
     },
+    "/julia/artifact/{sha}": {
+      "get": {
+        "operationId": "julia-5-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "sha",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Served as `/artifact/{sha}` below the upstream",
+        "tags": [
+          "julia"
+        ]
+      },
+      "head": {
+        "operationId": "julia-5-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "sha",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Served as `/artifact/{sha}` below the upstream",
+        "tags": [
+          "julia"
+        ]
+      }
+    },
+    "/julia/package/{part}/{sha2}": {
+      "get": {
+        "operationId": "julia-4-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "part",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "sha2",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Served as `/package/*/{sha}` below the upstream",
+        "tags": [
+          "julia"
+        ]
+      },
+      "head": {
+        "operationId": "julia-4-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "part",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "sha2",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Served as `/package/*/{sha}` below the upstream",
+        "tags": [
+          "julia"
+        ]
+      }
+    },
+    "/julia/registries": {
+      "get": {
+        "operationId": "julia-0-get",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Served as `/registries` below the upstream",
+        "tags": [
+          "julia"
+        ]
+      },
+      "head": {
+        "operationId": "julia-0-head",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Served as `/registries` below the upstream",
+        "tags": [
+          "julia"
+        ]
+      }
+    },
+    "/julia/registries.conservative": {
+      "get": {
+        "operationId": "julia-1-get",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Served as `/registries.conservative` below the upstream",
+        "tags": [
+          "julia"
+        ]
+      },
+      "head": {
+        "operationId": "julia-1-head",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Served as `/registries.conservative` below the upstream",
+        "tags": [
+          "julia"
+        ]
+      }
+    },
+    "/julia/registries.eager": {
+      "get": {
+        "operationId": "julia-2-get",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Served as `/registries.eager` below the upstream",
+        "tags": [
+          "julia"
+        ]
+      },
+      "head": {
+        "operationId": "julia-2-head",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Served as `/registries.eager` below the upstream",
+        "tags": [
+          "julia"
+        ]
+      }
+    },
+    "/julia/registry/{part}/{sha2}": {
+      "get": {
+        "operationId": "julia-3-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "part",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "sha2",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Served as `/registry/*/{sha}` below the upstream",
+        "tags": [
+          "julia"
+        ]
+      },
+      "head": {
+        "operationId": "julia-3-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "part",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "sha2",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Served as `/registry/*/{sha}` below the upstream",
+        "tags": [
+          "julia"
+        ]
+      }
+    },
     "/llms.txt": {
       "get": {
         "operationId": "document-llms-txt",
@@ -6214,6 +6534,14 @@
         "url": "https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/huggingface.mdx"
       },
       "name": "huggingface"
+    },
+    {
+      "description": "The Julia package server cache at `https://cache.example.org/julia/`. No credentials needed.",
+      "externalDocs": {
+        "description": "Julia package server: layout, freshness and every client's settings",
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/julia.mdx"
+      },
+      "name": "julia"
     },
     {
       "description": "The Maven repository cache at `https://cache.example.org/maven2/`. No credentials needed.",
