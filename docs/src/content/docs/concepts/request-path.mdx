@@ -13,7 +13,9 @@ sidebar:
 2. **Route.** Methods other than GET, HEAD, POST and PUT get 405. The router picks one cache by
    Host (HTTP/2's authority, or a trusted proxy's forwarded host) and the longest matching path
    prefix, matched by whole segments (`/pypi` matches `/pypi/x`, not `/pypix`). Unknown names and
-   paths get 404 naming the host and path. Aliases are extra names on the same cache (R16); the
+   paths get 404 naming the host and path, or on a plain-HTTP listener with `redirect_to_https`
+   a 308 to the same URL over HTTPS when a TLS listener serves it (see [*TLS and
+   listeners*](/network/tls)). Aliases are extra names on the same cache (R16); the
    request's `base_url` is the scheme, the authority and the prefix, so rewritten documents
    follow the alias the client used. The authority is normalised once, here, for both the route
    and `base_url`, so that one name spelled several ways is one entry: the host lowercase,

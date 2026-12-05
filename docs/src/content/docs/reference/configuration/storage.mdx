@@ -23,13 +23,13 @@ See [the blob store](/concepts/storage/blob-store), [the S3 store](/concepts/sto
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `endpoint` | string | AWS's endpoint for the region | The store's URL, `https://...` (or `http://...`, sent in the clear), with no path. |
+| `endpoint` | string | the AWS environment (`AWS_ENDPOINT`), else AWS's endpoint for the region | The store's URL, `https://...` (or `http://...`, sent in the clear), with no path. |
 | `region` | string | the environment, else `us-east-1` | The region requests are signed for. |
 | `bucket` | string | required | The bucket. It must exist. |
 | `prefix` | string | `""` | A key prefix every object is stored under, so a bucket can be shared: path segments, stored with a trailing `/`. |
-| `access_key_id` | secret | none | The access key; give it with `secret_access_key`, or neither. |
+| `access_key_id` | secret | the AWS environment and credential chain | The access key; give it with `secret_access_key`, or neither. With neither, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, then web identity, the ECS and EKS container endpoints and the instance metadata service supply them (see [the S3 store](/concepts/storage/s3)). |
 | `secret_access_key` | secret | none | The secret key. |
-| `session_token` | secret | none | A session token for temporary keys. |
+| `session_token` | secret | none | A session token for temporary keys. Needs `access_key_id` and `secret_access_key`. |
 | `url_style` | string | `"path"` | `path` (`https://endpoint/bucket/key`, what self-hosted stores expect) or `virtual-hosted` (`https://bucket.endpoint/key`). |
 | `ca_file` | path | none | A PEM file of CA certificates trusted besides the built-in Mozilla roots. |
 | `part_size` | size | `"16MiB"` | Objects up to this size go up in one `PutObject`; larger ones in parts of this size. 5 MiB to 5 GiB; raised for an object that would need more than 10,000 parts. |

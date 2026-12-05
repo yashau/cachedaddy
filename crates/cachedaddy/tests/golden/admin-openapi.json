@@ -737,7 +737,7 @@
         "operationId": "log-level",
         "parameters": [
           {
-            "description": "the level: `debug`, `info`, `warning` (or `warn`), `error`, `trace`, or `tracing` filter directives such as `info,cachedaddy::fetch=debug`",
+            "description": "the level: `debug`, `info`, `warning` (or `warn`), `error`, `trace`, or `tracing` filter directives such as `info,cachedaddy_core::fetch=debug`",
             "in": "query",
             "name": "level",
             "required": true,
