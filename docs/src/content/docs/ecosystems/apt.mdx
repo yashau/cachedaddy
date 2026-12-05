@@ -17,10 +17,12 @@ the tests.
 |---|---|---|
 | `release_ttl` | `2m` | how long `InRelease`, `Release`, `Release.gpg` and the index files fetched by name are fresh |
 | `negative_ttl` | `1m` | how long an upstream 404 or 410 is remembered; the core's `fetch.negative_ttl` overrides it |
+| `key_ttl` | `1h` | how long a file served by `extra_files` (a signing key) is fresh |
 | `[[cache.repository]]` | at least one | a repository: |
 | &nbsp;&nbsp;`path` | required | where it is served below the cache: `/ubuntu`, `/docker/ubuntu`, or `/` for a cache that is one repository; segments of letters, digits and `-._~+` |
 | &nbsp;&nbsp;`upstream` | required | the repository's root (the directory holding `dists/` and `pool/`), `http` or `https`, no query, fragment or credentials; or a list of mirrors, tried in order on a connect error, a timeout or a 5xx |
 | &nbsp;&nbsp;`paths` | `["/dists/**", "/pool/**"]` | patterns below the repository it serves (segments, `*` and `?` within one, `**` any number); anything else is 404 without asking upstream. A flat repository wants `["/**"]`; `["/dists/noble*/**", "/pool/**"]` serves only some suites |
+| &nbsp;&nbsp;`extra_files` | `["/*.asc", "/*.gpg", "/*.key", "/gpg"]` | patterns, as `paths`, of files outside the archive layout it serves too: the signing keys a repository publishes beside `dists/` and `pool/` (see *Signing keys*); `[]` serves none |
 | &nbsp;&nbsp;`release_ttl` | the cache's | this repository's |
 
 Credentials for a private repository go in the core's `fetch.headers`, sent only to the
@@ -34,7 +36,7 @@ a raw `\`, `%00` and a bad `%` are 400. apt encodes `+`, `~` and space in every 
 (`Acquire::URIEncode`, default `+~ `, for an S3 bug), so `g%2b%2b` and curl's `g++` are one entry;
 upstream gets `+` and `~` encoded, as apt sends them. The query is dropped. The longest
 repository `path` that is a prefix (by whole segments) picks the repository; the rest is matched
-against its `paths`; a path naming a directory (ending in `/`) is 404.
+against its `paths` and `extra_files`; a path naming a directory (ending in `/`) is 404.
 
 | Path below the repository | Class | Fresh after |
 |---|---|---|
@@ -46,7 +48,8 @@ against its `paths`; a path naming a directory (ending in `/`) is 404.
 | anything else under `dists/<suite>/` (`Packages`, `Sources`, `Contents-*`, `Translation-*`, `i18n/Index`, `Components-*.yml`, `Commands-*`, installer files; every compressed form) | mutable, `release_ttl` | `dists/<suite>/InRelease` and `dists/<suite>/Release` |
 | outside `dists/` and `pool/` (flat repositories): `Packages*`, `Sources*`, `Translation-*`, `Contents-*`, `Index*` | mutable, `release_ttl` | `InRelease` and `Release` beside it |
 | outside them, a package or source file by its suffix | immutable | |
-| outside them, anything else (a key file) | mutable, `release_ttl` | |
+| outside them, anything else `paths` admits | mutable, `release_ttl` | |
+| anything else `extra_files` admits (a signing key) | mutable, `key_ttl` | |
 
 The key is the repository's `path` plus the path below it; each upstream gets its base plus the
 path below. The stats group is the repository (`ubuntu`), and for `pool/<component>/<prefix>/<source>/…`
@@ -78,6 +81,36 @@ by-hash it does not arise.
 signature against the client's keyring (apt-secure), or a repository's `Signed-By` key. That is
 also why plain HTTP is safe (R2).
 
+**Signing keys.** A third-party repository publishes the key its releases are signed with
+beside the archive, and image builds fetch it before their first `apt update`:
+`curl -fsSL http://apt.cache.example.org/postgresql/ACCC4CF8.asc | gpg --dearmor -o
+/etc/apt/keyrings/postgresql.gpg`, or Docker's `…/docker/ubuntu/gpg`. Each repository's
+`extra_files` names the files it serves outside `dists/` and `pool/`, as patterns on the path
+below the repository with the syntax of `paths`. The default, `["/*.asc", "/*.gpg", "/*.key",
+"/gpg"]`, covers the names repositories publish keys under, at the repository's root only: `*`
+never crosses a `/`, so `/keys/x.asc` is 404 unless a pattern such as `"/keys/*.asc"` or
+`"/**/*.asc"` names it. A key published elsewhere on the host, outside every repository's
+upstream path, needs a repository whose upstream is that path (`path = "/vendor-keys"`,
+`upstream = "https://vendor.example.org/keys"`, `paths = []`, `extra_files = ["/*.key"]`).
+`extra_files` never widen the archive layout: a path the layout names (`InRelease`, `Release`,
+`Release.gpg`, an index, a package) keeps its own class, and outside `paths` it is 404 even when
+an extra-file pattern matches it, so `"/**"` admits keys anywhere but no other suite. A key is
+mutable, fresh for `key_ttl` (an hour) and then revalidated (a conditional request, usually a
+304), served stale while upstream fails, and never kept as immutable: keys rotate, expire and get
+new signatures, and a key held past a rotation would fail every client's `apt update` with
+`NO_PUBKEY`. There is no size limit of its own; the cache's `max_size` applies, as to any file.
+
+The default is on because the commonest image build fetches a key through the same base URL as
+the repository, and a 404 there breaks the build before apt runs; the names it admits are public
+keys the upstream serves to anyone. A key is a trust anchor, so the cache adds none of its own:
+it fetches the file only from the repository's own `upstream` (its configured mirrors, in order)
+over the scheme configured there, and serves upstream's bytes unchanged. Fetching a key through
+the cache is therefore exactly as trustworthy as fetching it from that upstream directly, and no
+more: over plain HTTP, between client and cache or cache and upstream, anyone on the path could
+swap it. Clients should still check the key's fingerprint against the one the vendor documents
+(`gpg --show-keys`) before trusting it, as they would without a cache; an `https://` upstream and
+an HTTPS listener narrow the path to the cache itself.
+
 **Proxy mode.** apt's `Acquire::http::Proxy "http://cache.example.org/";` sends
 `GET http://archive.ubuntu.com/ubuntu/dists/… HTTP/1.1` to the cache. The router routes by the
 request's authority, so it works when a cache with `path_prefix = "/"` lists the upstream hosts in
@@ -101,7 +134,9 @@ resolves an archive's name to the cache (a DNS override).
 | as a proxy | `Acquire::http::Proxy "http://apt.cache.example.org/";` in `/etc/apt/apt.conf.d/`, sources unchanged, plus `Acquire::https::Proxy "DIRECT";` for any `https://` source |
 | `apt-get source` | `Types: deb deb-src` on the same URIs |
 
-**Choices.** `release_ttl` defaults to two minutes (apt-cacher-ng holds index files 27 s,
+**Choices.** `key_ttl` defaults to an hour rather than a day: revalidating a key costs one
+conditional request an hour, and a key rotated upstream reaches clients within the hour.
+`release_ttl` defaults to two minutes (apt-cacher-ng holds index files 27 s,
 `FreshIndexMaxAge`; approx 60 min, `$interval`): a burst of `apt-get update`s asks upstream once,
 and a security update shows two minutes late at most. Index files by name take the release's TTL
 rather than their own, since the bond decides when they are revalidated. Everything in `pool/` is

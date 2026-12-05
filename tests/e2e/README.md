@@ -433,7 +433,7 @@ binary (`E2E_BINARY`), podman on an Ubuntu client, and the client reachable from
 About 450 MB from the internet:
 
 ```sh
-./apt.sh setup point update proxy https install parallel debian thirdparty republish restore stop
+./apt.sh setup keys point update proxy https install parallel debian thirdparty republish restore stop
 ```
 
 `point` backs up the client's own sources and lists and points them at the cache, and `restore`
@@ -443,7 +443,10 @@ puts both back; `update` is `apt-get update` cold then warm (nothing upstream); 
 against the archive's index and some downloaded directly; `parallel` runs 16 Debian containers'
 `update` and `install --download-only` at once on the cold Debian archive and counts upstream
 fetches against the objects; `debian` adds `apt-get download` and `apt-get source`;
-`thirdparty` uses the vendors' `Signed-By` keys; `republish` republishes a by-name signed
+`keys` fetches PostgreSQL's and Docker's signing keys through the cache (cold, then warm with
+nothing upstream; the vendors' own bytes; `gpg --dearmor`) and runs `apt-get update` of both
+repositories with those keyrings, and checks that other paths beside them stay 404 without asking
+upstream; `thirdparty` uses the vendors' `Signed-By` keys fetched directly; `republish` republishes a by-name signed
 repository while clients loop `apt-get update`, through the cache and directly, and counts Hash
 Sum mismatches; `stop` disables the unit and deletes its data.
 

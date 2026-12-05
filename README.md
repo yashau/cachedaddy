@@ -240,7 +240,7 @@ Expand a group for what is cached and the one client setting that points at it.
 
 | Ecosystem | What's cached | Point the client at it |
 |---|---|---|
-| **apt** | `pool/` files and `by-hash` indexes (kept), `InRelease` and indexes (2 min), ordered upstream failover | `deb http://apt.cache.example.org/ubuntu noble main` |
+| **apt** | `pool/` files and `by-hash` indexes (kept), `InRelease` and indexes (2 min), signing keys beside the repository (1 h), ordered upstream failover | `deb http://apt.cache.example.org/ubuntu noble main` |
 | **RPM** (dnf, yum, zypper) | packages and metadata named by checksum (kept, metadata verified against `repomd.xml`), `repomd.xml` and its signature (2 min), ordered upstream failover | `baseurl=http://rpm.cache.example.org/fedora/updates/$releasever/Everything/$basearch/` in place of `metalink=` |
 | **Arch Linux** (pacman) | packages and their signatures (kept, each verified against its sync database's SHA-256), `<repo>.db` and its signature (2 min), ordered upstream failover | `Server = https://cache.example.org/arch/archlinux/$repo/os/$arch` in `/etc/pacman.d/mirrorlist` |
 | **Alpine apk** | packages (kept), `APKINDEX.tar.gz` (2 min), ordered upstream failover | `http://apk.cache.example.org/alpine/v3.22/main` in `/etc/apk/repositories` |
