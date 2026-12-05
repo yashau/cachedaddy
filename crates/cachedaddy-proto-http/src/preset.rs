@@ -60,6 +60,13 @@ pub enum Preset {
     /// tarball is fetched without `zstd` in `Accept-Encoding`, so it is the gzip one every Pkg
     /// reads (the docs, *Julia*).
     Julia,
+    /// Playwright's browser builds, `cdn.playwright.dev` (`PLAYWRIGHT_DOWNLOAD_HOST`):
+    /// `/builds/<browser>/<revision>/<zip>` and `/builds/cft/<version>/<platform>/<zip>` (Chrome
+    /// for Testing), and the same files below `/dbazure/download/playwright/builds/`, every one
+    /// immutable. A Chrome for Testing build is sent on to `storage.googleapis.com` and the
+    /// `/dbazure/...` mirror to `playwright.download.prss.microsoft.com`: the preset's redirect
+    /// hosts ([`Preset::redirect_hosts`]).
+    Playwright,
 }
 
 fn patterns(texts: &[&str]) -> Vec<Pattern> {
@@ -215,6 +222,16 @@ impl Preset {
                 ..Written::default()
             }
             .upstream(&["https://pkg.julialang.org"]),
+            Self::Playwright => Written {
+                paths: Some(patterns(&[
+                    "/builds/**",
+                    "/dbazure/download/playwright/builds/**",
+                ])),
+                class: Some(ClassName::Immutable),
+                group: Some(2),
+                ..Written::default()
+            }
+            .upstream(&["https://cdn.playwright.dev"]),
         }
     }
 
@@ -224,11 +241,19 @@ impl Preset {
     /// nearest the cache (`<region>.pkg.julialang.org`), which answers a tarball with a 302 to
     /// `storage.julialang.net`. github.com answers a release download with a 302 to a signed URL
     /// on `release-assets.githubusercontent.com` (seen on 2026-12-05, for old and new releases,
-    /// by tag and through `latest/download`).
+    /// by tag and through `latest/download`). cdn.playwright.dev answers a Chrome for Testing
+    /// build (`/builds/cft/...`) with a 307 to `storage.googleapis.com` and anything below
+    /// `/dbazure/download/playwright/` with a 307 to `playwright.download.prss.microsoft.com`; it
+    /// serves its other builds itself (seen on 2026-12-05, for Playwright 1.65, 1.50 and 1.40's
+    /// builds of every browser, ffmpeg and winldd).
     pub(crate) const fn redirect_hosts(self) -> &'static [&'static str] {
         match self {
             Self::Julia => &["*.pkg.julialang.org", "storage.julialang.net"],
             Self::GithubReleases => &["release-assets.githubusercontent.com"],
+            Self::Playwright => &[
+                "storage.googleapis.com",
+                "playwright.download.prss.microsoft.com",
+            ],
             Self::Codeload
             | Self::MiseVersions
             | Self::GithubApi

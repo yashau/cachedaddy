@@ -254,7 +254,7 @@ pub async fn release_frees_the_key<H: CoordinatorHarness>() {
     a.release(Lease {
         key: key("/never", None),
         token: last,
-        expires_at: std::time::SystemTime::now(),
+        expires_at: std::time::Instant::now(),
     })
     .await
     .unwrap();

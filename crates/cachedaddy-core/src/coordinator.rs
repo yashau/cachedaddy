@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant};
 
 use cachedaddy_api::{
     self as api, Acquired, BoxFuture, Coordinator, Digest, Lease, LeaseKey, Result,
@@ -24,8 +24,9 @@ pub struct InProcessCoordinator {
 
 #[derive(Debug, Default)]
 struct State {
-    /// The lease of each key, live or lapsed and not yet taken over: its token and expiry.
-    held: HashMap<LeaseKey, (u64, SystemTime)>,
+    /// The lease of each key, live or lapsed and not yet taken over: its token and expiry, on the
+    /// monotonic clock, so a wall clock stepped forward does not lapse every lease at once.
+    held: HashMap<LeaseKey, (u64, Instant)>,
     /// The last token granted.
     token: u64,
 }
@@ -59,7 +60,7 @@ impl InProcessCoordinator {
 
 impl Coordinator for InProcessCoordinator {
     fn acquire(&self, key: LeaseKey) -> BoxFuture<'_, Result<Acquired>> {
-        let now = SystemTime::now();
+        let now = now();
         let mut state = self.state();
         let answer = match state.held.get(&key) {
             Some((_, expires)) if *expires > now => Acquired::Held {
@@ -84,7 +85,7 @@ impl Coordinator for InProcessCoordinator {
         let mut state = self.state();
         let answer = match state.held.get_mut(&lease.key) {
             Some((token, expires)) if *token == lease.token => {
-                *expires = SystemTime::now() + self.lease;
+                *expires = now() + self.lease;
                 Some(Lease {
                     expires_at: *expires,
                     ..lease
@@ -108,12 +109,17 @@ impl Coordinator for InProcessCoordinator {
     }
 
     fn reading(&self, digest: Digest) -> BoxFuture<'_, Result<bool>> {
-        let now = SystemTime::now();
+        let now = now();
         let reading = self.state().held.iter().any(|(key, (_, expires))| {
             matches!(key, LeaseKey::Read { digest: read, .. } if *read == digest) && *expires > now
         });
         Box::pin(async move { Ok(reading) })
     }
+}
+
+/// Now on the monotonic clock, as tokio has it (paused and advanced in tests).
+fn now() -> Instant {
+    tokio::time::Instant::now().into_std()
 }
 
 /// The configuration of `[coordination] type = "in-process"`: none.

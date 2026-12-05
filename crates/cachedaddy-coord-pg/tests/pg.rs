@@ -1,7 +1,7 @@
 //! The PostgreSQL coordinator beyond the conformance suite: expiry is the database's clock, and
 //! the lease row says who holds it. Skipped, with a message, where no server is configured.
 
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant};
 
 use cachedaddy_api::{
     Acquired, CacheKey, CacheName, Coordinator, EntryKey, HumanDuration, LeaseKey,
@@ -44,11 +44,11 @@ async fn expiry_is_the_databases_clock() {
         replica(&scratch, "a:1").await,
         replica(&scratch, "b:1").await,
     );
-    let before = SystemTime::now();
+    let before = Instant::now();
     let Acquired::Granted(lease) = a.acquire(key()).await.unwrap() else {
         panic!("granted");
     };
-    let left = lease.expires_at.duration_since(before).unwrap();
+    let left = lease.expires_at.duration_since(before);
     assert!(
         left > Duration::from_secs(55) && left <= Duration::from_secs(61),
         "a minute on this clock: {left:?}"

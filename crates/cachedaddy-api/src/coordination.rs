@@ -2,7 +2,7 @@
 //! sweep while another replica commits or reads them.
 
 use std::fmt::Debug;
-use std::time::SystemTime;
+use std::time::Instant;
 
 use crate::{BoxFuture, Digest, EntryKey, Result};
 
@@ -102,9 +102,14 @@ pub struct Lease {
     /// The fencing token: larger for every grant of the key than for any grant before it, and the
     /// same across renewals. Renewing and releasing name the lease by it.
     pub token: u64,
-    /// When it lapses unless renewed, on this replica's clock: the holder's estimate for when to
-    /// renew. Whether it has lapsed is decided by the coordinator's own clock.
-    pub expires_at: SystemTime,
+    /// When it lapses unless renewed, on this process's monotonic clock: the time the coordinator
+    /// said was left, from when its answer arrived. The holder's estimate for when to renew and
+    /// for how long it surely still holds the lease; whether it has lapsed is decided by the
+    /// coordinator's own clock. Never the wall clock, which can be stepped back (a time
+    /// correction, a resumed virtual machine) and would have a holder renew too late, or believe
+    /// it holds a lease that has lapsed. Coordinators take the time with
+    /// `tokio::time::Instant::now()`, which tests may pause and advance.
+    pub expires_at: Instant,
 }
 
 /// The answer to [`Coordinator::acquire`].
