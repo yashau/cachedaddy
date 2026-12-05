@@ -489,7 +489,7 @@ fn two_tests_starting_at_once_get_prefixes_of_their_own() {
 
 /// Replica B streams a large object slowly; replica A evicts it and sweeps. B's read lease, in
 /// the real lease table, keeps A's sweep off the object in the real bucket until the read ends;
-/// then the sweep deletes it. And B's 304 for an index whose bytes A deleted fetches it whole.
+/// then the sweep deletes it. And C's 304 for an index whose bytes A deleted fetches it whole.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_replicas_sweep_leaves_what_another_reads_and_renews() {
     if let Some(reason) = skip() {
@@ -499,8 +499,9 @@ async fn one_replicas_sweep_leaves_what_another_reads_and_renews() {
     let schema = Scratch::new();
     let prefix = prefix();
     let (upstream_address, upstream) = start_upstream().await;
-    // A sweeps whatever is orphaned at once. B's reads take a lease after 4 s, and its hot index
-    // serves an entry for 2 s before reading the store again.
+    // A sweeps whatever is orphaned at once. B's reads take a lease after 4 s. C's hot index
+    // serves an entry for 15 s before reading the store again: its renewal below comes after
+    // A's two passes, which on a slow runner take longer than B's 2 s.
     let a = Replica::start(
         "rep-a",
         upstream_address,
@@ -516,6 +517,15 @@ async fn one_replicas_sweep_leaves_what_another_reads_and_renews() {
         &schema.schema,
         &prefix,
         "8s",
+        false,
+    )
+    .await;
+    let c = Replica::start(
+        "rep-c",
+        upstream_address,
+        &schema.schema,
+        &prefix,
+        "1m",
         false,
     )
     .await;
@@ -555,7 +565,7 @@ async fn one_replicas_sweep_leaves_what_another_reads_and_renews() {
     );
     assert_eq!(blob.head(digest).await.unwrap(), None);
 
-    // A renewal on B of bytes A deleted.
+    // A renewal on C of bytes A deleted.
     let index = digest_of(b"the index");
     assert_eq!(
         a.get("/lists/index.json").await,
@@ -563,7 +573,7 @@ async fn one_replicas_sweep_leaves_what_another_reads_and_renews() {
     );
     a.committed("/lists/index.json").await;
     assert_eq!(
-        b.get("/lists/index.json").await,
+        c.get("/lists/index.json").await,
         (200, b"the index".to_vec())
     );
     tokio::time::sleep(Duration::from_millis(1100)).await;
@@ -572,19 +582,20 @@ async fn one_replicas_sweep_leaves_what_another_reads_and_renews() {
     assert_eq!(a.evictor.pass().await.unwrap().deleted, 1);
     assert_eq!(blob.head(index).await.unwrap(), None);
     assert_eq!(
-        b.get("/lists/index.json").await,
+        c.get("/lists/index.json").await,
         (200, b"the index".to_vec())
     );
-    // A's fetch, B's first revalidation, then B's second: a 304, and the whole index again.
+    // A's fetch, C's first revalidation, then C's second: a 304, and the whole index again.
     let seen = upstream.requests("/lists/index.json");
     let validated: Vec<bool> = seen
         .iter()
         .map(|h| h.contains_key("if-none-match"))
         .collect();
     assert_eq!(validated, [false, true, true, false]);
-    b.committed("/lists/index.json").await;
+    c.committed("/lists/index.json").await;
     assert_eq!(blob.head(index).await.unwrap(), Some(9), "stored again");
 
+    c.stop().await;
     b.stop().await;
     a.stop().await;
     let _ = blob.delete(index).await;
