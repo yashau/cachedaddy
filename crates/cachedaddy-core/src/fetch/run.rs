@@ -255,11 +255,7 @@ impl Inner {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
-            let left = lease
-                .expires_at
-                .duration_since(SystemTime::now())
-                .unwrap_or_default();
-            tokio::time::sleep((left / 3).max(RENEW_FLOOR)).await;
+            tokio::time::sleep((crate::leases::left(&lease) / 3).max(RENEW_FLOOR)).await;
             match self.coordinator.renew(lease).await {
                 Ok(Some(renewed)) => {
                     *latest.lock().unwrap_or_else(PoisonError::into_inner) = renewed;

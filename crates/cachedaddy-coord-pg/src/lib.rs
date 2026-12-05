@@ -22,7 +22,7 @@ use std::fmt;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cachedaddy_api::{
     self as api, Acquired, BoxFuture, Coordinator, Digest, Error, HumanDuration, Lease, LeaseKey,
@@ -218,9 +218,10 @@ fn token(stored: i64) -> Result<u64> {
     u64::try_from(stored).map_err(|_| Error::Other("a lease token is negative".into()))
 }
 
-/// When a lease lapses on this replica's clock, given what the database says is left of it.
-fn expires_at(left_micros: i64) -> SystemTime {
-    SystemTime::now() + Duration::from_micros(u64::try_from(left_micros).unwrap_or(0))
+/// When a lease lapses on this replica's monotonic clock, given what the database says is left of
+/// it: never the wall clock, which can be stepped back (see [`Lease::expires_at`]).
+fn expires_at(left_micros: i64) -> Instant {
+    Instant::now() + Duration::from_micros(u64::try_from(left_micros).unwrap_or(0))
 }
 
 impl Coordinator for PgCoordinator {

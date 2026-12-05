@@ -689,10 +689,9 @@ async fn keep_alive(
     lost: watch::Sender<bool>,
 ) {
     loop {
-        let left = lease
-            .expires_at
-            .duration_since(SystemTime::now())
-            .unwrap_or_default();
+        // On the monotonic clock, as the lease is (see `Lease::expires_at`).
+        let left = tokio::time::Instant::from_std(lease.expires_at)
+            .saturating_duration_since(tokio::time::Instant::now());
         tokio::time::sleep((left / 2).max(Duration::from_millis(200))).await;
         match coordinator.renew(lease.clone()).await {
             Ok(Some(renewed)) => lease = renewed,
@@ -702,7 +701,7 @@ async fn keep_alive(
             }
             Err(error) => {
                 warn!(%error, "cannot renew the certificate's lease");
-                if lease.expires_at <= SystemTime::now() {
+                if tokio::time::Instant::from_std(lease.expires_at) <= tokio::time::Instant::now() {
                     lost.send_replace(true);
                     return;
                 }

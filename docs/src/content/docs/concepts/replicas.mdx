@@ -24,9 +24,10 @@ sidebar:
   - *renew* moves `expires_at` on for the row with the lease's key **and token**;
   - *release* deletes the row with the lease's key and token.
 
-  A holder is told how long its lease has left, which it turns into a time on its own clock when
-  the answer arrives, so a replica's clock skew only moves when it renews, never who holds a
-  lease. **Fencing:** once a lapsed lease is taken over the row has a larger token, so the old
+  A holder is told how long its lease has left, which it turns into a time on its own monotonic
+  clock when the answer arrives, so a replica's clock skew only moves when it renews, never who
+  holds a lease, and a wall clock stepped back or forward moves neither: a holder never renews
+  late, nor believes it still holds a lease that has lapsed, because its clock jumped. **Fencing:** once a lapsed lease is taken over the row has a larger token, so the old
   holder's renewal finds nothing (it learns it lost; its fetch carries on and commits, harmlessly:
   the same bytes under the same digest) and its release deletes nothing, however stale the lease
   it names; a lapsed lease nobody took over still has its token and renews. The fetcher keeps the

@@ -9,7 +9,7 @@ These are the keys of a `[[cache]]` with `type = "http"`, besides the [common ke
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `preset` | string | none | A ready set of settings for a well-known upstream: `codeload`, `mise-versions`, `github-releases`, `github-api`, `homebrew-api`, `go-vulndb` or `julia`. A preset fills every key the cache leaves out. A key set beside it replaces the preset's value for that key whole; lists are not merged. `check-config` prints the expansion. |
+| `preset` | string | none | A ready set of settings for a well-known upstream: `codeload`, `mise-versions`, `github-releases`, `github-api`, `homebrew-api`, `go-vulndb`, `julia` or `playwright`. A preset fills every key the cache leaves out. A key set beside it replaces the preset's value for that key whole; lists are not merged. `check-config` prints the expansion. |
 | `upstream` | string or array of strings | required, unless a `preset` sets it | The base URL to fetch from, or a list tried in order (on a connect error, a timeout or a 5xx). Each is `http://` or `https://` with a host and an optional path; no query, fragment or credentials (put credentials in `fetch.headers`). A trailing `/` is dropped. A list must name at least one URL. |
 | `paths` | array of strings | required, unless a `preset` sets it | The path patterns the cache serves; any other path is answered 404. Must not be empty; `["/**"]` serves every path. See *Path patterns* below. |
 | `deny_paths` | array of strings | `[]` | Path patterns answered 404 even when `paths` allows them. |
@@ -48,6 +48,7 @@ A pattern starts with `/`. It has no empty segment but a trailing one, no `.` or
 | `homebrew-api` | `https://formulae.brew.sh/api` | Homebrew's JSON API (`/*.jws.json`, `/formula.json`, `/cask.json`, `/internal/*.json`, `/formula/*.json`, `/cask/*.json`): mutable for `5m`, served as sent. Group 1. |
 | `go-vulndb` | `https://vuln.go.dev` | The Go vulnerability database (`/index/*.json`, `/index/*.json.gz`, `/ID/*.json`, `/ID/*.json.gz`, `/vulndb.zip`): the index mutable for `5m`, each report and `vulndb.zip` for `1h` (`rules`), served as sent. Group 1. |
 | `julia` | `https://pkg.julialang.org` | Julia's package servers (`/registries`, `/registries.conservative`, `/registries.eager`, `/registry/*/{sha}`, `/package/*/{sha}`, `/artifact/{sha}`): the registry lists mutable for `1m`, every tarball immutable (`rules`); `query = "refuse"`. Group 1. The upstream's redirects to `*.pkg.julialang.org` and `storage.julialang.net` are followed without `fetch.redirect_hosts`: the preset names those hosts. |
+| `playwright` | `https://cdn.playwright.dev` | Playwright's browser builds (`/builds/**`, `/dbazure/download/playwright/builds/**`), for `PLAYWRIGHT_DOWNLOAD_HOST`: immutable. Group 2. Chrome for Testing builds redirect to `storage.googleapis.com` and the `/dbazure/...` mirror to `playwright.download.prss.microsoft.com`, which are followed without `fetch.redirect_hosts`: the preset names those hosts (whole hosts: a redirect host cannot be narrowed to a path, such as `storage.googleapis.com`'s `chrome-for-testing-public` bucket). |
 
 ## Protocol defaults
 

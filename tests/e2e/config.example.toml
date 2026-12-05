@@ -50,16 +50,13 @@ preset = "mise-versions"
 # Playwright 1.65.1: Chrome for Testing builds are /builds/cft/<version>/linux64/<zip> on
 # cdn.playwright.dev, which answers 307 to storage.googleapis.com/chrome-for-testing-public/...;
 # ffmpeg and the other builds are /builds/<name>/<revision>/<zip>, served by cdn.playwright.dev
-# itself; the /dbazure/download/playwright mirror answers 307 to the ESRP CDN.
+# itself; the /dbazure/download/playwright mirror answers 307 to its own CDN. The preset follows
+# both redirects without fetch.redirect_hosts.
 [[cache]]
 name = "playwright"
 type = "http"
 hosts = ["playwright.cache.example.test"]
-upstream = "https://cdn.playwright.dev"
-paths = ["/builds/**", "/dbazure/download/playwright/builds/**"]
-class = "immutable"
-group = 3
-fetch = { redirect_hosts = ["storage.googleapis.com", "playwright.download.prss.microsoft.com"] }
+preset = "playwright"
 
 # HashiCorp releases under a path prefix of a shared name. Short TTLs for the freshness test.
 [[cache]]

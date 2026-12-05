@@ -43,6 +43,10 @@ pub(crate) fn describe(config: &HttpConfig, base: &ClientBase) -> Description {
             "Julia (Pkg)",
             format!("JULIA_PKG_SERVER={url}"),
         )),
+        Some(Preset::Playwright) => clients.push(ClientSetting::new(
+            "Playwright (playwright install)",
+            format!("PLAYWRIGHT_DOWNLOAD_HOST={url}"),
+        )),
         _ => {}
     }
     clients.push(ClientSetting::new(
@@ -68,6 +72,7 @@ pub(crate) fn describe(config: &HttpConfig, base: &ClientBase) -> Description {
             Some(Preset::HomebrewApi) => "Homebrew's JSON API",
             Some(Preset::GoVulndb) => "Go vulnerability database",
             Some(Preset::Julia) => "Julia package server",
+            Some(Preset::Playwright) => "Playwright browser builds",
             None => "HTTP download cache",
         }
         .to_owned(),
