@@ -61,8 +61,7 @@ impl Http {
     pub fn new(config: HttpConfig) -> Self {
         let redirect_hosts = config
             .preset
-            .map(Preset::redirect_hosts)
-            .unwrap_or_default()
+            .map_or_default(Preset::redirect_hosts)
             .iter()
             .map(|host| (*host).to_owned())
             .collect();
