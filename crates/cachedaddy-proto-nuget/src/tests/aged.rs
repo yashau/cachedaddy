@@ -47,13 +47,18 @@ fn aged(nuget: &Nuget, method: Method, target: &str) -> Option<Aged> {
     nuget.aged(&request, &plan)
 }
 
+/// The time the tests read release times at: fixed, as Miri cannot read the clock.
+fn now() -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000_000)
+}
+
 fn times(nuget: &Nuget, target: &str, body: &str, sources: &[Sourced]) -> Releases {
     nuget
         .release_times(
             &request(Method::Get, target),
             &document(body),
             sources,
-            SystemTime::now(),
+            now(),
         )
         .unwrap()
 }
@@ -299,7 +304,7 @@ fn a_version_list_is_dated_by_its_registration_and_its_linked_pages() {
             &request(Method::Get, target),
             &document(body),
             &sources,
-            SystemTime::now(),
+            now(),
         );
         assert!(matches!(read, Err(Error::Invalid(_))), "{target} {body}");
     }
