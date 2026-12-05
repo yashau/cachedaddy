@@ -253,15 +253,15 @@ pub(crate) struct Call<'a> {
     pub(crate) group: Option<&'a str>,
 }
 
-/// The shared client: one connection pool per distinct connect timeout and key exchange, tokens
-/// by challenge.
+/// The shared client: one connection pool per distinct connect timeout and key exchange, and the
+/// tokens of upstreams' bearer challenges.
 pub(crate) struct Client {
     /// The roots upstreams' certificates are verified against.
     roots: Arc<rustls::RootCertStore>,
     /// Per connect timeout, redirect guard and key exchange: the pool, and a client that keeps
     /// no connection, for a resend that must go on a new one.
     pools: Mutex<HashMap<PoolKey, Pools>>,
-    tokens: Mutex<HashMap<String, (Secret, Instant)>>,
+    tokens: token::Tokens,
     metrics: CacheMetrics,
     /// Upstream origins that asked the cache to slow down (429, or 503 with `Retry-After`).
     holds: Holds,
@@ -390,7 +390,7 @@ impl Client {
         Self {
             roots: Arc::new(roots),
             pools: Mutex::new(HashMap::new()),
-            tokens: Mutex::new(HashMap::new()),
+            tokens: token::Tokens::default(),
             metrics,
             holds: Holds::new(None),
             budgets: Budgets::default(),
@@ -591,8 +591,18 @@ impl Client {
             .token_scope(call.request)
             .map(|scope| scope_key(call.route, &home, &scope));
         let mut bearer: Option<Secret> = scope.as_deref().and_then(|key| self.held(key));
-        let mut presented = bearer.is_some();
         let mut fetched: Option<(Secret, Option<Instant>)> = None;
+        // None held: one for the challenge this origin sent last, so a new scope skips it too.
+        if bearer.is_none()
+            && scope.is_some()
+            && let Some((token, until)) = self.foreseen(call.route, call.request, &home).await
+        {
+            bearer = Some(token.clone());
+            fetched = Some((token, until));
+        }
+        let mut presented = bearer.is_some();
+        // The challenge a token was fetched for, kept as the origin's once the upstream takes it.
+        let mut answered = None;
         let mut challenged = false;
         let mut rate: Option<Signal> = None;
         loop {
@@ -689,14 +699,13 @@ impl Client {
                 {
                     bearer = Some(token.clone());
                     fetched = Some((token, until));
+                    answered = Some(challenge);
                     continue;
                 }
             }
             // A token the upstream took is held for the request's scope.
-            if answer.status != StatusCode::UNAUTHORIZED
-                && let (Some(key), Some((token, Some(until)))) = (scope, fetched)
-            {
-                self.tokens().insert(key, (token, until));
+            if answer.status != StatusCode::UNAUTHORIZED {
+                self.took(call.route, &home, scope, fetched, answered);
             }
             if !own {
                 for (name, value) in carried {

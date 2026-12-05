@@ -1,13 +1,20 @@
 //! A protocol's bearer-token flow: the `WWW-Authenticate` challenge parsed, and the token for
-//! it fetched, or held from an earlier fetch while it has not lapsed.
+//! it fetched, or held from an earlier fetch while it has not lapsed. Requests needing the same
+//! token at once share one fetch of it, and a request whose scope has no token held yet gets one
+//! for the challenge its upstream's origin sent last, before it is sent, instead of meeting that
+//! challenge first.
 
 use std::collections::HashMap;
-use std::sync::PoisonError;
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
-use cachedaddy_api::{Challenge, Document, Headers, Protocol, Secret, Token, UpstreamRequest};
+use cachedaddy_api::{
+    Challenge, Document, Headers, Protocol, Secret, Token, TokenRequest, UpstreamRequest,
+};
 use http::{StatusCode, Uri};
+use tokio::sync::OnceCell;
 use tokio::time::Instant;
 
 use super::{Client, Extra, Failure, MAX_TOKEN_ANSWER, Origin, method, origin};
@@ -73,9 +80,139 @@ pub(super) fn scope_key(route: &Route, home: &Origin, scope: &str) -> String {
     )
 }
 
+/// A token and until when it is held (`None`: not held, for an answer without `expires_in`).
+type Fetched = (Secret, Option<Instant>);
+
+/// One fetch of a token, which every request needing that token while it runs awaits. If the
+/// request running it leaves, the next waiter runs it.
+type Landing = Arc<OnceCell<Result<Option<Fetched>, Failure>>>;
+
+/// The tokens a client holds and fetches.
+#[derive(Default)]
+pub(super) struct Tokens {
+    /// By token request ([`token_key`]) and by scope ([`scope_key`]), until when each is held.
+    held: Mutex<HashMap<String, (Secret, Instant)>>,
+    /// The token fetches in flight, by token request.
+    flights: Mutex<HashMap<String, Landing>>,
+    /// Per cache and upstream origin ([`origin_key`]), the bearer challenge it last sent that a
+    /// token answered, without its `scope` and `error`.
+    challenges: Mutex<HashMap<String, Challenge>>,
+}
+
+/// The key a token is held and fetched under: the cache and everything the token request sends
+/// (its URL, whether the cache's credentials go with it, and a hash of the protocol's own).
+fn token_key(route: &Route, token_request: &TokenRequest) -> String {
+    let mut hasher = DefaultHasher::new();
+    token_request
+        .authorization
+        .as_ref()
+        .map(Secret::expose)
+        .hash(&mut hasher);
+    format!(
+        "{}\n{}\n{}\n{:x}",
+        route.name,
+        token_request.request.url,
+        token_request.credentials,
+        hasher.finish()
+    )
+}
+
+/// The key of an upstream origin's last challenge: the cache and the origin.
+fn origin_key(route: &Route, home: &Origin) -> String {
+    format!(
+        "{}\n{}://{}:{}",
+        route.name, home.scheme, home.host, home.port
+    )
+}
+
 impl Client {
-    pub(super) fn tokens(&self) -> std::sync::MutexGuard<'_, HashMap<String, (Secret, Instant)>> {
-        self.tokens.lock().unwrap_or_else(PoisonError::into_inner)
+    pub(super) fn tokens(&self) -> MutexGuard<'_, HashMap<String, (Secret, Instant)>> {
+        self.tokens
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The token fetch for `key`: the one in flight, or a new one.
+    fn landing(&self, key: &str) -> Landing {
+        let mut flights = self
+            .tokens
+            .flights
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match flights.get(key) {
+            Some(landing) if !landing.initialized() => Arc::clone(landing),
+            _ => {
+                let landing = Landing::default();
+                flights.insert(key.to_owned(), Arc::clone(&landing));
+                landing
+            }
+        }
+    }
+
+    /// A token fetch has landed: it leaves the flights, unless a newer one took its place.
+    fn landed(&self, key: &str, landing: &Landing) {
+        let mut flights = self
+            .tokens
+            .flights
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if flights
+            .get(key)
+            .is_some_and(|current| Arc::ptr_eq(current, landing))
+        {
+            flights.remove(key);
+        }
+    }
+
+    /// A token for `upstream` before it is sent, when none is held for its scope: for the
+    /// challenge `home` last sent that a token answered, with its scope left to the protocol to
+    /// name from `upstream` ([`Protocol::token_request`]). `None` if there is no such challenge,
+    /// the protocol does not answer it, or the token flow fails: the request then meets its own
+    /// challenge as usual, as it does if the upstream refuses this token.
+    pub(super) async fn foreseen(
+        &self,
+        route: &Route,
+        upstream: &UpstreamRequest,
+        home: &Origin,
+    ) -> Option<Fetched> {
+        let challenge = self
+            .tokens
+            .challenges
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&origin_key(route, home))
+            .cloned()?;
+        self.token(route, upstream, &challenge, false)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// The upstream took the token `fetched` for a request of `scope`: it is held for the scope,
+    /// and the challenge it `answered`, if any, is kept as its origin's last.
+    pub(super) fn took(
+        &self,
+        route: &Route,
+        home: &Origin,
+        scope: Option<String>,
+        fetched: Option<Fetched>,
+        answered: Option<Challenge>,
+    ) {
+        let (Some(key), Some((token, Some(until)))) = (scope, fetched) else {
+            return;
+        };
+        self.tokens().insert(key, (token, until));
+        if let Some(mut challenge) = answered {
+            challenge
+                .params
+                .retain(|(name, _)| name != "scope" && name != "error");
+            self.tokens
+                .challenges
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(origin_key(route, home), challenge);
+        }
     }
 
     /// The token for `challenge` to `upstream`, and until when it is held: from the cache of
@@ -87,22 +224,38 @@ impl Client {
         upstream: &UpstreamRequest,
         challenge: &Challenge,
         fresh: bool,
-    ) -> Result<Option<(Secret, Option<Instant>)>, Failure> {
+    ) -> Result<Option<Fetched>, Failure> {
         let protocol: &dyn Protocol = route.protocol.as_ref();
         let Some(token_request) = protocol.token_request(upstream, challenge) else {
             return Ok(None);
         };
-        let key = format!("{}\n{:?}", route.name, challenge.params);
+        let key = token_key(route, &token_request);
         if !fresh
-            && let Some((token, until)) = self
-                .tokens
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(&key)
+            && let Some((token, until)) = self.tokens().get(&key)
             && *until > Instant::now()
         {
             return Ok(Some((token.clone(), Some(*until))));
         }
+        // Requests needing this token at once share one fetch of it.
+        let landing = self.landing(&key);
+        let fetched = landing
+            .get_or_init(|| self.fetch_token(route, upstream, token_request, key.clone()))
+            .await
+            .clone();
+        self.landed(&key, &landing);
+        fetched
+    }
+
+    /// Fetches the token `token_request` asks for, and holds it under `key` until shortly
+    /// before it lapses.
+    async fn fetch_token(
+        &self,
+        route: &Route,
+        upstream: &UpstreamRequest,
+        token_request: TokenRequest,
+        key: String,
+    ) -> Result<Option<Fetched>, Failure> {
+        let protocol: &dyn Protocol = route.protocol.as_ref();
         let request = &token_request.request;
         let uri: Uri = request.url.parse().map_err(|_| {
             Failure::Refused(format!("a token URL that is not one: {}", request.url))
@@ -167,17 +320,14 @@ impl Client {
             Instant::now().checked_add(lifetime.saturating_sub(margin))
         });
         if let Some(until) = until {
-            self.tokens
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(key, (value.clone(), until));
+            self.tokens().insert(key, (value.clone(), until));
         }
         Ok(Some((value, until)))
     }
 
     /// The token held for a scope key, if it has not lapsed.
     pub(super) fn held(&self, key: &str) -> Option<Secret> {
-        let tokens = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
+        let tokens = self.tokens();
         let (token, until) = tokens.get(key)?;
         (*until > Instant::now()).then(|| token.clone())
     }

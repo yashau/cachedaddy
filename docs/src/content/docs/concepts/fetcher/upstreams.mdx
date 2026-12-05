@@ -112,7 +112,13 @@ a request's scope before sending it (`Protocol::token_scope`: for OCI, the repos
 and the account) has the token held for that scope too, per cache and upstream origin, and tried
 first, so only the first request of a scope pays the 401 round trip; a held token the upstream
 refuses is dropped and the challenge answered afresh, and a token whose retry is still refused
-is not held. A protocol may give the token request credentials of its own
+is not held. Requests needing the same token at once (the same token request) share one fetch
+of it. For such a protocol the core also keeps, per cache and upstream origin, the last challenge
+a token answered, without its `scope`: a request whose scope has no token held yet gets one for
+that challenge before it is sent, the protocol naming the scope from the request
+(`Protocol::token_request` with a challenge that names none), so a new scope at a known origin
+pays no 401 round trip either. If the protocol does not answer that challenge, the token flow
+fails or the upstream refuses the token, the request meets its own challenge as before. A protocol may give the token request credentials of its own
 (`TokenRequest::authorization`, for a cache fronting several registries with an account each);
 they go to the token URL only, never to a redirect.
 
