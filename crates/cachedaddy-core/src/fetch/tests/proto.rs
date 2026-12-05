@@ -115,7 +115,7 @@ impl Protocol for Proto {
             }
             "w" => return Err(Error::Unsupported("this cache is read-only".to_owned())),
             // Minimum release age (see `min_age`): listings, fresh for an hour...
-            "ml" | "mw" | "mn" | "mo" | "mf" => {
+            "ml" | "mw" | "mn" | "mp" | "mo" | "mf" => {
                 plan.class = Class::Mutable {
                     ttl: Duration::from_hours(1),
                 };

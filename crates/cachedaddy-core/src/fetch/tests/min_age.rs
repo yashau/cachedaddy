@@ -6,6 +6,8 @@
 //! - `/mw/rel/...`: the same document in a short shape (the version names alone), read from
 //!   `/ml/rel/...`, as npm's abbreviated packument is from the full one.
 //! - `/mn/names/...`: versions without times, each dated by a further document `/mi/info/...`.
+//! - `/mp/names/...`: the same, each further document planned from another one
+//!   (`/x/i/pointer/mi/info/...`).
 //! - `/mo/<version>/rel/...`: a listing that names one version, refused while it is held.
 //! - `/mf/rel/...`: a package the policy exempts.
 //! - `/mz/<version>/rel/...` and `/mg/...`: an artefact of a version of that listing, refused
@@ -59,7 +61,7 @@ pub(crate) fn aged(request: &Request) -> Option<Aged> {
         }))
     };
     match kind {
-        "ml" | "mn" | "mo" => listing(None, ""),
+        "ml" | "mn" | "mp" | "mo" => listing(None, ""),
         "mw" => listing(Some(Source::path(format!("/ml/{rest}"))), "short"),
         "mf" => Some(Aged::Listing(Listing {
             package: "free-tools".to_owned(),
@@ -125,13 +127,20 @@ pub(crate) fn release_times(
     document: &Document,
     sources: &[Sourced],
 ) -> Result<Releases> {
-    if request.path.starts_with("/mn/") {
+    let further = if request.path.starts_with("/mn/") {
+        Some("/mi/info")
+    } else if request.path.starts_with("/mp/") {
+        Some("/x/i/pointer/mi/info")
+    } else {
+        None
+    };
+    if let Some(further) = further {
         if sources.is_empty() {
             return Ok(Releases {
                 versions: Vec::new(),
                 more: lines(document)
                     .iter()
-                    .map(|item| Source::path(format!("/mi/info/{item}")))
+                    .map(|item| Source::path(format!("{further}/{item}")))
                     .collect(),
             });
         }
@@ -302,6 +311,27 @@ async fn further_documents_date_a_listing_and_are_fetched_once() {
     assert_eq!(h.upstream.count("/info/2.0:60"), 1);
     // A further document that cannot be read fails the listing closed.
     let missing = h.get("/mn/names/3.0:60,missing").await;
+    assert_eq!(missing.status, 502, "{}", missing.text());
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn further_documents_may_be_planned_from_another_document() {
+    let h = harness(Duration::from_secs(3 * DAY), Mode::Enforce).await;
+    let spec = format!("1.0:{},2.0:60", 9 * DAY);
+    let reply = h.get(&format!("/mp/names/{spec}")).await;
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(reply.text(), format!("1.0:{}", 9 * DAY));
+    // Each document naming a further one, and each further one, fetched once.
+    assert_eq!(
+        h.upstream
+            .count(&format!("/pointer/mi/info/1.0:{}", 9 * DAY)),
+        1
+    );
+    assert_eq!(h.upstream.count(&format!("/info/1.0:{}", 9 * DAY)), 1);
+    assert_eq!(h.upstream.count("/info/2.0:60"), 1);
+    // One that names nothing is as one upstream does not have: the listing fails closed.
+    let missing = h.get("/mp/names/3.0:60,missing").await;
     assert_eq!(missing.status, 502, "{}", missing.text());
     h.stop().await;
 }
