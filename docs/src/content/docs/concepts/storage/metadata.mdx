@@ -14,7 +14,7 @@ One trait, two backends: **redb** for a single node, **PostgreSQL** for replicas
 | Leases | key -> fencing token, owner replica (its internal address), holder, expires-at on the database's clock (PostgreSQL only) |
 | Stats roll-ups | hourly and daily buckets (see [*Stats history*](/operations/stats-history)) |
 | Request budgets | budget -> requests sent per slot of its window, so replicas share an upstream's budget (`take_budget`; PostgreSQL only) |
-| Actions cache | cache records, scopes, upload state |
+| Actions cache | no table of its own: its records, reservations and upload parts are entries of its cache, keyed `e/`, `r/` and `p/` with the repository and scope in the key (see [*Client writes*](/concepts/fetcher/client-writes)) |
 | ACME state | small JSON documents by key (`state`, `put_state`): the account, each certificate with its key, its failed orders; so replicas share one certificate (see [*TLS and access*](/network/tls)) |
 
 Each write that changes references (add an entry, replace it, evict it) is one transaction that
