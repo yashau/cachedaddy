@@ -63,7 +63,7 @@ hosts = ["pytorch.@DOMAIN@"]
 listeners = ["https"]
 path_prefix = "/whl/cpu"
 upstream = "https://download.pytorch.org/whl/cpu/"
-file_hosts = ["download-r2.pytorch.org"]
+file_hosts = ["download-r2.pytorch.org", "files.pythonhosted.org"]
 
 # The Actions cache with its real job-token validator: a test issuer made by mint.py for this
 # run, its key set pinned in a file.
