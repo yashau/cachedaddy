@@ -99,6 +99,8 @@ impl Registry {
         registry.protocol.add(cachedaddy_proto_apk::Factory);
         #[cfg(feature = "proto-apt")]
         registry.protocol.add(cachedaddy_proto_apt::Factory);
+        #[cfg(feature = "proto-arch")]
+        registry.protocol.add(cachedaddy_proto_arch::Factory);
         #[cfg(feature = "proto-composer")]
         registry.protocol.add(cachedaddy_proto_composer::Factory);
         #[cfg(feature = "proto-conda")]
