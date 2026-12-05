@@ -615,6 +615,13 @@ the registry ignores it, with `OCI-Filters-Applied`), and checks the `referrers`
 cold `crane pull`s of one image and counts upstream fetches per blob; `ratelimit` prints Docker
 Hub's rate-limit headers for the address (a `HEAD`, which is not counted).
 
+Each run keeps its client state in its own client directory (`E2E_OCI_CLIENT_DIR`, default
+`e2e-oci`): podman runs with its own store there (`--root`, `--runroot`) and oras with no cache,
+so a client shared with other runs is no matter. podman skips any layer its store holds under
+any image's name, so with the user's shared store another run's images made `cold` skip blobs
+that the warm crane and oras pulls then fetched upstream. `cold` starts from an empty podman
+store; `stop` deletes the client directory.
+
 ## The git cache
 
 [git.sh](git.sh) runs on its own unit (`cachedaddy-git`, plain HTTP on port 18109, admin on
