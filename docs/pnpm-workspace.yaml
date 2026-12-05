@@ -21,3 +21,14 @@ minimumReleaseAgeExclude:
   - "@scalar/openapi-upgrader@0.5.6"
   - "@scalar/openapi-validator@0.1.31"
   - "@scalar/types@0.35.0"
+# Security fixes for transitive dependencies whose parents pin a vulnerable version and have no
+# fixed release the site can take. Each is scoped to the one parent version that pins it, so it
+# stops applying (and has to be looked at again) when that parent moves.
+overrides:
+  # Nimbus 0.20.2 (the newest) pins cross-spawn 7.0.6, vulnerable before 7.1.1
+  # (GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f).
+  "@cloudflare/nimbus-docs@0.20.2>cross-spawn": 7.1.2
+  # satori 0.63.2 (the newest Nimbus allows; 0.64 moved to fflate 0.7.5) and the opentype.js it
+  # pins resolve fflate 0.7.3, vulnerable before 0.7.5 (GHSA-px8p-9vwx-vf98).
+  "satori@0.63.2>fflate": 0.7.5
+  "@shuding/opentype.js@1.4.0-beta.0>fflate": 0.7.5
