@@ -296,9 +296,9 @@ async fn the_upstreams_fields_decide_in_place_of_the_protocols_budget() {
     anonymous.fetch.headers = BTreeMap::new();
     anonymous.fetch.rate_limit_hold = HumanDuration(Duration::from_millis(600));
     let h = Harness::with(anonymous).await;
-    // The fields say 1459 are left: past the budget's two an hour, every miss is fetched.
+    // The fields say 500 are left: past the budget's two an hour, every miss is fetched.
     for i in 1..=5 {
-        let path = format!("/i/budgeted/docker/1459/{i}");
+        let path = format!("/i/budgeted/docker/500/{i}");
         let reply = h.get(&path).await;
         assert_eq!(reply.status, 200, "{path}: {reply:?}");
     }
@@ -308,18 +308,18 @@ async fn the_upstreams_fields_decide_in_place_of_the_protocols_budget() {
             "cachedaddy_upstream_rate_limit_remaining",
             "source=\"headers\""
         ),
-        1459
+        500
     );
     // Fields that say none is left hold: the answer stands, the next miss is not sent.
     assert_eq!(h.get("/i/budgeted/docker/0/6").await.status, 200);
-    let held = h.get("/i/budgeted/docker/1459/7").await;
+    let held = h.get("/i/budgeted/docker/500/7").await;
     assert_eq!(held.status, 503, "{held:?}");
     assert!((1..=60).contains(&retry_after(&held)), "{held:?}");
-    assert_eq!(h.upstream.count("/budgeted/docker/1459/7"), 0);
+    assert_eq!(h.upstream.count("/budgeted/docker/500/7"), 0);
     // After `rate_limit_hold`, one request asks again, and its fields decide.
     tokio::time::sleep(Duration::from_millis(700)).await;
     for i in 8..=10 {
-        let path = format!("/i/budgeted/docker/1459/{i}");
+        let path = format!("/i/budgeted/docker/500/{i}");
         assert_eq!(h.get(&path).await.status, 200, "{path}");
     }
     h.stop().await;

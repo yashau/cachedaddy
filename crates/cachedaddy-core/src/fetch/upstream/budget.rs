@@ -434,7 +434,7 @@ mod tests {
         let two = budget(Some((2, Duration::from_hours(6))), None);
         let (wait, probe) = (Duration::ZERO, Duration::from_mins(1));
         // Fields that say more is left than the budget allows: they decide, both spent alike.
-        budgets.heard(&two, &docker(1459), probe);
+        budgets.heard(&two, &docker(500), probe);
         for _ in 0..5 {
             let taken = budgets.take(&two, wait, probe).await.unwrap();
             assert_eq!(taken.left, None, "the fields report their own");

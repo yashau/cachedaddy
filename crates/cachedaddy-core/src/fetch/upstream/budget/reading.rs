@@ -150,7 +150,7 @@ mod tests {
     #[test]
     fn a_reading_speaks_for_its_window_and_one_without_a_bound_not_at_all() {
         let now = Instant::now();
-        let mut reading = Reading::of(&docker(1459), now, PROBE).unwrap();
+        let mut reading = Reading::of(&docker(500), now, PROBE).unwrap();
         assert_eq!(
             reading.decide(now + Duration::from_hours(6), PROBE),
             Verdict::Budget
