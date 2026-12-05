@@ -35,6 +35,10 @@ pub(crate) fn describe(config: &HttpConfig, base: &ClientBase) -> Description {
             "Homebrew (brew)",
             format!("HOMEBREW_API_DOMAIN={url}"),
         )),
+        Some(Preset::GoVulndb) => clients.extend([
+            ClientSetting::new("govulncheck", format!("govulncheck -db {url} ./...")),
+            ClientSetting::new("gopls (editors), its vulncheck", format!("GOVULNDB={url}")),
+        ]),
         _ => {}
     }
     clients.push(ClientSetting::new(
@@ -58,10 +62,14 @@ pub(crate) fn describe(config: &HttpConfig, base: &ClientBase) -> Description {
             Some(Preset::GithubReleases) => "GitHub release downloads",
             Some(Preset::GithubApi) => "GitHub API release listings",
             Some(Preset::HomebrewApi) => "Homebrew's JSON API",
+            Some(Preset::GoVulndb) => "Go vulnerability database",
             None => "HTTP download cache",
         }
         .to_owned(),
-        reference: "ecosystems/http",
+        reference: match config.preset {
+            Some(Preset::GoVulndb) => "ecosystems/govulndb",
+            _ => "ecosystems/http",
+        },
         clients,
         credentials: vec![ClientSetting::new(
             "curl",

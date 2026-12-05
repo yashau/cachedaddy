@@ -60,6 +60,15 @@ hosts = ["homebrew.cache.example.org"]
 path_prefix = "/api"
 preset = "homebrew-api"
 
+# The Go vulnerability database (vuln.go.dev): the index fresh for 5 minutes, each report for an
+# hour. govulncheck -db https://cache.example.org/govulndb ./... (govulndb.toml).
+[[cache]]
+name = "govulndb"
+type = "http"
+hosts = ["cache.example.org"]
+path_prefix = "/govulndb"
+preset = "go-vulndb"
+
 # A cache written out in full: HashiCorp's releases, under a path prefix of a shared name.
 [[cache]]
 name = "hashicorp"

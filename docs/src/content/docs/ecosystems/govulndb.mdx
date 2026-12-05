@@ -1,0 +1,60 @@
+---
+title: "Go vulnerability database"
+description: "The Go vulnerability database for govulncheck and gopls, through the go-vulndb preset of the generic HTTP cache."
+sidebar:
+  order: 24
+---
+
+The Go vulnerability database (vuln.go.dev) is static JSON files over plain HTTP: no query, no
+headers, no URL inside a file that a client follows. So it needs no protocol of its own: the
+`go-vulndb` preset of `http` serves it, as upstream sent it
+([examples/govulndb.toml](https://github.com/yashau/cachedaddy/blob/main/docs/examples/govulndb.toml)).
+It is not part of the module proxy (`GOPROXY`, the `go` cache): another host and another
+client, so it is its own cache, under its own name or path prefix.
+
+| Path (below the cache) | What | Class |
+|---|---|---|
+| `/index/db.json[.gz]` | when the database last changed | mutable, 5 minutes, revalidated with the `ETag` |
+| `/index/modules.json[.gz]`, `/index/vulns.json[.gz]` | every module with its reports' IDs and fixed versions; every report's ID and aliases | mutable, 5 minutes, revalidated with the `ETag` |
+| `/ID/<id>.json[.gz]` | one report, in OSV form (`GO-2022-0191`) | mutable, 1 hour, revalidated with the `ETag` |
+| `/vulndb.zip` | the whole database, for `govulncheck -db file://...` | mutable, 1 hour, revalidated with the `ETag` |
+
+Any other path (the legacy API's `/index.json`, `/<module>.json`, `/aliases.json`) is 404, never
+asked upstream. The `.json.gz` files are stored and served byte for byte, never coded again;
+the `.json` files are text and may be served coded. A report the database does not have is
+upstream's 404, remembered for a minute.
+
+**Why these freshnesses.** The index says which reports affect a module, so a new report reaches
+clients within 5 minutes. A report is amended in place now and then (a fixed version added, an
+alias, a withdrawal); upstream marks every file fresh for an hour (`Cache-Control: public,
+max-age=3600`), so the cache keeps a report no longer than that before it asks again with
+`If-None-Match`, and an unchanged report costs a `304`. The database is republished whole, so
+`Last-Modified` moves on every file even when its bytes do not; the `ETag` does not, so
+revalidation keeps unchanged reports. Both are per-cache settings: `ttl` for the index, `rules`
+for `/ID/**`.
+
+**Clients.**
+
+| Client | Setting |
+|---|---|
+| govulncheck | `govulncheck -db https://cache.example.org/govulndb ./...` (the flag's default is `https://vuln.go.dev`) |
+| gopls (editors), its vulncheck | `GOVULNDB=https://cache.example.org/govulndb` in the environment gopls runs in; gopls passes it to govulncheck as `-db` |
+
+govulncheck first asks `HEAD <db>/index/modules.json.gz` and refuses a database that does not
+answer 200 ("unrecognized vulndb format"), then reads `index/db.json.gz`,
+`index/modules.json.gz` and the `ID/<id>.json.gz` of each report the index names for the
+modules it scans, each with a `GET`. It unzips each body itself, so a cache must not take the
+gzip away; Go's HTTP client still sends `Accept-Encoding: gzip` and would undo a coding of the
+cache's own. Give the URL without a trailing `/`: govulncheck appends `/index/...` to it.
+
+**Credentials.** govulncheck and gopls send none with the database's requests. Admit the
+clients' network with `anonymous_from`, or leave the cache without `auth` (the database is
+public).
+
+**Checked** on 2026-12-05: the API on go.dev (*Go vulnerability database*: the endpoints, `.json`
+and `.json.gz` forms, no query or headers, govulncheck reading the `.json.gz` forms over HTTP,
+the legacy API, `vulndb.zip`); golang.org/x/vuln's `internal/client` (the `HEAD` probe, the
+`GET`s and the unzipping) and `internal/scan` (`-db`, default `https://vuln.go.dev`); gopls's
+`internal/vulncheck/scan` (`GOVULNDB` to `-db`); and vuln.go.dev's answers to `HEAD` requests
+(`Content-Type: application/json` for the gzipped files, no `Content-Encoding`, an `ETag`,
+`Cache-Control: public, max-age=3600`; a missing report 404).

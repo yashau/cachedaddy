@@ -221,6 +221,13 @@ hosts = ["api.github.cache.example.org"]
 preset = "github-api"
 
 [[cache]]
+name = "govulndb"
+type = "http"
+hosts = ["cache.example.org"]
+path_prefix = "/govulndb"
+preset = "go-vulndb"
+
+[[cache]]
 name = "homebrew-api"
 type = "http"
 hosts = ["homebrew.cache.example.org"]
