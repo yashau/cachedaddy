@@ -2,7 +2,9 @@
 //! configuration loaded with the compiled-in registry, every plugin built (fs and redb on a
 //! scratch directory), the fetcher and the server; against a fake Composer repository, its API
 //! and a fake codeload on 127.0.0.1 inside the test. No other network. Archives are asked for as
-//! Composer asks its preferred dist mirror: `/dists/<package>/<version>/<reference>.<type>`.
+//! Composer asks its preferred dist mirror: `/dists/<package>/<version>/<reference>.<type>`, and
+//! as a lock written through a mirror without the version asks: `/dists/<package>/<reference>.
+//! <type>`.
 #![cfg(all(feature = "proto-composer", feature = "blob-fs", feature = "meta-redb"))]
 
 use std::convert::Infallible;
@@ -44,21 +46,33 @@ const OTHER_SHA1: &str = "724c3fd560573d798c840aea41ed6921c947b699";
 const REF_1_1: &str = "1111111111111111111111111111111111111111";
 const REF_1_2: &str = "2222222222222222222222222222222222222222";
 const LAST_MODIFIED: &str = "Mon, 16 Nov 2026 10:45:39 GMT";
+/// The commit of acme/lib's branch `feature/x`, in its `~dev.json`, and its archive.
+const REF_DEV: &str = "3333333333333333333333333333333333333333";
+const DEV_ZIP: &[u8] = b"acme/lib dev-feature/x, a zip from codeload in real life";
+/// `%version%` for `dev-feature/x`: its MD5, as it holds a `/`.
+const DEV_VERSION: &str = "c59df8ffc3722ccf3e45eda9c4e4bf20";
 
-/// acme/lib's metadata, minified as Packagist serves it, with three archives: on GitHub, on
-/// another host with its `shasum`, and on that host with a `shasum` it does not match. Long
-/// enough to be stored coded too.
+/// The branches of `package` (acme/lib's `~dev.json`), one: `feature/x`, archived on GitHub.
+fn dev_metadata(package: &str) -> String {
+    format!(
+        r#"{{"minified":"composer/2.0","packages":{{"{package}":[{{"name":"{package}","version":"dev-feature/x","version_normalized":"dev-feature/x","dist":{{"url":"https://api.github.com/repos/Acme/lib/zipball/{REF_DEV}","type":"zip","shasum":"","reference":"{REF_DEV}"}}}}]}},"security-advisories":[]}}"#
+    )
+}
+
+/// acme/lib's metadata, minified as Packagist serves it, with three archives: on GitHub (released
+/// long ago), on another host with its `shasum`, and on that host with a `shasum` it does not
+/// match (both released in the far future). Long enough to be stored coded too.
 fn metadata(host: &str) -> String {
     let filler = (0..40).fold(String::new(), |mut filler, n| {
         use std::fmt::Write as _;
         let _ = write!(
             filler,
-            r#",{{"version":"0.{n}.0","dist":{{"url":"https://example.net/acme-lib-0.{n}.zip","type":"zip","shasum":"","reference":"{n:040x}"}}}}"#
+            r#",{{"version":"0.{n}.0","version_normalized":"0.{n}.0.0","dist":{{"url":"https://example.net/acme-lib-0.{n}.zip","type":"zip","shasum":"","reference":"{n:040x}"}}}}"#
         );
         filler
     });
     format!(
-        r#"{{"minified":"composer/2.0","packages":{{"acme/lib":[{{"name":"acme/lib","version":"1.0.0","source":{{"url":"https://github.com/Acme/lib.git","type":"git","reference":"{SHA}"}},"dist":{{"url":"https://api.github.com/repos/Acme/lib/zipball/{SHA}","type":"zip","shasum":"","reference":"{SHA}"}}}},{{"version":"1.1.0","dist":{{"url":"http://{host}/files/acme-lib-1.1.0.zip","type":"zip","shasum":"{OTHER_SHA1}","reference":"{REF_1_1}"}}}},{{"version":"1.2.0","dist":{{"url":"http://{host}/files/bad.zip","type":"zip","shasum":"{OTHER_SHA1}","reference":"{REF_1_2}"}}}}{filler}]}},"security-advisories":[]}}"#
+        r#"{{"minified":"composer/2.0","packages":{{"acme/lib":[{{"name":"acme/lib","version":"1.0.0","version_normalized":"1.0.0.0","time":"2020-01-01T00:00:00+00:00","source":{{"url":"https://github.com/Acme/lib.git","type":"git","reference":"{SHA}"}},"dist":{{"url":"https://api.github.com/repos/Acme/lib/zipball/{SHA}","type":"zip","shasum":"","reference":"{SHA}"}}}},{{"version":"1.1.0","version_normalized":"1.1.0.0","time":"2099-01-01T00:00:00+00:00","dist":{{"url":"http://{host}/files/acme-lib-1.1.0.zip","type":"zip","shasum":"{OTHER_SHA1}","reference":"{REF_1_1}"}}}},{{"version":"1.2.0","version_normalized":"1.2.0.0","dist":{{"url":"http://{host}/files/bad.zip","type":"zip","shasum":"{OTHER_SHA1}","reference":"{REF_1_2}"}}}}{filler}]}},"security-advisories":[]}}"#
     )
 }
 
@@ -113,6 +127,8 @@ async fn answer(
                 )
             }
         }
+        "/repo/p2/acme/lib~dev.json" => reply(200, &[json], dev_metadata("acme/lib")),
+        "/repo/p2/acme/only~dev.json" => reply(200, &[json], dev_metadata("acme/only")),
         "/repo/lists/all/summary.json" => reply(
             200,
             &[json, ("last-modified", LAST_MODIFIED)],
@@ -122,6 +138,9 @@ async fn answer(
             // Slow enough that parallel clients all arrive while it is in flight.
             tokio::time::sleep(Duration::from_millis(200)).await;
             reply(200, &[("content-type", "application/zip")], ZIP)
+        }
+        _ if target == format!("/cl/Acme/lib/legacy.zip/{REF_DEV}") => {
+            reply(200, &[("content-type", "application/zip")], DEV_ZIP)
         }
         "/files/acme-lib-1.1.0.zip" => reply(200, &[("content-type", "application/zip")], OTHER),
         "/files/bad.zip" => reply(200, &[], "not the archive the metadata names"),
@@ -223,6 +242,11 @@ impl Cache {
 
     /// A cache whose TTLs are `ttl`, for a test that waits for an entry to expire.
     async fn start_with_ttl(ttl: Duration) -> Self {
+        Self::start_with(ttl, "").await
+    }
+
+    /// A cache whose TTLs are `ttl`, with `extra` lines in its table.
+    async fn start_with(ttl: Duration, extra: &str) -> Self {
         let (repository_address, upstream) = start_repository().await;
         let scratch = tempfile::tempdir().unwrap();
         let text = format!(
@@ -247,6 +271,7 @@ impl Cache {
             dist_hosts = ["{repository_address}"]
             metadata_ttl = "{ttl}ms"
             fetch = {{ headers = {{ authorization = "upstream-token" }} }}
+            {extra}
 
             [blob]
             type = "fs"
@@ -667,7 +692,7 @@ async fn a_mirror_request_the_cache_does_not_serve_is_404_and_asks_no_archive_ho
     assert_eq!(cache.get("composer.test", &tar, &[]).await.status, 404);
     assert_eq!(cache.upstream.total(), before + 1, "only the metadata");
     assert_eq!(cache.upstream.requests("/repo/p2/acme/lib.json").len(), 1);
-    // A dev version is looked up in `~dev.json`, which this repository does not have.
+    // A dev version is looked up in `~dev.json`, which does not have it.
     let dev = format!("/dists/acme/lib/dev-main/{SHA}.zip");
     assert_eq!(cache.get("composer.test", &dev, &[]).await.status, 404);
     assert_eq!(
@@ -678,6 +703,124 @@ async fn a_mirror_request_the_cache_does_not_serve_is_404_and_asks_no_archive_ho
     let none = format!("/dists/acme/none/1.0.0.0/{SHA}.zip");
     assert_eq!(cache.get("composer.test", &none, &[]).await.status, 404);
     assert_eq!(cache.upstream.requests("/acme-lib-0.0.zip").len(), 0);
+    cache.stop().await;
+}
+
+#[tokio::test]
+async fn a_dist_request_without_a_version_is_the_mirror_requests_entry() {
+    let cache = Cache::start().await;
+    // Cold: the metadata and the archive are each fetched once for sixteen clients.
+    let path = format!("/dists/acme/lib/{SHA}.zip");
+    for reply in parallel(&cache, &path, 16).await {
+        assert_eq!((reply.status, reply.body.as_slice()), (200, ZIP));
+    }
+    let upstream = format!("/cl/Acme/lib/legacy.zip/{SHA}");
+    assert_eq!(cache.upstream.requests(&upstream).len(), 1);
+    assert_eq!(cache.upstream.requests("/repo/p2/acme/lib.json").len(), 1);
+    cache
+        .committed(&format!("/dists/github/acme/lib/{SHA}"))
+        .await;
+    // The mirror request for its version is the same entry, and so is a HEAD.
+    let versioned = format!("/dists/acme/lib/1.0.0.0/{SHA}.zip");
+    let reply = cache.get("packagist.test", &versioned, &[]).await;
+    assert_eq!((reply.status, reply.body.as_slice()), (200, ZIP));
+    let head = send(cache.address, "HEAD", "composer.test", &path, &[], "").await;
+    assert_eq!(head.status, 200);
+    assert_eq!(head.header("content-length"), ZIP.len().to_string());
+    assert_eq!(cache.upstream.requests(&upstream).len(), 1);
+    assert_eq!(cache.upstream.requests("/repo/p2/acme/lib.json").len(), 1);
+    // Verified by the metadata's `shasum` as the mirror request is.
+    let host = cache.upstream_host();
+    let good = format!("/dists/acme/lib/{REF_1_1}.zip");
+    let reply = cache.get("composer.test", &good, &[]).await;
+    assert_eq!((reply.status, reply.body.as_slice()), (200, OTHER));
+    let bad = format!("/dists/acme/lib/{REF_1_2}.zip");
+    let reply = cache.get("composer.test", &bad, &[]).await;
+    assert_eq!((reply.status, reply.aborted), (200, true), "{reply:?}");
+    assert!(
+        cache
+            .absent(&format!(
+                "/dists/url/{OTHER_SHA1}/http/{host}/files/bad.zip"
+            ))
+            .await
+    );
+    // A reference neither file has, or of another type: 404, each file asked for once.
+    let unknown = format!("/dists/acme/lib/{}.zip", "f".repeat(40));
+    assert_eq!(cache.get("composer.test", &unknown, &[]).await.status, 404);
+    let tar = format!("/dists/acme/lib/{SHA}.tar");
+    assert_eq!(cache.get("composer.test", &tar, &[]).await.status, 404);
+    let none = format!("/dists/acme/none/{SHA}.zip");
+    assert_eq!(cache.get("composer.test", &none, &[]).await.status, 404);
+    assert_eq!(cache.upstream.requests("/repo/p2/acme/lib.json").len(), 1);
+    assert_eq!(
+        cache.upstream.requests("/repo/p2/acme/lib~dev.json").len(),
+        1
+    );
+    cache.stop().await;
+}
+
+#[tokio::test]
+async fn a_dist_request_without_a_version_looks_in_the_branches_next() {
+    let cache = Cache::start().await;
+    // Not a tagged release of acme/lib: found in its `~dev.json`.
+    let path = format!("/dists/acme/lib/{REF_DEV}.zip");
+    let reply = cache.get("composer.test", &path, &[]).await;
+    assert_eq!((reply.status, reply.body.as_slice()), (200, DEV_ZIP));
+    // The mirror request names the branch hashed, as Composer fills `%version%`: the same entry.
+    let versioned = format!("/dists/acme/lib/{DEV_VERSION}/{REF_DEV}.zip");
+    let reply = cache.get("composer.test", &versioned, &[]).await;
+    assert_eq!((reply.status, reply.body.as_slice()), (200, DEV_ZIP));
+    // A package with branches alone: its `.json` is not found, its `~dev.json` names it.
+    let only = format!("/dists/acme/only/{REF_DEV}.zip");
+    let reply = cache.get("composer.test", &only, &[]).await;
+    assert_eq!((reply.status, reply.body.as_slice()), (200, DEV_ZIP));
+    assert_eq!(cache.upstream.requests("/repo/p2/acme/only.json").len(), 1);
+    let codeload = format!("/cl/Acme/lib/legacy.zip/{REF_DEV}");
+    assert_eq!(cache.upstream.requests(&codeload).len(), 1);
+    assert_eq!(
+        cache.upstream.requests("/repo/p2/acme/lib~dev.json").len(),
+        1
+    );
+    cache.stop().await;
+}
+
+#[tokio::test]
+async fn a_dist_request_without_a_version_is_judged_by_min_age_and_deny_as_its_version() {
+    let cache = Cache::start_with(
+        HOUR,
+        r#"min_age = { age = "3d" }
+            deny = ["acme/lib@1.2.0.0"]"#,
+    )
+    .await;
+    // Released long ago: served.
+    let old = cache
+        .get("composer.test", &format!("/dists/acme/lib/{SHA}.zip"), &[])
+        .await;
+    assert_eq!((old.status, old.body.as_slice()), (200, ZIP));
+    // Too new, refused as the mirror request for its version is, which the path does not say.
+    for path in [
+        format!("/dists/acme/lib/{REF_1_1}.zip"),
+        format!("/dists/acme/lib/1.1.0.0/{REF_1_1}.zip"),
+    ] {
+        let held = cache.get("composer.test", &path, &[]).await;
+        assert_eq!(held.status, 404, "{path}: {held:?}");
+        let text = String::from_utf8_lossy(&held.body);
+        assert!(text.contains("min_age"), "{path}: {text}");
+    }
+    // Denied.
+    let denied = cache
+        .get(
+            "composer.test",
+            &format!("/dists/acme/lib/{REF_1_2}.zip"),
+            &[],
+        )
+        .await;
+    assert_eq!(denied.status, 403, "{denied:?}");
+    assert_eq!(
+        cache.upstream.requests("/files/acme-lib-1.1.0.zip").len(),
+        0
+    );
+    assert_eq!(cache.upstream.requests("/files/bad.zip").len(), 0);
     cache.stop().await;
 }
 

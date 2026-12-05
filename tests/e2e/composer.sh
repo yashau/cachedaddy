@@ -21,6 +21,10 @@
 #   lockmove  `composer update --lock` through the cache on the direct run's lock: the cache's
 #             mirror is added to every package, nothing else changes; then `composer install`
 #             from it takes every archive through the cache.
+#   unversioned on an empty store, `composer install` cold then warm from the direct run's lock
+#             with every package's dist mirror set to `<cache>/dists/%package%/%reference%.%type%`
+#             (a lock written through a mirror without the version) and no repository: every
+#             archive through that route (200 in the access log), none from its dist URL.
 #   parallel  on an empty store, E2E_COMPOSER_PARALLEL `composer update` runs at once, each with
 #             its own COMPOSER_HOME and cache: upstream fetches counted against the objects.
 #   revalidate one COMPOSER_HOME resolving twice: the second revalidates every metadata file
@@ -474,6 +478,74 @@ EOF
     [ "$(jq -r 'select(.path | startswith("/composer/dists/")) | .status' <<<"$lines" | grep -vc '^200$')" = 0 ] &&
       [ "$(jq -r 'select(.path | startswith("/composer/dists/")) | .path' <<<"$lines" | wc -l)" -gt 0 ]
     check $? "composer: the install from the moved lock took every archive through the cache"
+    ;;
+
+  unversioned)
+    # A lock as a mirror whose dist-url has no version leaves it: every package's dist.mirrors
+    # is `<mirror>/dists/%package%/%reference%.%type%`, here the cache's address. `composer
+    # install` from it, cold on an empty store then warm, with no repository configured: every
+    # archive must come from the cache, none from its dist URL.
+    install_unversioned() { # <run>
+      on_client "$DIR" "$BASE" "$1" <<'EOF'
+set -euo pipefail
+base=$HOME/$1 repo=$2 run=$3
+cd "$base"
+mirror="$repo/dists/%package%/%reference%.%type%"
+jq --arg m "$mirror" '.packages |= map(if .dist then .dist.mirrors = [{url: $m, preferred: true}] else . end)' \
+  direct.lock >unversioned.lock
+echo "  lock: $(jq --arg m "$mirror" '[.packages[] | select(.dist.mirrors == [{url: $m, preferred: true}])] | length' unversioned.lock) packages with the mirror $mirror"
+home=$base/home-$run work=$base/work-$run
+for path in "$home" "$work"; do if [ -d "$path" ]; then rm -r -- "$path"; fi; done
+mkdir -p "$home" "$work"
+cp project/composer.json "$work/"
+cp unversioned.lock "$work/composer.lock"
+export COMPOSER_HOME=$home COMPOSER_CACHE_DIR=$home/cache COMPOSER_NO_INTERACTION=1
+php composer.phar config -g secure-http false 2>/dev/null
+start=$(date +%s.%N)
+(cd "$work" && php "$base/composer.phar" install --no-scripts --no-plugins --no-autoloader \
+  --no-progress --ignore-platform-reqs 2>"$base/$run.err" >/dev/null) ||
+  { tail -20 "$base/$run.err"; exit 1; }
+printf '  %s install from the lock: %.1f s\n' "$run" "$(echo "$(date +%s.%N) - $start" | bc)"
+fail=0
+next=$(grep -c 'trying the next URL' "$base/$run.err" || true)
+echo "  \"trying the next URL\" lines: $next"
+[ "$next" = 0 ] || { grep 'trying the next URL' "$base/$run.err" | head -3; fail=1; }
+(cd "$home/cache/files" && find . -type f -exec sha256sum {} + |
+  sed -E 's| \./([^/]+/[^/]+)/[^/]+$| \1|' | sort -k2) >"$run.sha256"
+if cmp -s direct.sha256 "$run.sha256"; then
+  echo "  every archive's sha256 equals the direct run's"
+else
+  echo "  archives differ from the direct run's:"; diff direct.sha256 "$run.sha256" | head; fail=1
+fi
+rm -r -- "$home" "$work"
+rm -f -- "$run.sha256"
+exit "$fail"
+EOF
+    }
+    # Every archive asked for in the version-less shape, and answered 200: `<n> <path shape>`.
+    unversioned_lines() { # <since>
+      access_since "$1" | jq -c 'select(.cache == "composer" and (.path | startswith("/composer/dists/")))'
+    }
+    packages=$(on_client "$DIR" <<'EOF'
+jq '[.packages[] | select(.dist)] | length' "$HOME/$1/direct.lock"
+EOF
+)
+    fresh_store
+    for run in unversioned-cold unversioned-warm; do
+      since=$(server_now)
+      measured "$run" -- install_unversioned "$run"
+      check $? "composer: $run install from a lock with a version-less dist mirror, archives equal to the direct run's, no fallback"
+      lines=$(unversioned_lines "$since")
+      asked=$(jq -r 'select(.path | split("/") | length == 6) | .path' <<<"$lines" | wc -l)
+      ok=$(jq -r 'select((.path | split("/") | length == 6) and .status == 200) | .path' <<<"$lines" | wc -l)
+      echo "  version-less dist requests: $asked, answered 200: $ok, packages with a dist: $packages"
+      [ "$asked" = "$packages" ] && [ "$ok" = "$packages" ]
+      check $? "composer: $run took every archive through the cache's version-less route"
+      if [ "$run" = unversioned-warm ]; then
+        [ "$STORED" = 0 ]
+        check $? "composer: the warm install fetched no metadata or archive upstream ($STORED; all upstream $FETCHED)"
+      fi
+    done
     ;;
 
   extras)

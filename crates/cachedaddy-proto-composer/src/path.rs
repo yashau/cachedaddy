@@ -23,8 +23,23 @@
 //!
 //! The keys leave out the package and the version, so packages built from one repository share
 //! their archives.
+//!
+//! A lock written through another mirror whose template has no version
+//! (`<base>/dists/%package%/%reference%.%type%`) asks for
+//!
+//! ```text
+//! <base>/dists/<vendor>/<name>/<reference>.<type>
+//! ```
+//!
+//! ([`Unversioned`]), which is served as the dist mirror request with the version the metadata
+//! gives that reference. The two shapes cannot be taken for each other: neither a package name's
+//! two segments nor a version (hashed when it holds a `/`) holds a `/`, so one has three
+//! segments below `/dists/` and the other four.
+
+use std::fmt::Write as _;
 
 use cachedaddy_api::{Error, Result};
+use md5::{Digest as _, Md5};
 
 /// The longest package name taken (Packagist's names are far shorter).
 const MAX_NAME: usize = 256;
@@ -47,6 +62,8 @@ pub enum Target<'a> {
     List,
     /// A dist mirror request.
     Mirror(Mirror<'a>),
+    /// A dist mirror request without a version.
+    Unversioned(Unversioned<'a>),
     /// One of the API's online endpoints.
     Online(Online),
 }
@@ -113,6 +130,51 @@ impl Mirror<'_> {
     }
 }
 
+/// A dist mirror request without a version, read back from its path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unversioned<'a> {
+    /// `<vendor>/<name>`.
+    pub package: &'a str,
+    /// The dist reference: lowercase hex.
+    pub reference: &'a str,
+    /// The dist type (`zip`, `tar`...).
+    pub kind: &'a str,
+}
+
+impl Unversioned<'_> {
+    /// The package's metadata of tagged releases, looked in first.
+    pub fn metadata(&self) -> String {
+        format!("/p2/{}.json", self.package)
+    }
+
+    /// Its dev versions (branches), looked in next.
+    pub fn dev_metadata(&self) -> String {
+        format!("/p2/{}~dev.json", self.package)
+    }
+
+    /// The dist mirror request it is served as, for the version `normalized` (its
+    /// `version_normalized`), filled in as Composer fills `%version%`: its MD5 when it holds a
+    /// `/`. `None` for a version no dist mirror request can name.
+    pub fn with_version(&self, normalized: &str) -> Option<String> {
+        let version = if normalized.contains('/') {
+            Md5::digest(normalized.as_bytes()).iter().fold(
+                String::with_capacity(32),
+                |mut hex, byte| {
+                    let _ = write!(hex, "{byte:02x}");
+                    hex
+                },
+            )
+        } else {
+            normalized.to_owned()
+        };
+        let path = format!(
+            "/dists/{}/{version}/{}.{}",
+            self.package, self.reference, self.kind
+        );
+        matches!(target(&path), Ok(Target::Mirror(_))).then_some(path)
+    }
+}
+
 /// What `path` names.
 ///
 /// # Errors
@@ -144,7 +206,7 @@ pub fn target(path: &str) -> Result<Target<'_>> {
         };
     }
     if let Some(rest) = path.strip_prefix("/dists/") {
-        return mirror(rest).map(Target::Mirror).ok_or(Error::NotFound);
+        return dist(rest).ok_or(Error::NotFound);
     }
     if let Some(file) = path.strip_prefix(Online::Providers.path()) {
         let name = file.strip_suffix(".json").ok_or(Error::NotFound)?;
@@ -167,19 +229,23 @@ pub fn target(path: &str) -> Result<Target<'_>> {
     Err(Error::NotFound)
 }
 
-/// `<vendor>/<name>/<version>/<reference>.<type>`.
-fn mirror(rest: &str) -> Option<Mirror<'_>> {
+/// `<vendor>/<name>/<version>/<reference>.<type>`, or `<vendor>/<name>/<reference>.<type>`.
+fn dist(rest: &str) -> Option<Target<'_>> {
     let segments: Vec<&str> = rest.split('/').collect();
-    let [vendor, name, version, file] = segments[..] else {
-        return None;
+    let (vendor, name, version, file) = match segments[..] {
+        [vendor, name, version, file] => (vendor, name, Some(version), file),
+        [vendor, name, file] => (vendor, name, None, file),
+        _ => return None,
     };
     let package = &rest[..vendor.len() + 1 + name.len()];
     let (reference, kind) = file.rsplit_once('.')?;
-    let version_ok = !version.is_empty()
-        && version.len() <= MAX_VERSION
-        && version != "."
-        && version != ".."
-        && visible(version);
+    let version_ok = version.is_none_or(|version| {
+        !version.is_empty()
+            && version.len() <= MAX_VERSION
+            && version != "."
+            && version != ".."
+            && visible(version)
+    });
     let reference_ok = (1..=128).contains(&reference.len())
         && reference
             .bytes()
@@ -188,11 +254,21 @@ fn mirror(rest: &str) -> Option<Mirror<'_>> {
         && kind
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
-    (package_name(package) && version_ok && reference_ok && kind_ok).then_some(Mirror {
-        package,
-        version,
-        reference,
-        kind,
+    if !(package_name(package) && version_ok && reference_ok && kind_ok) {
+        return None;
+    }
+    Some(match version {
+        Some(version) => Target::Mirror(Mirror {
+            package,
+            version,
+            reference,
+            kind,
+        }),
+        None => Target::Unversioned(Unversioned {
+            package,
+            reference,
+            kind,
+        }),
     })
 }
 
