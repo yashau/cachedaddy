@@ -36,6 +36,15 @@ pub struct Eviction {
     /// store has left; for a store that cannot tell (S3), `capacity` less what is stored. `"0%"`
     /// turns it off; a full disk still sweeps early.
     pub free_space_low: SpaceMark,
+    /// The room cachedaddy never takes from the filesystem holding the blob store, whatever else
+    /// fills it (other files, another process, a size limit larger than the disk): below it,
+    /// writes under way are abandoned at once, their partial files removed, and no new write
+    /// starts until the room is back above `free_space_low`; misses are passed through to their
+    /// clients uncached meanwhile. A percentage of the filesystem's size or a size; the floor in
+    /// effect is the lesser of this and half of `free_space_low` (this alone when that is off),
+    /// so it always lies below the mark. It leaves the metadata store room to commit. `"0%"`
+    /// turns it off.
+    pub free_space_min: SpaceMark,
     /// How much the blob store may hold, orphans included, for a store that cannot report its
     /// room (an S3 bucket with a quota), or to keep a filesystem store from filling its disk: its
     /// room is then this less every stored blob's bytes (the lesser of that and the disk's own,
@@ -52,6 +61,7 @@ impl Default for Eviction {
             orphan_grace: HumanDuration(Duration::from_mins(10)),
             orphan_grace_min: HumanDuration(Duration::from_mins(1)),
             free_space_low: SpaceMark::Percent(10),
+            free_space_min: SpaceMark::Bytes(ByteSize(1 << 30)),
             capacity: None,
         }
     }
@@ -63,6 +73,21 @@ impl Eviction {
     #[must_use]
     pub fn grace_floor(&self) -> Duration {
         self.orphan_grace_min.0.min(self.orphan_grace.0)
+    }
+
+    /// The free-space floor and the mark above it, in bytes, on a filesystem of `total` bytes:
+    /// `free_space_min`, at most half of `free_space_low` (see `free_space_min`), and
+    /// `free_space_low`, never below the floor.
+    #[must_use]
+    pub fn floor_and_mark(&self, total: u64) -> (u64, u64) {
+        let mark = self.free_space_low.of(total);
+        let min = self.free_space_min.of(total);
+        let floor = if self.free_space_low.is_off() {
+            min
+        } else {
+            min.min(mark / 2)
+        };
+        (floor, mark.max(floor))
     }
 
     /// What is wrong with these settings, as (key within the table, message) pairs.
@@ -100,6 +125,12 @@ impl Eviction {
                 }
             }
             SpaceMark::Percent(_) => {}
+        }
+        if matches!(self.free_space_min, SpaceMark::Percent(percent) if percent > 50) {
+            problems.push((
+                "free_space_min".to_owned(),
+                "must be a percentage from 0 to 50, or a size".to_owned(),
+            ));
         }
         if self.capacity == Some(ByteSize(0)) {
             problems.push((

@@ -136,6 +136,13 @@ pub(crate) struct StorageMetrics {
     /// disk above the evictor's free-space mark, by `stage` (`spool` or `blob`); see
     /// `fetch::room`.
     pub(crate) writes_refused: Counter<u64>,
+    /// `cachedaddy.writes_abandoned`: writes under way stopped because the disk fell below its
+    /// free-space floor (`[eviction] free_space_min`), their partial files removed, by `stage`
+    /// (`spool` or `blob`).
+    pub(crate) writes_abandoned: Counter<u64>,
+    /// `cachedaddy.passed_uncached`: misses passed through to their clients uncached while
+    /// admission was closed for want of room, by `cache` and `ecosystem`.
+    pub(crate) passed_uncached: Counter<u64>,
     /// `cachedaddy.variants`: coded variants of a compressible document derived and stored, by
     /// `coding` (`zstd`, `br`, `gzip`).
     pub(crate) variants: Counter<u64>,
@@ -222,6 +229,10 @@ pub(crate) struct EvictionMetrics {
     pub(crate) early_sweeps: Counter<u64>,
     /// `cachedaddy.orphans.deleted_early`: bytes of orphans deleted before their full grace.
     pub(crate) deleted_early: Counter<u64>,
+    /// `cachedaddy.admission.closed`: times admission closed for want of room on the blob
+    /// store's disk (each an episode: no write starts and misses pass through uncached until
+    /// the room is back above `free_space_low`).
+    pub(crate) admission_closed: Counter<u64>,
     /// `cachedaddy.orphans.grace`: the grace in effect at the last sweep, in seconds: the
     /// configured one, or, after an early sweep, the age of the youngest orphan it deleted
     /// (never under `orphan_grace_min`).
@@ -265,6 +276,11 @@ impl EvictionMetrics {
                 meter,
                 "cachedaddy.orphans.deleted_early",
                 "Bytes of unreferenced blobs deleted before their full grace period.",
+            ),
+            admission_closed: counter(
+                meter,
+                "cachedaddy.admission.closed",
+                "Times admission closed for want of room on the blob store's disk.",
             ),
             orphan_grace: meter
                 .f64_gauge("cachedaddy.orphans.grace")
@@ -396,6 +412,16 @@ impl StorageMetrics {
                 meter,
                 "cachedaddy.writes_refused",
                 "Writes refused before they started, for want of room on the disk.",
+            ),
+            writes_abandoned: counter(
+                meter,
+                "cachedaddy.writes_abandoned",
+                "Writes under way stopped at the disk's free-space floor.",
+            ),
+            passed_uncached: counter(
+                meter,
+                "cachedaddy.passed_uncached",
+                "Misses passed through uncached while admission was closed for want of room.",
             ),
             variants: counter(
                 meter,

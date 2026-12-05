@@ -40,7 +40,9 @@ mod run;
 mod serve;
 mod spool;
 pub(crate) mod stream;
+mod tail;
 mod tee;
+mod uncached;
 pub(crate) mod upstream;
 pub(crate) mod write;
 

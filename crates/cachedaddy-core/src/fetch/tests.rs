@@ -42,6 +42,7 @@ mod dependent;
 mod digests;
 mod encodings;
 mod flight;
+mod floor;
 mod freshness;
 mod hold;
 mod leases;
