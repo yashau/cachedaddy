@@ -96,7 +96,7 @@ figures are what the upstream publishes for an anonymous address; its rate-limit
 what it allows this one, which may be far more (an authenticated or allow-listed address, a paid
 plan: Docker Hub may report far more left than its anonymous 100 in 6 h). So the fields
 read off an answer to a request the budget covers are kept as the budget's *reading*, fresh until
-their reset, or for their window when they name no reset (Docker Hub's `w=21600`: six hours); fields
+their reset, or for their window when they name no reset (Docker Hub's `w=`, in seconds); fields
 that name neither are not kept. While a reading is fresh it decides in place of the budget's
 `requests` per `window`, in both directions:
 - it says requests are left: they go, however many the budget would allow, and each one sent counts
