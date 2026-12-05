@@ -405,9 +405,14 @@ impl Inner {
 
     async fn pass_once(&self) -> Result<Pass> {
         let now = SystemTime::now();
+        // A write that fails (the store out of service) puts its touches back for the next
+        // flush or pass, as the fetcher's flush does: eviction chooses by them.
         let touches = self.memory.take_touches();
-        if !touches.is_empty() {
-            self.metadata.touch(touches).await?;
+        if !touches.is_empty()
+            && let Err(error) = self.metadata.touch(touches.clone()).await
+        {
+            self.memory.put_back_touches(touches);
+            return Err(error);
         }
         let config = self.config();
         let mut pass = Pass::default();

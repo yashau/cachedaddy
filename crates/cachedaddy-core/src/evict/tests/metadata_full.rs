@@ -1,9 +1,10 @@
 //! The metadata store's disk full: it refuses to record a fetch, which is served and not stored,
-//! counted, and does not wake the evictor (the store may have a disk of its own).
+//! counted, and does not wake the evictor (the store may have a disk of its own). A pass whose
+//! touches the store cannot write keeps them for the next.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use cachedaddy_api::MetadataStore;
 
@@ -69,5 +70,42 @@ async fn a_fetch_the_metadata_store_has_no_room_for_is_served_not_stored_and_evi
         "stored now"
     );
     evictor.shutdown().await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_pass_that_cannot_write_its_touches_keeps_them_for_the_next() {
+    let gate = Arc::new(Gate::new());
+    let shared = Arc::clone(&gate);
+    let h = Harness::with(Setup {
+        wrap: Some(Box::new(move |blob, metadata| {
+            let gated: Arc<dyn MetadataStore> = Arc::new(Gated {
+                inner: metadata,
+                gate: shared,
+            });
+            (blob, gated)
+        })),
+        ..Setup::default()
+    })
+    .await;
+    h.get("/i/hello").await;
+    let key = Harness::key("/i/hello");
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let used = SystemTime::now();
+    // A hit: its touch waits in memory (the harness flushes touches only at shutdown).
+    h.get("/i/hello").await;
+    let evictor = harness_evictor(&h, &limits(test_cache(None, None), None, 50), mins(10)).await;
+
+    gate.touch_fails.store(true, Ordering::SeqCst);
+    assert!(
+        evictor.pass().await.is_err(),
+        "the pass stops at its touches"
+    );
+    gate.touch_fails.store(false, Ordering::SeqCst);
+    evictor.pass().await.unwrap();
+    assert!(
+        h.metadata.get_entry(key).await.unwrap().unwrap().last_used >= used,
+        "the touch was kept and written by the next pass"
+    );
     h.stop().await;
 }

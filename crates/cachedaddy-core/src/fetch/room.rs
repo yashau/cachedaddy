@@ -22,7 +22,9 @@
 //! evictor's watch reopens it once there is room), and while it is closed a write does not wait
 //! for the evictor: the sweep is known not to keep up. Below the free-space floor a write under
 //! way stops at its next chunk ([`crate::reserve::BelowFloor`]) and is [`Inner::abandoned`]; a
-//! fill's clients get the rest of its body through memory ([`super::tail`]).
+//! fill's clients get the rest of its body through memory ([`super::tail`]). While admission is
+//! closed for `[eviction] capacity`, no blob is stored at all, on any store: the disk's room says
+//! nothing of it.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -53,7 +55,21 @@ fn fits(space: Space, reserved: u64, mark: u64) -> bool {
 impl Inner {
     /// Room for a blob of `size` bytes on the blob store's disk, or `None`, refused (logged and
     /// counted, the evictor woken). Nothing to reserve where the store measures no room.
+    /// Past `[eviction] capacity` with admission closed (the sweep cannot bring the store back
+    /// under it), it is refused whatever room the disk has, measured or not.
     pub(super) async fn room_for_blob(&self, route: &Route, size: u64) -> Option<Reservation> {
+        let reserved = &self.pins.reserved;
+        if reserved.closed() && reserved.capacity_short() {
+            warn!(
+                cache = %route.name,
+                size,
+                "the blob store is at its capacity and the sweep cannot free enough; this write is not stored"
+            );
+            self.count_refused(route, "blob");
+            // As a write refused room on a disk would: the next pass runs the full-disk round.
+            self.pins.disk_full();
+            return None;
+        }
         let Ok(Some(_)) = self.blob.space().await else {
             return Some(Reservation::none());
         };
@@ -158,6 +174,11 @@ impl Inner {
             mark = reserved.mark(),
             "no room on the disk for this write; it is not stored"
         );
+        self.count_refused(route, stage);
+    }
+
+    /// Counts a write refused for want of room (`cachedaddy.writes_refused`).
+    fn count_refused(&self, route: &Route, stage: &'static str) {
         let [cache, ecosystem] = attributes(route);
         self.metrics
             .storage

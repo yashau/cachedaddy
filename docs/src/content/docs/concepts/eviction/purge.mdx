@@ -96,8 +96,9 @@ room for before redb sees it, and opens the file again by itself if a write fail
   restart. A commit is atomic, so nothing is half-written: the store holds every call that
   succeeded and none of the refused ones. A commit whose final sync failed may have reached the
   file anyway; its caller saw a failure, and for a cache that is only an entry kept after all.
-- *Touches and stats.* Touches the fetcher could not write are kept for its next flush, at the
-  later of their time and any since, so eviction still knows what is in use. Stats counts a
+- *Touches and stats.* Touches the fetcher's flush or an eviction pass could not write are kept
+  for the next flush or pass, at the later of their time and any since, so eviction still knows
+  what is in use. Stats counts a
   flush could not write are kept for the next one.
 
 The Actions cache follows its own age and size limits (R11), from its protocol's retention

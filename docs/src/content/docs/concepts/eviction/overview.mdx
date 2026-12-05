@@ -18,7 +18,8 @@ plugin (its `TYPE` is the `reason` its evictions are counted under):
 
 **The pass.** Every `[eviction] interval` (default `5m`), and soon after a commit (a limit may
 now be over) or a full disk, at most once a second: write the pending touches first, so the
-policies see current last-used times; run the policies in order (every idle age, then every max
+policies see current last-used times (if that write fails, the pass stops and the touches are
+kept for the next); run the policies in order (every idle age, then every max
 size, then every size per repository, then the budget), each one's victims applied with one `MetadataStore::evict` before the
 next reads the view, and each called again until it chooses nothing (at most `Victims::MAX`,
 4096, a call, so one eviction is one bounded transaction); drop every entry `evict` returns from
@@ -120,6 +121,6 @@ When the blob store runs short of room, the sweep spends that first:
 - *Off.* `free_space_low = "0%"` stops sweeping early for want of room (a full disk still does);
   `orphan_grace_min` equal to `orphan_grace` stops shortening the grace at all.
 - *When the sweep cannot keep up* (orphans within `orphan_grace_min`, another process taking the
-  room), admission closes: no write starts and misses go to their clients uncached until the room
+  room, or what entries refer to filling the capacity), admission closes: no write starts and misses go to their clients uncached until the room
   is back, and below the floor (`free_space_min`) writes under way stop, their clients served the
   rest of the body all the same. See [*Never full*](/concepts/eviction/disk).
