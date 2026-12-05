@@ -14,7 +14,7 @@ This page covers logs, the admin listener, the stats history and the exporters. 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `format` | string | `"json"` | `json` (one JSON object per line) or `pretty` (multi-line, for people). `serve --log-format` overrides it. |
-| `level` | string | `"info"` | A mode: `error`, `warning` (or `warn`), `info`, `debug`, or `trace` for developers; `off` also works. Or, an advanced use, `tracing` filter directives such as `info,cachedaddy::fetch=debug`. `serve --log-level` overrides it, also on a reload. |
+| `level` | string | `"info"` | A mode: `error`, `warning` (or `warn`), `info`, `debug`, or `trace` for developers; `off` also works. Or, an advanced use, `tracing` filter directives such as `info,cachedaddy::fetch=debug`, written in visible ASCII without spaces. `serve --log-level` overrides it, also on a reload. |
 | `access` | boolean | `true` | Whether stdout gets the access lines (target `cachedaddy::access`) the level shows: all at `info`, failed and 4xx requests' at `warning`, failed ones' at `error`. |
 
 ## admin

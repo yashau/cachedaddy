@@ -278,6 +278,11 @@ async fn log_level_is_a_post_that_needs_admin_auth_and_reverts_when_its_time_is_
         ("/log-level?level=debug&for=0s", "longer than 0s"),
         ("/log-level?level=debug&for=25h", "at most 24h"),
         ("/log-level?level=debug&for=1m&x=1", "unknown parameter"),
+        // Directives `tracing` would panic on are refused before it parses them.
+        (
+            "/log-level?level=info,%20a%EF%BB%BF=debug&for=1m",
+            "visible ASCII",
+        ),
     ] {
         let reply = send(address, &post_admin(path, good)).await;
         assert_eq!(reply.status, 400, "{path}: {reply:?}");
