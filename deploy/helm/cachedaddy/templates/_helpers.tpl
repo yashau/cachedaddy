@@ -238,4 +238,7 @@ container's ports. Renders nothing; fails the install with the reason.
 {{- fail "config.internal is written by the chart from the internal value; leave it out of config" -}}
 {{- end -}}
 {{- $_ := include "cachedaddy.terminationGracePeriodSeconds" . -}}
+{{- if and (not .Values.image.digest) (not .Values.image.tag) (eq .Chart.AppVersion "0.0.0") -}}
+{{- fail "image.tag or image.digest is needed: this chart is a checkout's, which names no release (appVersion 0.0.0), and no image is published under that tag. Set image.tag to a published tag (a release's version, such as 2026.12.0, or sha-<full commit> for a development build) or image.digest" -}}
+{{- end -}}
 {{- end -}}
