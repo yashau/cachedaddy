@@ -87,11 +87,13 @@ A reload applies every `[[cache]]` key, so adding, changing and removing caches 
 restart. It also applies `[[auth]]`, new and removed listeners, a listener's allowlists, TLS files
 and timeouts, `[shutdown] grace` and `[log] level`.
 
-Some sections are read only at start: a kept listener's `max_connections`, `[admin]`,
-`[internal]`, `[log]`'s `format` and `access`, `[limits]`, `[spool]`, `[touches]`, `[eviction]`,
-`[stats]`, `[blob]`, `[metadata]`, `[coordination]` and the exporters. A reload that changes one
-of them logs `SIGHUP: these sections changed and apply only after a restart`, naming each. The
-full rules are in [Configuration file](/configuration/file).
+Some sections are read only at start: `[log]`'s `format` and `access`, `[limits]`,
+`[internal]`, `[outbound]`, `[handover]`, `[spool]`, `[touches]`, `[eviction]`, `[stats]`,
+`[blob]`, `[metadata]`, `[coordination]`, the exporters, `[acme]`, `[[certificate]]` and
+`[[dns]]`. A reload that changes one of them logs `SIGHUP: these sections changed and apply only
+after a restart`, naming each. A change to `[admin]`, or to a kept listener's `max_connections`
+or `ipv6_only`, logs `SIGHUP: this change needs a restart` instead. The full rules are in
+[Configuration file](/configuration/file).
 
 ## Check it works
 
