@@ -6,7 +6,7 @@
 //! pages (docs/src/content/docs), which stay the source of truth for their wording; and the quick
 //! start's `/llms.txt` excerpt being what its own configuration serves.
 //!
-//! `CACHEDADDY_BLESS=1 cargo test -p cachedaddy --test docs` rewrites the golden files.
+//! `CACHEDADDY_BLESS=1 cargo test -p cachedaddy --test it docs::` rewrites the golden files.
 #![cfg(all(
     feature = "proto-actions",
     feature = "proto-apk",

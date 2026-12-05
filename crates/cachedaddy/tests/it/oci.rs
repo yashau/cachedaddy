@@ -638,10 +638,10 @@ async fn a_tag_past_its_ttl_is_revalidated_with_a_head() {
     cache.upstream.moved.store(true, Ordering::SeqCst);
     tokio::time::sleep(Duration::from_millis(1100)).await;
     let moved = cache.get(tag).await;
-    assert_eq!(moved.text(), crate::index(2));
+    assert_eq!(moved.text(), self::index(2));
     assert_eq!(
         moved.header("docker-content-digest"),
-        sha256(crate::index(2).as_bytes())
+        sha256(self::index(2).as_bytes())
     );
     assert_eq!(cache.upstream.count(&Method::GET, tag), 3);
     cache.stop().await;

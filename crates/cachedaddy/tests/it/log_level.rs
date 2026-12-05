@@ -9,7 +9,7 @@
     feature = "auth-static"
 ))]
 
-mod spawned;
+use crate::spawned;
 
 use std::io::{Read as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};

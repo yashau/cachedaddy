@@ -25,7 +25,7 @@ use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use tokio::net::{TcpListener, TcpStream};
 
-mod common;
+use crate::common;
 
 const OID: &str = "7fd1a60b01f91b314f59955a4e4d4e80d8edf11d";
 const OID2: &str = "b1b3f9723831141a31a1a7252a213e216ea76e56";

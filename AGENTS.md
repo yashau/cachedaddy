@@ -120,6 +120,9 @@ seconds=<n>`. A crash there fails the run, uploads the inputs as the `fuzz-artif
 and opens "Fuzzing failed on main". A protocol plugin gets a target as `fuzz_targets/proto_<name>.rs`,
 with the hosts its configuration may send requests to; a new parser of untrusted input gets one
 too.
+The binary crate's in-process tests are one test binary, `crates/cachedaddy/tests/it/` (linking
+one binary per file dominated the test job): a new file there is a module with a `mod` line in its
+`main.rs`, gated by its own `#![cfg(...)]` on the features it needs; `--test it <module>::` runs one.
 Warnings fail the gate. Every new test is seen to fail first (break the behaviour on a
 throwaway `<branch>-failfirst` branch, watch it fail, delete the branch).
 

@@ -6,7 +6,7 @@
 #   none  every file is documentation nothing builds, tests or lints: Markdown at the top level or
 #         in docs/ or tests/e2e/. README.md, the docs site's pages and its images are not among them.
 #   docs  as none, but README.md, a page of the docs site (docs/src/content/docs) or an image in
-#         docs/assets/ too: crates/cachedaddy/tests/docs.rs reads README.md and the pages (each
+#         docs/assets/ too: crates/cachedaddy/tests/it/docs.rs reads README.md and the pages (each
 #         protocol's documentation must have its page), and the site is built and linted, so
 #         `mise run test:docs` runs.
 #   full  anything else, or a change that cannot be told: the whole gate and the server tests.

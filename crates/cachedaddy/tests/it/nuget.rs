@@ -27,7 +27,7 @@ use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use tokio::net::{TcpListener, TcpStream};
 
-mod common;
+use crate::common;
 
 /// The packages the fake feed serves: a `.nupkg` is a zip archive; any bytes do here.
 const PACKAGE: &[u8] = b"demo 1.0.0, a zip archive as nuget pack writes it\n";

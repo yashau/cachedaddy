@@ -31,7 +31,7 @@ a client's setting rewrites the upstream's own URL (git's `insteadOf`, a generic
 `<cache>/<path>` in place of `<upstream>/<path>`): an upstream the client already uses, never a
 credential (no upstream URL may hold one). README.md's client table and this design's settings
 sections stay the source of truth for the wording: `every_setting_reads_as_the_readme_and_the_design_word_it`
-(`crates/cachedaddy/tests/docs.rs`) builds every protocol from a sample configuration placed
+(`crates/cachedaddy/tests/it/docs.rs`) builds every protocol from a sample configuration placed
 where the examples here put it, and fails if any part of a setting other than the cache's URL and
 a `<placeholder>` is in neither file, or if a protocol describes no client, no path or a section
 that does not exist.

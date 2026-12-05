@@ -4,7 +4,7 @@
 //! 127.0.0.1.
 #![cfg(all(feature = "meta-redb", feature = "blob-fs", feature = "proto-http"))]
 
-mod spawned;
+use crate::spawned;
 
 use std::io::{Read as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
