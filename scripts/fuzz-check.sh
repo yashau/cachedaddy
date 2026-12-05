@@ -11,15 +11,39 @@
 #      which CI throws away; growing the committed corpus is a long run by hand.
 #
 #   scripts/fuzz-check.sh all|<target>...
+#   scripts/fuzz-check.sh --report <target> <log>   # what a crash prints, from a target's log
 #
 # The limits are fuzz:run's: an allocation over 512 MiB, 2 GiB resident or an input over 10 s is
-# a crash. A crash is written to fuzz/artifacts/<target>/, its log's end is printed, and the
-# script fails naming it.
+# a crash. A crash is written to fuzz/artifacts/<target>/; the script prints the panic (its
+# `panicked at` line and the message after it) and the crashing input's path, then the log's end
+# (the backtrace, which would push the panic out of view), and fails naming it.
+# scripts/fuzz-check.test.sh tests the report (`mise run test:fuzz-check`, in the gate's ci:lint).
 set -euo pipefail
 
+# `report <target> <log>`: a crashed target's panic and input, then its log's end, folded.
+report() {
+  local target=$1 log=$2 panic input
+  panic=$(grep -m 1 -A 1 -E "^thread '.*' panicked at " "$log" || true)
+  input=$(sed -n 's/^.*Test unit written to \(.*\)$/\1/p' "$log" | tail -n 1)
+  echo "$target crashed:"
+  echo "${panic:-(no panic in the log: a timeout, a memory limit or a signal; see its end)}"
+  echo "input: ${input:-(none written)}"
+  echo "::group::$target log (the end)"
+  tail -n 60 "$log"
+  echo "::endgroup::"
+}
+
 if [ "$#" -eq 0 ]; then
-  echo "usage: scripts/fuzz-check.sh all|<target>..." >&2
+  echo "usage: scripts/fuzz-check.sh all|<target>... | --report <target> <log>" >&2
   exit 2
+fi
+if [ "$1" = --report ]; then
+  if [ "$#" -ne 3 ]; then
+    echo "usage: scripts/fuzz-check.sh --report <target> <log>" >&2
+    exit 2
+  fi
+  report "$2" "$3"
+  exit 0
 fi
 bin=target/x86_64-unknown-linux-gnu/release
 known=$(sed -n 's/^name = "\(.*\)"$/\1/p' fuzz/Cargo.toml | grep -v '^cachedaddy-fuzz$')
@@ -64,7 +88,7 @@ run() {
     echo "$phase $target: $status: $summary"
     if [ "$status" != ok ]; then
       failed="$failed $target"
-      echo "::group::$target log (the end)"; tail -n 60 "$logs/$target.log"; echo "::endgroup::"
+      report "$target" "$logs/$target.log"
     fi
   done
   if [ -n "$failed" ]; then
