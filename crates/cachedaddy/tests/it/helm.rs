@@ -23,7 +23,7 @@ use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use tokio::net::{TcpListener, TcpStream};
 
-mod common;
+use crate::common;
 
 /// The charts the fake repository serves: as `helm package` writes them they are gzip
 /// archives; any bytes do here.

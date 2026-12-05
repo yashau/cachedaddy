@@ -23,7 +23,7 @@ use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use tokio::net::{TcpListener, TcpStream};
 
-mod common;
+use crate::common;
 
 /// The packages the fake channel serves; any bytes do here.
 const OLD: &[u8] = b"numpy 2.2.0, built ten days ago\n";

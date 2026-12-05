@@ -5,7 +5,12 @@ sidebar:
   order: 1
 ---
 
-- **Unit and in-process tests** in every crate, in the gate (`mise run ci`).
+- **Unit and in-process tests** in every crate, in the gate (`mise run ci`). The binary crate's
+  in-process tests (whole caches against fake upstreams, one file per ecosystem or feature) are
+  one test binary, `crates/cachedaddy/tests/it/`: each file is a module declared in its
+  `main.rs` and gated by its own `#![cfg(...)]` on the features it needs, so they link once and
+  run together. A new ecosystem's tests go there as `<ecosystem>.rs` with a `mod` line; a file
+  directly in `tests/` would be a binary of its own, and a test fails on either.
 - **Conformance suites** against every plugin on every PR: every protocol plugin in process;
   blob stores filesystem and S3; metadata stores redb and PostgreSQL; the in-process and
   PostgreSQL coordinators. CI starts RustFS (local S3-compatible server), pinned through mise's

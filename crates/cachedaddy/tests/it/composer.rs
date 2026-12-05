@@ -25,7 +25,7 @@ use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use tokio::net::{TcpListener, TcpStream};
 
-mod common;
+use crate::common;
 
 /// The TTLs of a test that waits for an entry to expire ([`Cache::start_with_ttl`]).
 const TTL: Duration = Duration::from_millis(1500);

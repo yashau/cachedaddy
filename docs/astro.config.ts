@@ -28,7 +28,7 @@ const nimbusConfig = defineNimbusConfig({
   socialImageAlt: "cachedaddy documentation",
   // The admin API's reference, from the OpenAPI document the binary generates, as its golden
   // file has it (crates/cachedaddy/tests/golden, rewritten by CACHEDADDY_BLESS=1 cargo test -p
-  // cachedaddy --test docs): served at /reference/admin-api by src/pages/reference/admin-api.
+  // cachedaddy --test it docs::): served at /reference/admin-api by src/pages/reference/admin-api.
   api: [
     {
       collection: "admin-api",

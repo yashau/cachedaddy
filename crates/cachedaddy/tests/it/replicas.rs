@@ -10,7 +10,7 @@
 //! replicas*).
 //!
 //! They need both servers, so they run only where `CACHEDADDY_TEST_PG=1` and
-//! `CACHEDADDY_TEST_S3=1` are both set (`mise run test:replicas`, the test VMs), with the variables
+//! `CACHEDADDY_TEST_S3=1` are both set (`mise run test:pg`, the test VMs), with the variables
 //! of `cachedaddy-meta-pg`'s `testing` and of `cachedaddy-blob-s3`'s tests; elsewhere they skip.
 #![cfg(all(
     feature = "proto-http",
@@ -48,7 +48,7 @@ fn skip() -> Option<String> {
     let pg = std::env::var("CACHEDADDY_TEST_PG").as_deref() == Ok("1");
     let s3 = std::env::var("CACHEDADDY_TEST_S3").as_deref() == Ok("1");
     (!(pg && s3)).then(|| {
-        "needs PostgreSQL and an S3-compatible server: set CACHEDADDY_TEST_PG=1 and CACHEDADDY_TEST_S3=1 with their variables (mise run test:replicas does)".to_owned()
+        "needs PostgreSQL and an S3-compatible server: set CACHEDADDY_TEST_PG=1 and CACHEDADDY_TEST_S3=1 with their variables (mise run test:pg does)".to_owned()
     })
 }
 
