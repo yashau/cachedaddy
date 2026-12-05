@@ -563,6 +563,43 @@ impl Metrics {
         self.request_duration.record(seconds, point);
     }
 
+    /// Reads `metadata`'s condition when the metrics are collected: whether it is in service,
+    /// the writes its disk refused, and the times it went out of service.
+    pub fn observe_metadata(&self, metadata: Arc<dyn cachedaddy_api::MetadataStore>) {
+        let store = Arc::clone(&metadata);
+        self.meter
+            .u64_observable_gauge("cachedaddy.metadata.in_service")
+            .with_description(
+                "1 while the metadata store answers calls, 0 while it is out of service after a \
+                 failed write, being opened again.",
+            )
+            .with_callback(move |observer| {
+                observer.observe(u64::from(store.condition().in_service), &[]);
+            })
+            .build();
+        let store = Arc::clone(&metadata);
+        self.meter
+            .u64_observable_counter("cachedaddy.metadata.writes_refused")
+            .with_description(
+                "Metadata writes refused for want of room on the store's disk, each failing \
+                 alone while the store stayed in service.",
+            )
+            .with_callback(move |observer| {
+                observer.observe(store.condition().writes_refused, &[]);
+            })
+            .build();
+        self.meter
+            .u64_observable_counter("cachedaddy.metadata.outages")
+            .with_description(
+                "Times the metadata store went out of service after a write failed, until it was \
+                 opened again.",
+            )
+            .with_callback(move |observer| {
+                observer.observe(metadata.condition().outages, &[]);
+            })
+            .build();
+    }
+
     /// Everything, in the Prometheus text format.
     ///
     /// # Errors

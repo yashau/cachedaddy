@@ -127,8 +127,9 @@ rcgen = { version = "0.14.10", default-features = false }
 # offline export, upgrade, import (the docs, "Format upgrades").
 redb = "5.0.0"
 reqwest = { version = "0.13.5", default-features = false }
-# CLOCK_MONOTONIC for sd_notify's MONOTONIC_USEC, and statvfs for the filesystem blob store's free
-# space, without unsafe code of our own; already in the build through tempfile.
+# CLOCK_MONOTONIC for sd_notify's MONOTONIC_USEC, statvfs for the filesystem blob store's free space,
+# and fallocate for the room the redb metadata store keeps for its commits, without unsafe code
+# of our own; already in the build through tempfile.
 rustix = { version = "1.1.6", default-features = false }
 # zstd decoding in pure Rust (no C library, so Miri runs it): conda's shard index and shards.
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }

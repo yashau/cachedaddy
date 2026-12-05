@@ -769,12 +769,17 @@ impl Inner {
         stopped
     }
 
-    /// Writes pending touches to the metadata store.
+    /// Writes pending touches to the metadata store. If it fails (the store is out of service),
+    /// they are put back for the next flush: eviction chooses by them, and a full disk is when it
+    /// must not take entries in use for cold ones.
     async fn flush(&self) -> Result<usize> {
         let touches = self.memory.take_touches();
         let count = touches.len();
-        if count > 0 {
-            self.metadata.touch(touches).await?;
+        if count > 0
+            && let Err(error) = self.metadata.touch(touches.clone()).await
+        {
+            self.memory.put_back_touches(touches);
+            return Err(error);
         }
         Ok(count)
     }

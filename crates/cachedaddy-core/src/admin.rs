@@ -12,7 +12,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
-use cachedaddy_api::{AuthDecision, AuthScheme, BlobStore, BoxFuture, CacheName, HumanDuration};
+use cachedaddy_api::{
+    AuthDecision, AuthScheme, BlobStore, BoxFuture, CacheName, HumanDuration, MetadataStore,
+};
 use http::{HeaderValue, Method, StatusCode, header};
 use tokio::time::Instant;
 
@@ -34,6 +36,7 @@ pub struct Health {
     started: AtomicBool,
     draining: AtomicBool,
     blob: OnceLock<Arc<dyn BlobStore>>,
+    metadata: OnceLock<Arc<dyn MetadataStore>>,
 }
 
 impl Health {
@@ -66,10 +69,26 @@ impl Health {
         let _ = self.blob.set(blob);
     }
 
-    /// What `/readyz` answers: [`Health::ready`], and the blob store's probe succeeding within
-    /// [`PROBE_TIMEOUT`]. A failed probe is logged with its cause.
+    /// Makes readiness also require `metadata` to be in service
+    /// ([`cachedaddy_api::MetadataCondition::in_service`]): not while it is being opened again
+    /// after a failed write, when it answers nothing. A store refusing writes for want of room
+    /// stays ready: it still serves what it holds. Set once; a later call is ignored.
+    pub fn probe_metadata(&self, metadata: Arc<dyn MetadataStore>) {
+        let _ = self.metadata.set(metadata);
+    }
+
+    /// What `/readyz` answers: [`Health::ready`], the metadata store in service, and the blob
+    /// store's probe succeeding within [`PROBE_TIMEOUT`]. A failed probe is logged with its cause.
     pub async fn check(&self) -> bool {
         if !self.ready() {
+            return false;
+        }
+        if let Some(metadata) = self.metadata.get()
+            && !metadata.condition().in_service
+        {
+            tracing::warn!(
+                "not ready: the metadata store is out of service until it is opened again"
+            );
             return false;
         }
         let Some(blob) = self.blob.get() else {
