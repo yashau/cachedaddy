@@ -87,7 +87,6 @@ type = "http"
 hosts = ["github.@DOMAIN@"]
 listeners = ["https"]
 preset = "github-releases"
-fetch = { redirect_hosts = ["release-assets.githubusercontent.com", "objects.githubusercontent.com"] }
 
 [[cache]]
 name = "nodejs"
