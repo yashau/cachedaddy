@@ -1,8 +1,8 @@
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use cachedaddy_api::{
-    Algorithm, Bytes, Checksum, ChecksumDocument, Class, ClientBase, Document, Error, Headers,
-    Method, Plan, Protocol, Request, UpstreamRequest,
+    Aged, Algorithm, Artefact, Bytes, Checksum, ChecksumDocument, Class, ClientBase, Document,
+    Error, Headers, Listing, Method, Plan, Protocol, Released, Request, Source, UpstreamRequest,
 };
 use serde_json::{Value, json};
 
@@ -639,4 +639,154 @@ fn the_description_names_each_servers_url() {
             .contains(&"ANSIBLE_GALAXY_SERVER=https://cache.example.org/prefix/hub/".to_owned())
     );
     assert_eq!(galaxy().negative_ttl(), Duration::from_mins(1));
+}
+
+const VERSIONS: &str = "/galaxy/api/v3/collections/community/general/versions/?limit=100";
+const VERSION: &str = "/galaxy/api/v3/collections/community/general/versions/10.0.0/";
+
+/// A page of a collection's versions as galaxy.ansible.com writes it.
+fn page() -> Vec<u8> {
+    br#"{"meta":{"count":3},"links":{"first":"/api/v3/plugin/ansible/content/published/collections/index/community/general/versions/?limit=100&offset=0","previous":null,"next":null,"last":"/api/v3/plugin/ansible/content/published/collections/index/community/general/versions/?limit=100&offset=0"},"data":[{"version":"11.0.0","href":"/api/content/published/v3/plugin/ansible/content/published/collections/index/community/general/versions/11.0.0/","created_at":"2026-12-04T18:27:03.854189Z","updated_at":"2026-12-04T18:27:04.186898Z","requires_ansible":">=2.17.0","marks":[]},{"version":"10.0.0","href":"/api/content/published/v3/plugin/ansible/content/published/collections/index/community/general/versions/10.0.0/","created_at":"2024-11-04T18:54:05.403615Z","updated_at":"2024-11-04T18:54:05.403615Z","requires_ansible":">=2.15.0","marks":[]},{"version":"9.0.0","href":"/api/content/published/v3/plugin/ansible/content/published/collections/index/community/general/versions/9.0.0/","requires_ansible":">=2.14.0","marks":[]}]}"#.to_vec()
+}
+
+fn document(body: impl Into<Bytes>) -> Document {
+    Document {
+        headers: Headers::new(),
+        body: body.into(),
+    }
+}
+
+fn at(text: &str) -> Released {
+    Released::At(cachedaddy_api::rfc3339(text).unwrap())
+}
+
+#[test]
+fn a_collections_versions_and_artefacts_are_what_a_minimum_release_age_judges() {
+    let aged = |target: &str| galaxy().aged(&get(target), &plan(target));
+    let listing = Some(Aged::Listing(Listing {
+        package: "community.general".to_owned(),
+        source: None,
+        view: String::new(),
+    }));
+    for target in [
+        VERSIONS,
+        "/galaxy/api/v3/plugin/ansible/content/published/collections/index/community/general/versions/",
+        VERSION,
+        "/galaxy/api/v3/collections/Community/General/versions/10.0.0/",
+    ] {
+        assert_eq!(aged(target), listing, "{target}");
+    }
+    // An artefact is dated by its version's document, read through the cache.
+    assert_eq!(
+        aged(ARTIFACT),
+        Some(Aged::Artefact(Artefact {
+            package: "community.general".to_owned(),
+            version: "10.0.0".to_owned(),
+            released: None,
+            listing: Source::path(format!(
+                "/galaxy{PUBLISHED}/index/community/general/versions/10.0.0/"
+            )),
+        }))
+    );
+    assert_eq!(
+        galaxy().artefact_version(&get(ARTIFACT), &plan(ARTIFACT)),
+        Some(("community.general".to_owned(), "10.0.0".to_owned()))
+    );
+    // The API root, a collection and the list of collections name no version.
+    for target in [
+        "/galaxy/api/",
+        "/galaxy/api/v3/collections/",
+        "/galaxy/api/v3/collections/community/general/",
+    ] {
+        assert_eq!(aged(target), None, "{target}");
+    }
+    assert_eq!(
+        galaxy().aged(&request(Method::Post, BASE, ARTIFACT), &plan(ARTIFACT)),
+        None
+    );
+    assert_eq!(
+        galaxy().package_name("Community.General"),
+        "community.general"
+    );
+}
+
+#[test]
+fn each_version_is_dated_by_its_created_at() {
+    let times = |target: &str, body: Vec<u8>| {
+        galaxy()
+            .release_times(&get(target), &document(body), &[], SystemTime::UNIX_EPOCH)
+            .map(|releases| releases.versions)
+    };
+    // A version without a time it can read is held.
+    let page_versions = vec![
+        ("11.0.0".to_owned(), at("2026-12-04T18:27:03.854189Z")),
+        ("10.0.0".to_owned(), at("2024-11-04T18:54:05.403615Z")),
+        ("9.0.0".to_owned(), Released::Unknown),
+    ];
+    assert_eq!(times(VERSIONS, page()).unwrap(), page_versions);
+    // An older server's `results` reads the same.
+    let results = String::from_utf8(page())
+        .unwrap()
+        .replace("\"data\"", "\"results\"");
+    assert_eq!(
+        times(VERSIONS, results.into_bytes()).unwrap(),
+        page_versions
+    );
+    let version = serde_json::to_vec(&version_document()).unwrap();
+    let dated = vec![("10.0.0".to_owned(), at("2024-11-04T18:54:05.403615Z"))];
+    assert_eq!(times(VERSION, version.clone()).unwrap(), dated);
+    // The document an artefact is dated by, asked for as the artefact's listing.
+    assert_eq!(times(ARTIFACT, version).unwrap(), dated);
+    let mut unreadable = version_document();
+    unreadable["created_at"] = json!("yesterday");
+    assert_eq!(
+        times(VERSION, serde_json::to_vec(&unreadable).unwrap()).unwrap(),
+        [("10.0.0".to_owned(), Released::Unknown)]
+    );
+    for body in [&b"<html>"[..], b"{\"data\": {}}", b"{\"data\": [1]}"] {
+        assert!(
+            matches!(times(VERSIONS, body.to_vec()), Err(Error::Invalid(_))),
+            "{}",
+            String::from_utf8_lossy(body)
+        );
+    }
+}
+
+#[test]
+fn a_page_is_served_without_its_held_versions_and_a_held_version_is_refused() {
+    let withhold = |target: &str, body: Vec<u8>, held: &[&str]| {
+        let held: Vec<String> = held.iter().map(|&v| v.to_owned()).collect();
+        galaxy()
+            .withhold(&get(target), document(body), &[], &held)
+            .map(|document| document.body)
+    };
+    let out = withhold(VERSIONS, page(), &["11.0.0"]).unwrap();
+    let mut expected: Value = serde_json::from_slice(&page()).unwrap();
+    expected["data"].as_array_mut().unwrap().remove(0);
+    assert_eq!(serde_json::from_slice::<Value>(&out).unwrap(), expected);
+    // Every other byte as the server wrote it.
+    let text = String::from_utf8(page()).unwrap();
+    let start = text.find("{\"version\":\"11.0.0\"").unwrap();
+    let end = text.find("{\"version\":\"10.0.0\"").unwrap();
+    assert_eq!(
+        out,
+        format!("{}{}", &text[..start], &text[end..]).into_bytes()
+    );
+    // A page left with no version is served empty: the next page is still read.
+    let out = withhold(VERSIONS, page(), &["11.0.0", "10.0.0", "9.0.0"]).unwrap();
+    let out: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(out["data"], json!([]));
+    assert_eq!(out["links"], expected["links"]);
+    assert_eq!(withhold(VERSIONS, page(), &[]).unwrap(), page());
+    // A held version's own document is refused; another's is served as it is.
+    let version = serde_json::to_vec(&version_document()).unwrap();
+    assert!(matches!(
+        withhold(VERSION, version.clone(), &["10.0.0"]),
+        Err(Error::NotFound)
+    ));
+    assert_eq!(
+        withhold(VERSION, version.clone(), &["11.0.0"]).unwrap(),
+        version
+    );
+    assert_eq!(galaxy().withheld_status(&get(ARTIFACT)), 404);
 }

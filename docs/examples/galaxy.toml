@@ -12,11 +12,16 @@ tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
 # The API root, collections and their version lists are fresh for 5 minutes; a version's
 # document and its artefact are kept until evicted, each artefact verified against the sha256
 # its version's document names. Every link in the documents is pointed at the cache.
+# Versions created in the last three days (each dated by its `created_at`) are held back: left
+# out of the pages of a collection's versions, their documents and artefacts refused (404); so
+# is a version on the denylist (its artefact 403).
 [[cache]]
 name = "galaxy"
 type = "galaxy"
 hosts = ["cache.example.org"]
 max_size = "50GiB"
+min_age = { age = "3d" }
+deny = ["example.compromised@1.2.3"]
 
 [[cache.repository]]
 path = "/galaxy"

@@ -24,7 +24,7 @@ deny_file = "/etc/cachedaddy/npm-deny.txt"
 ```
 
 It goes through the protocol hooks the minimum release age uses (`Protocol::aged`, `withhold`),
-so where a protocol rewrites listings for `min_age` (npm, PyPI, crates, Go, Composer, pub, NuGet; not a
+so where a protocol rewrites listings for `min_age` (npm, PyPI, crates, Go, Composer, pub, NuGet, Ansible Galaxy; not a
 listing of several packages, such as conda's repodata, whose denied files are refused at their
 download alone):
 - *Listings* are served without the denied versions, so a range resolves to another one, and a
