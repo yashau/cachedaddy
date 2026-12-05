@@ -52,7 +52,7 @@ SDK=${E2E_NUGET_SDK:-10.0.404}
 # The project's packages: `<id>=<version>` each.
 PACKAGES=${E2E_NUGET_PACKAGES:-Newtonsoft.Json=13.0.3 Serilog=4.3.1 Serilog.Sinks.Console=6.1.1 Polly=8.9.1 Microsoft.Extensions.Hosting=10.0.15}
 PARALLEL=${E2E_NUGET_PARALLEL:-16}
-YOUNG=${E2E_NUGET_YOUNG:-AWSSDK.Core}
+YOUNG=${E2E_NUGET_YOUNG:-AWSSDK.S3}
 DENIED=${E2E_NUGET_DENIED:-Newtonsoft.Json@13.0.2}
 DATA=/var/lib/$E2E_UNIT
 

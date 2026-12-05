@@ -181,7 +181,12 @@ file and every package's SHA-512 equal a restore straight from nuget.org, and no
 went through the cache). Sixteen parallel cold restores, each with its own packages folder and
 HTTP cache, wrote the same lock file in 24.5 s and fetched each of the 71 objects upstream once
 (138 requests joined a fetch under way). `dotnet list package --outdated`, `dotnet package search`
-and `dotnet nuget add source` worked through the cache; `dotnet nuget push` got 405.
+and `dotnet nuget add source` worked through the cache; `dotnet nuget push` got 405. With a 3-day
+`min_age` and `deny = ["Newtonsoft.Json@13.0.2"]` (2026-12-05): AWSSDK.S3 4.1.4, published within
+the three days, was left out of its version list (dated through its registration's 25 linked
+pages, 1,586 versions); a restore of `Version="*"` resolved 4.1.3.1, a pin of 4.1.4 failed with
+NU1102 and its `.nupkg` was 404; Newtonsoft.Json 13.0.2's `.nupkg` was 403 and a pin of it failed
+with NU1102.
 
 **Checked against:** Microsoft's NuGet Server API reference (learn.microsoft.com/nuget/api): the
 overview (resources and which are required, redirects, the methods), the service index
