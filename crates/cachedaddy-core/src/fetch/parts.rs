@@ -142,7 +142,7 @@ fn eligible(job: &Job, answer: &Answer) -> Option<Shape> {
 }
 
 /// A `Content-Range` of bytes: first, last and complete length.
-fn content_range(headers: &HeaderMap) -> Option<(u64, u64, u64)> {
+pub(super) fn content_range(headers: &HeaderMap) -> Option<(u64, u64, u64)> {
     let rest = text(headers, header::CONTENT_RANGE)?.strip_prefix("bytes ")?;
     let (range, total) = rest.split_once('/')?;
     let (first, last) = range.split_once('-')?;

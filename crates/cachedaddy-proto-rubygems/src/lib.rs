@@ -8,7 +8,9 @@
 //!   by range, with upstream's `ETag` (the file's MD5, which Bundler 2.4 checks the file
 //!   against) and `Repr-Digest` (the whole file's SHA-256, which Bundler 2.5 and later check
 //!   the appended file against, refetching it whole without one). Never coded, since a range
-//!   of one coding is no range of another. Mutable, fresh for `full_index_ttl` (5 minutes).
+//!   of one coding is no range of another. Mutable, fresh for `full_index_ttl` (5 minutes), and
+//!   revalidated the same way (`append_only`): only what follows the copy is fetched, checked
+//!   against the whole file's digest, and a rewrite fetched whole.
 //! - **`/info/<gem>`** lists one gem's versions with their dependencies and the SHA-256 of each
 //!   `.gem` (`checksum:`), and in RubyGems.org's format their release times (`created_at:`).
 //!   Served as `/versions` is, fresh for `index_ttl` (a minute).
@@ -147,6 +149,14 @@ impl cachedaddy_api::Protocol for RubyGems {
 
     fn stored_fields(&self) -> &'static [&'static str] {
         &DIGEST_FIELDS
+    }
+
+    /// `/versions` and the info files are appended to between rewrites, as Bundler fetches them:
+    /// a stale copy is revalidated by what follows it, checked against the whole file's
+    /// `Repr-Digest`.
+    fn append_only(&self, plan: &Plan) -> bool {
+        let key = plan.key.as_str();
+        key == "/versions" || key.starts_with("/info/")
     }
 
     /// A gem is verified against the `checksum` of its version in its gem's info file, fetched

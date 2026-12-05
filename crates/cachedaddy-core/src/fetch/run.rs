@@ -24,8 +24,8 @@ use super::{
     AbortOnDrop, Counted, FETCH_BUFFER, HELD_POLL, HELD_POLL_MAX, Inner, Job, MAX_MISSING,
     RENEW_FLOOR, Renewal, checksums, coding,
 };
+use super::{append, upstream_body, validators};
 use super::{once, renewed_headers, stale_allowed};
-use super::{upstream_body, validators};
 use crate::hashing::HashedKey;
 use crate::leases::Holding;
 use crate::metrics::Count;
@@ -287,7 +287,8 @@ impl Inner {
             }
         }
         loop {
-            // A 304 for a copy whose bytes turn out to be gone asks again without validators.
+            // A 304 for a copy whose bytes turn out to be gone, or a tail that does not append to
+            // the copy, asks again without validators.
             if self.fetch_once(flight, job, stale).await {
                 return;
             }
@@ -295,25 +296,71 @@ impl Inner {
         }
     }
 
+    /// The plan's upstreams asked, with `stale`'s validators; for `appended`, only what follows
+    /// it.
+    async fn ask(
+        &self,
+        job: &Job,
+        stale: Option<&Entry>,
+        appended: Option<&Entry>,
+    ) -> Result<Answer, Failure> {
+        let route = &job.route;
+        if let Some(old) = appended {
+            self.client
+                .first_range(
+                    (route, job.plan.group.as_deref()),
+                    &job.plan.upstreams,
+                    Some(&old.validators),
+                    Self::accept_encoding(route, &job.plan),
+                    &append::tail_range(old.size),
+                )
+                .await
+        } else {
+            self.client
+                .first(
+                    (route, job.plan.group.as_deref()),
+                    &job.plan.upstreams,
+                    stale.map(|entry| &entry.validators),
+                    &upstream_body(&job.request),
+                    Self::accept_encoding(route, &job.plan),
+                )
+                .await
+        }
+    }
+
     /// One `GET` of the plan's upstreams, with `stale`'s validators, settled; `false` only for a
     /// 304 whose stale copy's bytes are gone from the blob store (another replica's sweep
-    /// deleted them), so nothing is settled and the caller asks again without validators.
+    /// deleted them), or an append-only document's tail that does not append to its copy, so
+    /// nothing is settled and the caller asks again without validators.
     async fn fetch_once(&self, flight: &Arc<Flight>, job: &Job, stale: Option<&Entry>) -> bool {
         let route = &job.route;
-        let answer = self
-            .client
-            .first(
-                (route, job.plan.group.as_deref()),
-                &job.plan.upstreams,
-                stale.map(|entry| &entry.validators),
-                &upstream_body(&job.request),
-                Self::accept_encoding(route, &job.plan),
-            )
-            .await;
+        // An append-only document is revalidated by what follows its copy.
+        let appended = stale.filter(|old| {
+            old.size > 0
+                && !job.plan.rewrite
+                && !Self::coded(route, &job.plan)
+                && route.protocol.append_only(&job.plan)
+        });
+        let answer = self.ask(job, stale, appended).await;
         if let Ok(answer) = &answer {
             let _ = flight.upstream.set(answer.elapsed);
         }
         match answer {
+            // What follows the copy: appended to it, or the whole document asked for when it
+            // does not append cleanly (a rewrite).
+            Ok(answer) if answer.status == StatusCode::PARTIAL_CONTENT && appended.is_some() => {
+                let _ = flight.upstream.set(answer.elapsed);
+                if let Some(old) = appended {
+                    return self.append(flight, job, old, answer).await;
+                }
+            }
+            // Shorter than the copy: rewritten.
+            Ok(answer)
+                if answer.status == StatusCode::RANGE_NOT_SATISFIABLE && appended.is_some() =>
+            {
+                info!(cache = %route.name, key = %job.key.key, "the document is shorter than its copy: it was rewritten; fetching it whole");
+                return false;
+            }
             // A 204 to a plan that rewrites is a document with no body: the rewrite makes it what
             // clients are served (a module registry's download step names its answer in a field).
             Ok(answer)

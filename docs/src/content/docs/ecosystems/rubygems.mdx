@@ -60,8 +60,15 @@ guide, *Fetching and Caching*; Bundler's compact index updater):
   check the appended file against it, and without it throw the append away and fetch the whole
   file again: 24 MB for every update of `/versions`.
 
-The cache fetches each whole: a revalidation that finds `/versions` changed costs 24 MB, which
-`full_index_ttl` bounds (five minutes: at most a dozen an hour, however many clients). A newly
+The cache revalidates its own copy the same way (`Protocol::append_only`): it asks upstream for
+`Range: bytes=<its size - 1>-` with the copy's `ETag`. A `304` renews the copy. A `206` that
+starts with the copy's last byte, and whose whole-file SHA-256 (`Repr-Digest`, else `Digest`) is
+that of the copy with the rest appended, becomes the new copy: the old bytes are read back from
+the blob store and the tail is written after them, so a release costs upstream the new lines, not
+24 MB. Anything else fetches the file whole, without validators: a `206` without such a digest,
+one that does not match or does not start with that byte (the monthly rewrite of `/versions`, a
+yank's rewrite of an info file), or a `416` (the file shrank). `full_index_ttl` (five minutes)
+bounds how often `/versions` is asked, however many clients. A newly
 released version shows through `/versions` at most that late; a client that asks for its gem's
 info file sees it within `index_ttl`. The two need not agree: Bundler reads `/versions` for the
 MD5 of each info file, fetches the info files whose MD5 differs from its own copy's, and checks
@@ -110,6 +117,7 @@ indexes are served as upstream wrote them.
 - One Bundler home installing twice: the second asked `/versions` with its `ETag` (304) and took
   2.3 s. `/versions` by range from its last byte: 206 with the whole file's `Repr-Digest`; its
   `ETag` the file's MD5.
+- Revalidation by range (`tests/e2e/rubygems.sh append`): RECORD
 - `gem sources --add` and `gem install rack` through the cache, the gem equal to RubyGems.org's;
   `gem push` refused with the cache's message, push and yank 405, a missing gem 404.
 - A 3-day `[min_age]`: aws-sdk-core 3.273.0 (released within the three days) left out of its
