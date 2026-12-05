@@ -16,7 +16,7 @@ You need a running cachedaddy with caches for the ecosystems you want to protect
 ## Which ecosystems it covers
 
 A minimum release age needs the registry to say when each version was published. It works for
-**npm, PyPI, crates, Go, Composer, RubyGems, conda, Hex and pub**. Protocols without release times
+**npm, PyPI, crates, Go, Composer, RubyGems, conda, Hex, pub and NuGet**. Protocols without release times
 (OCI, apt, TUF, git, the generic HTTP cache) ignore it. The denylist covers more: see
 [Block specific versions](#block-specific-versions).
 
@@ -129,7 +129,7 @@ updates the list without a restart. A file that cannot be read, or holds a bad e
 reload and the running list stays.
 
 Denied versions are left out of listings where the protocol rewrites them (npm, PyPI, crates, Go,
-Composer, pub), and their downloads get 403. apt, OCI, Maven and TUF refuse the downloads alone.
+Composer, pub, NuGet), and their downloads get 403. apt, OCI, Maven and TUF refuse the downloads alone.
 The denylist is always enforced, even while `min_age` is in report mode. See
 [version denylist](/concepts/denylist) for how each protocol names versions.
 

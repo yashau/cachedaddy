@@ -69,6 +69,15 @@ hosts = ["cache.example.org"]
 path_prefix = "/govulndb"
 preset = "go-vulndb"
 
+# Julia's package servers (pkg.julialang.org): /registries fresh for a minute, every tarball
+# kept. JULIA_PKG_SERVER=https://cache.example.org/julia (julia.toml).
+[[cache]]
+name = "julia"
+type = "http"
+hosts = ["cache.example.org"]
+path_prefix = "/julia"
+preset = "julia"
+
 # A cache written out in full: HashiCorp's releases, under a path prefix of a shared name.
 [[cache]]
 name = "hashicorp"

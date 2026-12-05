@@ -102,7 +102,7 @@ run = """
 set -eu
 clippy() { cargo clippy -p cachedaddy --all-targets --locked "$@" -- -D warnings; }
 clippy --no-default-features
-for feature in auth-github auth-jwt auth-static blob-fs blob-s3 coord-pg dns-acmedns dns-cloudflare dns-rfc2136 dns-route53 export-loki export-otlp export-sentry meta-pg meta-redb proto-actions proto-apk proto-apt proto-composer proto-conda proto-cpan proto-crates proto-cran proto-galaxy proto-git proto-go proto-helm proto-hex proto-http proto-huggingface proto-maven proto-npm proto-nuget proto-oci proto-pub proto-pypi proto-rpm proto-rubygems proto-swift proto-terraform proto-tuf; do
+for feature in auth-github auth-jwt auth-static blob-fs blob-s3 coord-pg dns-acmedns dns-cloudflare dns-rfc2136 dns-route53 export-loki export-otlp export-sentry meta-pg meta-redb proto-actions proto-apk proto-apt proto-arch proto-composer proto-conda proto-cpan proto-crates proto-cran proto-galaxy proto-git proto-go proto-helm proto-hex proto-http proto-huggingface proto-maven proto-npm proto-nuget proto-oci proto-pub proto-pypi proto-rpm proto-rubygems proto-swift proto-terraform proto-tuf; do
   clippy --no-default-features --features "$feature"
 done
 clippy
@@ -207,7 +207,7 @@ if want proto-a; then
   done_at proto-a
 fi
 if want proto-b; then
-  cargo miri test --locked --lib -p cachedaddy-api \\
+  cargo miri test --locked --lib -p cachedaddy-api -p cachedaddy-proto-arch \\
     -p cachedaddy-proto-composer -p cachedaddy-proto-galaxy -p cachedaddy-proto-go -p cachedaddy-proto-helm \\
     -p cachedaddy-proto-hex \\
     -p cachedaddy-proto-http -p cachedaddy-proto-huggingface -p cachedaddy-proto-nuget -p cachedaddy-proto-pub \\

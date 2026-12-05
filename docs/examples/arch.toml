@@ -1,0 +1,42 @@
+# An Arch Linux (pacman) cache on one node: filesystem blobs, redb metadata.
+# `cachedaddy check-config --config docs/examples/arch.toml` prints it resolved, defaults filled in.
+# The reference is the docs, "Arch Linux".
+
+[[listener]]
+address = "[::]:443"
+tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
+
+# Plain HTTP too: pacman checks every package's signature against its keyring, so HTTP is safe.
+[[listener]]
+address = "[::]:80"
+
+# A client's /etc/pacman.d/mirrorlist names the cache as its only mirror:
+#   Server = https://cache.example.org/arch/archlinux/$repo/os/$arch
+# Sync databases (core.db, extra.db, their .files) are fresh for 2 minutes; packages and their
+# signatures are kept until evicted, each package verified against its database's SHA-256.
+[[cache]]
+name = "arch"
+type = "arch"
+hosts = ["cache.example.org"]
+path_prefix = "/arch"
+max_size = "100GiB"
+
+[[cache.repository]]
+path = "/archlinux"
+# Mirrors are tried in order on a connect error, a timeout or a 5xx.
+upstream = ["https://geo.mirror.pkgbuild.com", "https://mirror.example.org/archlinux"]
+
+# Arch Linux ARM's tree (`Server = https://cache.example.org/arch/archlinuxarm/$arch/$repo`),
+# with a shorter TTL.
+[[cache.repository]]
+path = "/archlinuxarm"
+upstream = "http://mirror.archlinuxarm.org"
+database_ttl = "1m"
+
+[blob]
+type = "fs"
+path = "/var/lib/cachedaddy/blobs"
+
+[metadata]
+type = "redb"
+path = "/var/lib/cachedaddy/metadata.redb"

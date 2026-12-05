@@ -39,6 +39,10 @@ pub(crate) fn describe(config: &HttpConfig, base: &ClientBase) -> Description {
             ClientSetting::new("govulncheck", format!("govulncheck -db {url} ./...")),
             ClientSetting::new("gopls (editors), its vulncheck", format!("GOVULNDB={url}")),
         ]),
+        Some(Preset::Julia) => clients.push(ClientSetting::new(
+            "Julia (Pkg)",
+            format!("JULIA_PKG_SERVER={url}"),
+        )),
         _ => {}
     }
     clients.push(ClientSetting::new(
@@ -63,11 +67,13 @@ pub(crate) fn describe(config: &HttpConfig, base: &ClientBase) -> Description {
             Some(Preset::GithubApi) => "GitHub API release listings",
             Some(Preset::HomebrewApi) => "Homebrew's JSON API",
             Some(Preset::GoVulndb) => "Go vulnerability database",
+            Some(Preset::Julia) => "Julia package server",
             None => "HTTP download cache",
         }
         .to_owned(),
         reference: match config.preset {
             Some(Preset::GoVulndb) => "ecosystems/govulndb",
+            Some(Preset::Julia) => "ecosystems/julia",
             _ => "ecosystems/http",
         },
         clients,

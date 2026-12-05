@@ -1,4 +1,4 @@
-//! What the protocols that mirror package repositories by path (apt, rpm, apk, cran, cpan,
+//! What the protocols that mirror package repositories by path (apt, rpm, apk, arch, cran, cpan,
 //! galaxy) share: a repository's place below the cache ([`RepoPath`]), its upstream root and
 //! ordered mirrors ([`Upstreams`]), the allowlist of paths below it ([`Pattern`]), the one
 //! spelling a request path is keyed by ([`path`]), and which repository a request is for, by its

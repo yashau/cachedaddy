@@ -1,6 +1,6 @@
 # cachedaddy at cache.example.org
 
-> A read-through caching proxy for CI/CD: 21 caches of packages, images and downloads on this host, each fetched once from its upstream and then served from the cache's own storage. Point each client's standard setting at a cache's URL below; nothing else changes.
+> A read-through caching proxy for CI/CD: 23 caches of packages, images and downloads on this host, each fetched once from its upstream and then served from the cache's own storage. Point each client's standard setting at a cache's URL below; nothing else changes.
 
 Artefacts are verified against the digests their ecosystem publishes and never altered, so clients still verify end to end; indexes are fresh for a short time, then revalidated. Every cache is read-only but a GitHub Actions cache, which CI writes to. Credentials go to this cache only, never upstream.
 
@@ -43,6 +43,10 @@ Artefacts are verified against the digests their ecosystem publishes and never a
     [mirrors]
     "https://repo.anaconda.com" = ["https://cache.example.org/anaconda"]
     ```
+
+- **arch**: Arch Linux pacman repository mirror, at `https://cache.example.org/arch/`
+  - Credentials: none needed.
+  - pacman, in `/etc/pacman.d/mirrorlist`: `Server = https://cache.example.org/arch/archlinux/$repo/os/$arch`
 
 - **conda**: conda channels, at `https://cache.example.org/conda/`
   - Credentials: none needed.
@@ -115,6 +119,11 @@ Artefacts are verified against the digests their ecosystem publishes and never a
 - **huggingface**: Hugging Face Hub, at `https://cache.example.org/hf/`
   - Credentials: none needed.
   - huggingface_hub, the hf CLI, transformers, sentence-transformers: `HF_ENDPOINT=https://cache.example.org/hf`
+
+- **julia**: Julia package server, at `https://cache.example.org/julia/`
+  - Credentials: none needed.
+  - Julia (Pkg): `JULIA_PKG_SERVER=https://cache.example.org/julia`
+  - any HTTP client, in place of https://pkg.julialang.org/<path>: `https://cache.example.org/julia/<path>`
 
 - **maven**: Maven repository, at `https://cache.example.org/maven2/`
   - Credentials: none needed.
@@ -217,6 +226,7 @@ Artefacts are verified against the digests their ecosystem publishes and never a
 - [API reference](https://cache.example.org/openapi): the same document as a page
 - [OCI registry mirror](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/oci.mdx): its layout, freshness and every client's settings
 - [conda channels](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/conda.mdx): its layout, freshness and every client's settings
+- [Arch Linux pacman repository mirror](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/arch.mdx): its layout, freshness and every client's settings
 - [CPAN mirror](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/cpan.mdx): its layout, freshness and every client's settings
 - [CRAN repository mirror (R packages)](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/cran.mdx): its layout, freshness and every client's settings
 - [Ansible Galaxy](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/galaxy.mdx): its layout, freshness and every client's settings
@@ -227,6 +237,7 @@ Artefacts are verified against the digests their ecosystem publishes and never a
 - [Helm chart repository](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/helm.mdx): its layout, freshness and every client's settings
 - [Hex repository (Elixir and Erlang packages)](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/hex.mdx): its layout, freshness and every client's settings
 - [Hugging Face Hub](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/huggingface.mdx): its layout, freshness and every client's settings
+- [Julia package server](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/julia.mdx): its layout, freshness and every client's settings
 - [Maven repository](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/maven.mdx): its layout, freshness and every client's settings
 - [NuGet v3 feed](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/nuget.mdx): its layout, freshness and every client's settings
 - [Dart and Flutter package repository (pub)](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/pub.mdx): its layout, freshness and every client's settings
