@@ -135,7 +135,12 @@ the memory cap leaves room for: it is reserved as it is read, its size, since th
 it without a copy of its own) is skipped. The one found goes whole to
 `Protocol::document_checksums(request, source, document)` on the blocking pool, and its digests
 join the fetch's expected ones; none at hand, or one naming nothing, leaves the object unverified
-by them. This runs only on a miss, once per fetch, beside the object's own request: while it
+by them. A document that waits on the fetch itself is a protocol bug, never waited on: one that
+is the object, or is planned from it, answers 500 before anything is fetched; one whose own
+fetch, through others, reads the object fails the fetch whose wait would close that cycle (its
+clients' bodies abort and nothing is stored), while the other fetches go on. Each is logged as an
+error naming the cache, its ecosystem, the key and the document
+(`crates/cachedaddy-core/src/fetch/waits.rs`). This runs only on a miss, once per fetch, beside the object's own request: while it
 runs the body is hashed in every algorithm, and only its last byte waits for the digests (on the
 test VMs, a cold Maven resolve of 865 files took 38.5 s with the `.sha512` fetched first and 22.8
 s without; fetched beside, 21.8 s against 18.7 s, see [*Maven*](/ecosystems/maven)). A hit never reads them. Why not `Class::Dependent`, which also plans from another document: that runs for

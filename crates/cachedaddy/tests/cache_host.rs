@@ -6,8 +6,11 @@
     feature = "proto-actions",
     feature = "proto-apk",
     feature = "proto-apt",
+    feature = "proto-arch",
     feature = "proto-composer",
+    feature = "proto-cpan",
     feature = "proto-crates",
+    feature = "proto-cran",
     feature = "proto-go",
     feature = "proto-http",
     feature = "proto-npm",
@@ -44,6 +47,11 @@ fn check_config_accepts_the_example() {
         r#"max_size = "800GiB""#,
         r#"max_idle = "30d""#,
         r#"listeners = ["http", "https"]"#,
+        r#"type = "arch""#,
+        r#"type = "cran""#,
+        r#"type = "cpan""#,
+        // The Go vulnerability database's preset, expanded.
+        r#"upstream = ["https://vuln.go.dev"]"#,
     ] {
         assert!(stdout.contains(printed), "{printed} not in:\n{stdout}");
     }
