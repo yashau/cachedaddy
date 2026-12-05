@@ -5,6 +5,8 @@ type: application
 # The chart's own version; bumped with any change to the chart.
 version: 0.1.0
 # The cachedaddy release the chart deploys by default (the image tag when image.tag is empty).
+# "0.0.0" in the repository, which names no release and no published image: the chart then
+# refuses to render unless image.tag or image.digest is set.
 appVersion: "0.0.0"
 # The pod's preStop sleep action is on by default from 1.30.
 kubeVersion: ">=1.30.0-0"

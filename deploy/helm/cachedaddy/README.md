@@ -10,6 +10,12 @@ helm install cache deploy/helm/cachedaddy --values my-values.yaml
 Every value is documented in [values.yaml](values.yaml) and typed in
 [values.schema.json](values.schema.json), which also refuses unknown top-level keys.
 
+**The image tag is yours to set.** The chart is installed from a checkout, whose `appVersion` is
+`0.0.0`: no release, and no image published under that tag. So the chart refuses to render
+unless `image.tag` names a published tag (a release's version such as `2026.12.0`, `2026.12` to
+follow a month's releases, or `sha-<full commit>` for a development build) or `image.digest`
+pins one.
+
 ## Two shapes
 
 **One pod on a volume** (the default): filesystem blobs and redb metadata on a
