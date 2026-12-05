@@ -56,10 +56,12 @@ object's `href` as paths on its own host (`/api/v3/plugin/...`), and a version's
 as an absolute URL. A client joins a path to its server's URL, so a link left as written would
 lose a cache's path prefix, and a `download_url` would send the client to Galaxy itself. The cache
 rewrites every member named `href`, `first`, `next`, `previous`, `last` or `*_url` whose value is
-on one of the repository's upstreams (absolute, or a path on its host below the upstream's path)
-and names a path the cache serves, to the cache's URL as the client reached it; anything else
-(another host, a path outside the layout, the metadata's links to source repositories) is kept as
-written. A rewritten document names the cache, so each alias of the cache has its own entry.
+on one of the repository's upstreams (absolute, with or without the scheme's default port, or a
+path on its host below the upstream's path) and names a path the cache serves, to the cache's URL
+as the client reached it; anything else (another host, a path outside the layout, the metadata's
+links to source repositories) is kept as written, and so is every other byte of the document
+(the API root, whose versions are cut, is written again whole). A rewritten document names the
+cache, so each alias of the cache has its own entry.
 
 **Verification.** A version's document names its artefact's file and sha256
 (`"artifact": {"filename": ..., "sha256": ..., "size": ...}`). When the cache fetches an

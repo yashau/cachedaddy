@@ -248,6 +248,15 @@ listeners = ["https"]
 max_size = "10GiB"
 max_idle = "30d"
 
+# Conan 2 packages from ConanCenter: conan remote update conancenter --url https://conan.cache.example.org.
+[[cache]]
+name = "conan"
+type = "conan"
+hosts = ["conan.cache.example.org"]
+listeners = ["https"]
+max_size = "20GiB"
+max_idle = "30d"
+
 # Hugging Face models and datasets: HF_ENDPOINT=https://hf.cache.example.org. A size of its own:
 # one model's weights can be tens of gigabytes.
 [[cache]]
@@ -396,7 +405,6 @@ type = "http"
 hosts = ["github.cache.example.org"]
 listeners = ["https"]
 preset = "github-releases"
-fetch = { redirect_hosts = ["release-assets.githubusercontent.com", "objects.githubusercontent.com"] }
 max_idle = "30d"
 
 # Playwright's browsers: PLAYWRIGHT_DOWNLOAD_HOST=https://playwright.cache.example.org.

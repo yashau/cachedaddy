@@ -293,7 +293,7 @@ top change the port, the SDK, the project's dependencies, the parallel run and t
 extras check. Each run of the project fetches about 8 MB of archives:
 
 ```sh
-./pub.sh setup client direct fresh install parallel revalidate extras min-age stop
+./pub.sh setup client direct fresh install parallel revalidate extras min-age flutter-client flutter stop
 ```
 
 - `direct` runs `dart pub get` for a project of `args`, `http`, `shelf`, `intl`, `yaml` and more,
@@ -322,7 +322,19 @@ extras check. Each run of the project fetches about 8 MB of archives:
   newest one left, that `dart pub get` with `<package>: any` resolves that version where pub.dev
   resolves the newest, that a pin of the newest fails to resolve, and that the newest archive is
   refused with 404 and the spec's error object.
-- `stop` disables the unit, deletes its data and removes the client's directory.
+- `flutter-client` installs the Flutter SDK from its release archive (version `E2E_PUB_FLUTTER`,
+  checked against the SHA-256 Flutter's release list gives; about 1.5 GB, 2.6 GB unpacked, held
+  under the client's lock `E2E_PUB_CLIENT_LOCK` while it unpacks) with its own `HOME` below the
+  client's directory, and writes a Flutter app's `pubspec.yaml` (`E2E_PUB_FLUTTER_DEPENDENCIES`):
+  `flutter`, `flutter_localizations` and `flutter_test` from the SDK, and pub.dev packages that
+  depend on them (`provider`, `flutter_riverpod`, `go_router` and federated plugins).
+- `flutter` runs `flutter pub get` for the app straight from pub.dev, then on an empty store
+  through the cache, cold and warm (`--enforce-lockfile`, nothing upstream), each into an empty
+  pub cache, comparing the archives of the app's lock and its `pubspec.lock` as `install` does;
+  the SDK's packages must be `source: sdk` in the lock and never asked of the cache. Flutter also
+  fetches its own tool's packages into a pub cache it has not used before; they are counted, not
+  compared.
+- `stop` disables the unit, deletes its data and removes the client's directory, the SDKs with it.
 
 ## The Composer cache
 
@@ -759,10 +771,14 @@ upstream's, and checks the 404s and the 405 that never reach upstream.
 
 ## The Swift package registry cache
 
-[swift.sh](swift.sh) runs on its own unit (`cachedaddy-swift`, plain HTTP on port 18202, admin on
-`127.0.0.1:28202`, data in `/var/lib/cachedaddy-swift`): a `swift` cache of a public registry that
-needs no account (`E2E_SWIFT_UPSTREAM`, Tuist's) at `/swift`, following its archives' redirects to
-its storage (`E2E_SWIFT_STORAGE`). `client` installs the Swift toolchain (`E2E_SWIFT_VERSION`,
+[swift.sh](swift.sh) runs on its own unit (`cachedaddy-swift`, HTTPS on port 18202 with a test CA,
+admin on `127.0.0.1:28202`, data in `/var/lib/cachedaddy-swift`): a `swift` cache of a public
+registry that needs no account (`E2E_SWIFT_UPSTREAM`, Tuist's) at `/swift`, following its archives'
+redirects to its storage (`E2E_SWIFT_STORAGE`), and the same at `/swift-auth` behind a `static`
+auth scheme whose token `setup` makes for the run (only its digest goes to the server). SwiftPM on
+Linux trusts only the system's certificate store and logs in over HTTPS only, so `setup` puts the
+test CA in the client's (`/usr/local/share/ca-certificates`, which needs sudo there) and `stop`
+takes it out. `client` installs the Swift toolchain (`E2E_SWIFT_VERSION`,
 6.4.3) from swift.org, its signature checked with swift.org's keys, and writes a project naming
 swift-argument-parser, swift-log, swift-collections and swift-algorithms by registry identifier.
 The variables `E2E_SWIFT_*` at its top change the port, the packages, the releases `extras`
@@ -770,7 +786,7 @@ checks and the parallel run. About 1.1 GB from the internet, nearly all of it th
 packages are a few MB a round:
 
 ```sh
-./swift.sh setup client direct fresh cold warm build scm parallel extras stop
+./swift.sh setup client direct fresh cold warm build scm parallel extras login stop
 ```
 
 Every resolve has its own SwiftPM configuration, security and cache paths (`--config-path`,
@@ -781,15 +797,22 @@ runs with `--replace-scm-with-registry`, so swift-numerics, which
 swift-algorithms names by its source URL, is looked up through `/identifiers` and comes from the
 registry too, and no run clones a repository. `direct` resolves straight from the registry; `cold`
 (no `Package.resolved`) and `warm` (the direct run's) resolve through the cache, set with
-`swift package-registry set --global --allow-insecure-http`, and compare `Package.resolved` and the
+`swift package-registry set --global`, and compare `Package.resolved` and the
 checksums SwiftPM records for each archive and manifest (its fingerprints) with the direct run's;
 the warm run must make no upstream request. `build` builds and runs the warm resolve's project.
 `scm` resolves a package named only by its source URL. `parallel` runs 16 cold resolves at once on
 an empty store and expects each object fetched upstream once (an archive is two requests: the
 registry's redirect, and its storage). `extras` checks the API version, the release URLs and an
 alternate manifest's `Link` naming the cache, a release's checksum against its archive both ways,
-a `swift-version` manifest the registry redirects, another API version (400), a write and a login
-(405), `/availability` and a missing package's remembered 404. `build` and `parallel` hold the
+a `swift-version` manifest the registry redirects, another API version (400), a write (405), a
+login the anonymous cache answers itself (200), `/availability` and a missing package's remembered
+404. `login`, against `/swift-auth` with its own netrc file (`--netrc-file`): a resolve without
+credentials is refused (401); `swift package-registry login` with a wrong token fails (401), with
+the run's token as a user and password (`Basic`) and as a token (`Bearer`) succeeds and saves it;
+the resolve then writes the direct run's `Package.resolved` and checksums. SwiftPM 6.4.3 on Linux
+often aborts as it exits after a successful login (Foundation's `_MultiHandle deallocated with
+non-zero retain count`, also against a plain HTTPS server that answers 200), so a login is judged
+by the credentials it saved, its exit status printed. `build` and `parallel` hold the
 client lock `E2E_SWIFT_CLIENT_LOCK` (`/tmp/cachedaddy-client.lock`).
 
 ## The Homebrew caches
@@ -872,6 +895,38 @@ offers `v3` alone and `role install` says so, that `collection download` through
 upstream's artefacts byte for byte, that an artefact asked for before its version's document is
 verified against it (then a hit for a client, its `download_url` on the cache), and 404 outside
 the layout and 405 for a write without asking upstream; `stop` uninstalls the unit.
+
+## The Conan cache
+
+[conan.sh](conan.sh) runs on its own unit (`cachedaddy-conan`, plain HTTP on port 18259, admin on
+`127.0.0.1:28259`, data in `/var/lib/cachedaddy-conan`) with three conan caches: ConanCenter
+(`E2E_CONAN_UPSTREAM`) at `/conan` and, behind a `static` token made at run time, at
+`/conan-auth`; and at `/conan-local` a conan_server the script runs on the client (port 19259,
+reached from the server at `E2E_CLIENT_ADDR`), fresh for `E2E_CONAN_LOCAL_TTL` (30 s). It needs
+`E2E_SERVER`, `E2E_CLIENT` and the binary (`E2E_BINARY`); the client installs Conan and
+conan_server (`E2E_CONAN_VERSION`, pinned) from PyPI in a venv. Installs use a profile of settings
+ConanCenter builds binaries for (`E2E_CONAN_PROFILE`, GCC 13 on Linux x86_64) with
+`--build=never`, so nothing is compiled. About 30 MB from the internet:
+
+```sh
+./conan.sh setup client direct fresh cold warm list paths login update parallel stop
+```
+
+`direct` installs `E2E_CONAN_REQUIRES` (zlib by a version range, which Conan resolves with a
+search; spdlog, with fmt; openssl) straight from ConanCenter into an empty Conan home and records every package's
+reference with both revisions and a digest of its files; `cold` and `warm` install the same
+through the cache and must match, warm with nothing upstream. `list` compares `conan list` of a
+pattern, a recipe's revisions, a revision's binaries and a binary's revisions through the cache
+with ConanCenter's. `paths` checks with curl the ping's capabilities, that every file the cold run
+read equals upstream's and the SHA-256 upstream names, a HEAD, that two spellings of a search are
+one entry, and 404 for a missing recipe and a Conan 1 path (never asked upstream) and 405 for an
+upload. `login` checks that `/conan-auth` refuses Conan without credentials and works after
+`conan remote login` with the token. `update` uploads a header-only recipe to the conan_server,
+installs it through the cache, uploads a new revision, and expects `conan install --update` to
+keep the first revision until the cache's `latest` expires, and to get the second after.
+`parallel` empties the store and runs 16 installs at once under the client lock
+(`E2E_CLIENT_LOCK`), each resource fetched upstream once. `stop` uninstalls the unit, stops the
+conan_server and deletes the client's directory.
 
 ## The Go vulnerability database cache
 

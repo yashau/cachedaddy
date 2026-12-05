@@ -14,8 +14,8 @@ use crate::fetch::coding::Coding;
 use crate::fetch::stream::unfold;
 
 use super::{
-    EXPLAINED, Seen, UpstreamState, coded_answer, data_body, encoded, hex, min_age, parts,
-    ratelimit, reply, text,
+    EXPLAINED, Seen, UpstreamState, coded_answer, data_body, encoded, gated_body, hex, min_age,
+    parts, ratelimit, reply, text,
 };
 
 #[expect(clippy::too_many_lines, reason = "one arm per fake upstream path")]
@@ -293,6 +293,12 @@ pub(super) async fn upstream_answer(
                 data_body(len, Some(Arc::clone(&state))),
             )
         }
+        // `/gated` waiting at three quarters of the way too.
+        ["gated-twice", len] => reply(
+            200,
+            &[("content-length", len)],
+            gated_body(len.parse().unwrap(), Some(Arc::clone(&state)), &[2, 3]),
+        ),
         // `/gated` with validators, for a conditional request that joins it mid-body.
         ["gated-tagged", len] => {
             let len: u64 = len.parse().unwrap();
@@ -420,6 +426,21 @@ pub(super) async fn upstream_answer(
         ["wrongsum.sha256" | "storedwrong.sum" | "unstored.sum"] => {
             text(200, &[], &hex(b"another body"))
         }
+        // MD5s, as `md5:<hex>`: right for `checked`, wrong for the others.
+        [name @ ("checked.md5" | "wrongsum.md5" | "md5only.sha256")] => {
+            use md5::Digest as _;
+            let body: &[u8] = if *name == "checked.md5" {
+                b"checked body"
+            } else {
+                b"another body"
+            };
+            let mut named = String::from("md5:");
+            for byte in md5::Md5::digest(body) {
+                std::fmt::Write::write_fmt(&mut named, format_args!("{byte:02x}")).unwrap();
+            }
+            text(200, &[], &named)
+        }
+        ["md5only"] => text(200, &[], "md5 only body"),
         ["nosum"] => text(200, &[], "unsummed body"),
         ["stored" | "storedwrong"] => text(200, &[], "stored body"),
         ["stored.sum"] => text(200, &[], &hex(b"stored body")),

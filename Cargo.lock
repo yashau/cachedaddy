@@ -394,6 +394,7 @@ dependencies = [
  "cachedaddy-proto-arch",
  "cachedaddy-proto-chef",
  "cachedaddy-proto-composer",
+ "cachedaddy-proto-conan",
  "cachedaddy-proto-conda",
  "cachedaddy-proto-cpan",
  "cachedaddy-proto-cran",
@@ -637,6 +638,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "listenfd",
+ "md-5",
  "opentelemetry",
  "opentelemetry-prometheus",
  "opentelemetry_sdk",
@@ -795,6 +797,7 @@ dependencies = [
  "cachedaddy-proto-arch",
  "cachedaddy-proto-chef",
  "cachedaddy-proto-composer",
+ "cachedaddy-proto-conan",
  "cachedaddy-proto-conda",
  "cachedaddy-proto-cpan",
  "cachedaddy-proto-cran",
@@ -936,7 +939,6 @@ dependencies = [
  "cachedaddy-api",
  "http",
  "serde",
- "serde_json",
  "toml",
 ]
 
@@ -949,6 +951,18 @@ dependencies = [
  "httpdate",
  "serde",
  "serde_json",
+ "toml",
+]
+
+[[package]]
+name = "cachedaddy-proto-conan"
+version = "0.0.0-dev"
+dependencies = [
+ "base64 0.23.1",
+ "cachedaddy-api",
+ "http",
+ "md-5",
+ "serde",
  "toml",
 ]
 

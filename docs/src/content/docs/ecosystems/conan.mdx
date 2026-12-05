@@ -1,0 +1,112 @@
+---
+title: "Conan"
+description: "A read-only cache of a Conan 2 remote (ConanCenter by default): files by revision kept and verified, revision lists and searches short-lived."
+sidebar:
+  order: 28
+---
+
+`cachedaddy-proto-conan`, `type = "conan"`: a read-only pull-through cache of one Conan 2 remote
+(ConanCenter, or any remote that speaks Conan's REST API with revisions, such as an Artifactory
+Conan repository), for `conan install`, `conan download`, `conan list` and `conan graph`. Pure
+configuration, classification, the canonical searches, the manifest check and the MD5s it names; the core does
+verification, revalidation, stale on failure, coalescing and negative caching.
+[examples/conan.toml](https://github.com/yashau/cachedaddy/blob/main/docs/examples/conan.toml) is a complete configuration, checked by `check-config` in
+the tests; the keys are in [conan cache keys](/reference/configuration/protocols/conan).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `upstream` | `https://center2.conan.io` | the remote's URL, as `conan remote add` names it; `http` or `https`, no query, fragment or credentials |
+| `list_ttl` | `5m` | how long revision lists, `latest` and searches are fresh |
+| `files_ttl` | `24h` | how long a revision's file list and its `metadata/` files are fresh |
+| `negative_ttl` | `1m` | how long an upstream 404 or 410 is remembered; the core's `fetch.negative_ttl` overrides it |
+
+**Requests.** GET and HEAD only: `conan upload` and `conan remove` (PUT, POST, DELETE) get 405 and
+are never asked upstream. Paths are the remote's, below the cache's prefix; a reference is
+`<name>/<version>/<user>/<channel>`, `_` for an empty user or channel. A path outside the API
+below is 404, never asked upstream (the `v1` routes of Conan 1 among them).
+
+| Path | Class |
+|---|---|
+| `v1/ping` | answered by the cache: `X-Conan-Server-Capabilities: revisions` |
+| `v2/users/authenticate`, `v2/users/check_credentials` | answered by the cache (see *Logins*) |
+| `v2/conans/search?q=<pattern>` | mutable, `list_ttl`; `q` and `ignorecase` kept, every other parameter dropped |
+| `v2/conans/<ref>/latest`, `<ref>/revisions` | mutable, `list_ttl` |
+| `v2/conans/<ref>/search`, `<ref>/revisions/<rrev>/search` (a recipe's binaries and their settings) | mutable, `list_ttl`; `list_only` kept |
+| `<ref>/revisions/<rrev>/packages/<id>/latest`, `.../packages/<id>/revisions` | mutable, `list_ttl` |
+| `<ref>/revisions/<rrev>/files`, `.../packages/<id>/revisions/<prev>/files` (a revision's file list) | mutable, `files_ttl` |
+| a revision's `metadata/...` file | mutable, `files_ttl` |
+| a revision's other files (`conanfile.py`, `conanmanifest.txt`, `conan_export.tgz`, `conan_sources.tgz`; `conaninfo.txt`, `conan_package.tgz` or `.tzst`) | immutable, verified; never coded |
+
+The key is the path, and for a search its kept parameters, decoded and written in one spelling
+(`q=zlib%2F%2A` and `q=zlib/*` are one entry). The stats group is the recipe's name. The JSON
+documents are stored and served with a content coding; files never are, because Conan checks a
+file's size against `Content-Length` unless it is gzip-coded.
+
+**Revisions.** Conan 2 names a recipe's and a package's every state by a revision, the MD5 of its
+manifest's lines (each file's name and MD5), so a revision's files never change once published:
+the cache keeps them until they are evicted. What changes is which revisions exist and which is
+`latest`: a new revision on the remote reaches a client at most `list_ttl` late, and
+`conan install --update` after that finds it. A revision removed upstream stays served from the
+cache to whoever asks for it by name, but drops out of its lists when they are next revalidated.
+
+**Verification.** Three checks, each made once as the bytes stream in; a file that fails one is
+cut short and never kept, and nothing is checked again on a hit:
+
+- **The remote's digests.** ConanCenter (Artifactory) names each file's digests in its answer,
+  `X-Checksum-Sha256` and `X-Checksum-Sha1`, and the file must match both. A remote that names
+  none (conan_server) skips this check.
+- **The manifest against its revision.** A revision's `conanmanifest.txt` must sum to the
+  revision it is served under, or the client gets a 502 and nothing is kept. A revision that is
+  not 32 hex digits, a recipe's `revision_mode = "scm"` git commit, is not checked.
+- **A file against the manifest.** The manifest names each file of the revision by MD5. A file
+  it lists, `conanfile.py` of a recipe and `conaninfo.txt` of a package, must match that MD5 on
+  any remote, digest fields or not. The cache fetches the manifest beside the file, through
+  itself, so the manifest is checked against its revision first. That binds the file to its
+  revision. Conan itself does not check these MD5s on download (only a signing plugin does).
+
+The archives (`conan_export.tgz`, `conan_sources.tgz`, `conan_package.tgz`) are not in the
+manifest, which lists their members instead, so beyond the remote's digests an archive is
+trusted as the remote's. MD5 is a check of integrity, against a damaged or misplaced file,
+never of authenticity: anyone can make two files with one MD5. The cache uses it only here,
+where the manifest names a file by nothing stronger, and on top of the remote's digests where
+the remote sends them.
+
+**Logins.** Conan logs in to a remote with `conan remote login <remote> <user> -p <password>`,
+sending `Basic` to `v2/users/authenticate` and then the token it gets back as `Bearer`. The cache
+answers that itself: it hands back the password (the user name, when there is none) as the token,
+`Cache-Control: no-store`. With [client authentication](/guides/client-credentials) on the
+cache, use a token as the password: the cache checks `Basic` on the login and the same token as
+`Bearer` on every request after. Without it, any login is accepted and changes nothing. A client's
+credentials never go upstream; the cache's own, for a private remote, go in
+`fetch.headers.authorization`, and then anyone the cache admits reads what that account can, so
+limit such a cache by `allow` or client authentication.
+
+**Clients**, with only the remote's URL changed (the cache at `cache.example.org`, Conan under
+`/conan`):
+
+| Client | Setting |
+|---|---|
+| Conan 2 | `conan remote update conancenter --url https://cache.example.org/conan` |
+| Conan 2, as a remote of its own | `conan remote add cache https://cache.example.org/conan --index 0` |
+| Conan 2, with client authentication | `conan remote login conancenter ci -p $TOKEN` (or `CONAN_LOGIN_USERNAME_CONANCENTER` and `CONAN_PASSWORD_CONANCENTER`) |
+| a private remote | its own cache (`upstream = "https://artifactory.example.org/artifactory/api/conan/conan-local"`) and its own remote name |
+
+Conan keeps what it installed in its own cache (`~/.conan2`) and asks a remote again only for
+what it lacks or with `--update`.
+
+**Choices.** The searches are cached, not refused: version ranges (`zlib/[>=1.2 <2]`) resolve
+through `v2/conans/search`, and `conan list` and `conan graph` read a recipe's binaries through
+the recipe searches; a five-minute `list_ttl` keeps them as fresh as the revision lists. File
+lists get a day, because a revision's files are fixed but its `metadata/` may grow. Uploads stay
+on the remote: a read-only cache of a remote is never a place to publish to.
+
+**Checked** on 2026-12-05: ConanCenter's answers (`v1/ping` with
+`complex_search,checksum_deploy,revisions,matrix_params`; JSON as `application/json`; files with
+`X-Checksum-Md5`, `-Sha1` and `-Sha256` and an `ETag` of the SHA-1, no redirects; 404 for a
+missing recipe); Conan 2.34.0's `conans/client/rest` (its routes, `latest` rather than
+`revisions/latest`, the JSON content types it accepts, the size check of a download, the login
+flow) and `conan/internal/model/manifest.py` (a revision is the MD5 of the manifest's lines
+after its first); zlib 1.3.1's recipe and package manifests summing to their revisions; and real
+runs of Conan 2.34.0 (`conan install` of zlib by a version range, spdlog with fmt, and openssl, cold, warm and sixteen at
+once; `conan list`; a login; a new revision on a conan_server) through the cache, with the
+end-to-end harness `tests/e2e/conan.sh`.

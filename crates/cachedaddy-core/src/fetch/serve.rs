@@ -21,12 +21,13 @@ use super::hot::{Hot, ServedHead, hit_headers};
 use super::length;
 use super::memory::Cached;
 use super::range::Wanted;
+use super::spool::Slot;
 use super::unmodified_since;
 use super::upstream::Failure;
 use super::{Counted, Held, Inner, Job, Lookup, aged, attributes};
 use super::{header_map, heavy, held_response};
 use super::{missing, none_match, plain, range};
-use super::{remembered, room, stale_allowed, stored_headers, streamed_not_modified};
+use super::{remembered, stale_allowed, stored_headers, streamed_not_modified};
 use super::{with_outcome, with_served};
 use crate::body::Body;
 use crate::handler::Response;
@@ -74,7 +75,9 @@ impl Inner {
             // Refused by `resolve`: one dependency, never a chain.
             Class::Dependent => Err(Error::NotFound),
             Class::Synthesised => Self::synthesised(&route, &request),
-            Class::PassThrough => Ok(Box::pin(self.pass_through(&route, &request, &plan)).await),
+            Class::PassThrough => {
+                Ok(Box::pin(self.pass_through(&route, &request, &plan, None)).await)
+            }
             Class::Write => Box::pin(self.write(route, request, None)).await,
             Class::Immutable | Class::Mutable { .. } => {
                 self.cached_released(route, request, plan, released, Lookup::Client)
@@ -97,8 +100,22 @@ impl Inner {
         Ok(with_outcome(response, "synthesised", None))
     }
 
-    /// Forwards a request upstream and streams the answer back, storing nothing.
-    async fn pass_through(&self, route: &Route, request: &Request, plan: &Plan) -> Response {
+    /// Forwards a request upstream and streams the answer back, storing nothing. `uncached`
+    /// for a miss passed through because there is no room to store it ([`super::uncached`]):
+    /// its body is checked against these digests and every other the plan and the answer name,
+    /// as a stored one would be, and it is counted under `uncached` rather than `pass`.
+    pub(super) async fn pass_through(
+        &self,
+        route: &Route,
+        request: &Request,
+        plan: &Plan,
+        uncached: Option<super::uncached::Checks>,
+    ) -> Response {
+        let result = if uncached.is_some() {
+            "uncached"
+        } else {
+            "pass"
+        };
         // Client credentials never go upstream (R22), but for a protocol that must forward them
         // to its own upstream (the Actions cache's artifact calls), and then only to its origin;
         // never on a cache with auth schemes, whose `Authorization` is a credential of this cache.
@@ -141,7 +158,7 @@ impl Inner {
                         until,
                         &format!("service unavailable: {message}; try again later"),
                     ),
-                    "pass",
+                    result,
                     None,
                 );
             }
@@ -153,7 +170,7 @@ impl Inner {
                         StatusCode::BAD_GATEWAY,
                         &format!("bad gateway: {}", failure.message()),
                     ),
-                    "pass",
+                    result,
                     None,
                 );
             }
@@ -175,15 +192,22 @@ impl Inner {
                 headers.insert(name, value.clone());
             }
         }
+        let checks = uncached
+            .filter(|_| status.is_success())
+            .map(|checks| checks.with_answer(route, plan, &answer.headers));
         let body = if request.method == Method::Head {
             Body::empty()
         } else {
-            Body::stream(ByteStream::new(answer.into_stream(&self.metrics)))
+            let body = ByteStream::new(answer.into_stream(&self.metrics));
+            Body::stream(match checks {
+                Some(checks) => checks.verified(body),
+                None => body,
+            })
         };
         let mut response = Response::new(body);
         *response.status_mut() = status;
         *response.headers_mut() = headers;
-        with_outcome(response, "pass", upstream)
+        with_outcome(response, result, upstream)
     }
 
     /// The index's value for `key`, falling through to the metadata store. An entry read from
@@ -309,6 +333,10 @@ impl Inner {
 
     /// [`Inner::cached`], recording `released` (an artefact's release time, see [`aged`]) with
     /// the entry a fetch it leads commits.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "a request's way from lookup to a fetch, every turn of it read in one place"
+    )]
     async fn cached_released(
         self: Arc<Self>,
         route: Arc<Route>,
@@ -390,6 +418,13 @@ impl Inner {
                 // An entry of another digest than the plan expects: replaced by the fetch.
                 Some(Cached::Entry(entry)) => current = Some(entry.digest),
                 None => {}
+            }
+            // No room to store a miss, and the sweep cannot make it in time: served uncached,
+            // straight from upstream (`fetch/uncached.rs`), unless a fetch is in flight to join.
+            if !was_in_flight
+                && let Some(response) = self.while_closed(&route, &request, &plan, lookup)
+            {
+                return Ok(with_served(response.await, &key, None, None));
             }
             // The fetch, if this request leads it, holds this pin for its life: its key, and the
             // stale entry it may renew.
@@ -552,8 +587,8 @@ impl Inner {
         reason = "the request, its key and plan, and the fetch it is served from"
     )]
     async fn serve_flight(
-        &self,
-        route: &Route,
+        self: &Arc<Self>,
+        route: &Arc<Route>,
         request: &Request,
         plan: &Plan,
         key: &HashedKey,
@@ -576,10 +611,21 @@ impl Inner {
         let response = match progress {
             State::Pending => plain(StatusCode::BAD_GATEWAY, "bad gateway: the fetch stopped"),
             State::Streaming(streaming) => {
+                // Joined too late to read a body passed on through memory: fetched uncached.
+                let Some(slot) = streaming.spool.join() else {
+                    let response = self.uncached(route, request, plan).await;
+                    return Ok(served(response, None));
+                };
                 let response = if streaming.head.coded {
-                    self.coded_spool_response(request, flight, streaming).await
+                    self.coded_spool_response(request, flight, streaming, slot)
+                        .await
+                } else if let Some(response) =
+                    Self::spool_response(request, flight, streaming, slot).await
+                {
+                    response
                 } else {
-                    Self::spool_response(request, flight, streaming).await
+                    let response = self.uncached(route, request, plan).await;
+                    return Ok(served(response, None));
                 };
                 return Ok(served(
                     with_outcome(response, result("miss"), upstream),
@@ -633,9 +679,13 @@ impl Inner {
                 self.metrics.upstream.held.add(1, &attributes(route));
                 held_response(until, &message)
             }
-            State::Settled(Settled::NoRoom(message)) => {
-                held_response(SystemTime::now() + room::RETRY, &message)
+            // No room to spool it: each client fetches it uncached.
+            State::Settled(Settled::PassThrough) => {
+                let response = self.uncached(route, request, plan).await;
+                return Ok(served(response, None));
             }
+            // A rewritten document with no room to store it: served from memory.
+            State::Settled(Settled::Document(document)) => document.response(route, request, plan),
         };
         Ok(served(
             with_outcome(response, result("miss"), upstream),
@@ -643,15 +693,18 @@ impl Inner {
         ))
     }
 
-    /// A response streamed from a fetch's spool, for the whole body or one range of it.
+    /// A response streamed from a fetch's spool, for the whole body or one range of it; `None`
+    /// when the range needs the whole body first and what it would read was dropped from memory
+    /// meanwhile ([`super::tail`]).
     async fn spool_response(
         request: &Request,
         flight: &Arc<Flight>,
         streaming: Streaming,
-    ) -> Response {
+        slot: Slot,
+    ) -> Option<Response> {
         let head = Arc::clone(&streaming.head);
         if let Some(response) = streamed_not_modified(request, &head.headers) {
-            return response;
+            return Some(response);
         }
         let mut headers = head.headers.clone();
         let if_range_holds = request.headers.get("if-range").is_none_or(|value| {
@@ -669,23 +722,29 @@ impl Inner {
             let body = if request.method == Method::Head {
                 Body::empty()
             } else {
-                Body::stream(flight.reader(streaming.spool, 0, None))
+                Body::stream(flight.reader(slot, 0, None))
             };
             let mut response = Response::new(body);
             *response.headers_mut() = headers;
-            return response;
+            return Some(response);
         };
-        // A range needs the total: upstream's length, or the whole body once it has arrived.
-        let total = match head.length {
-            Some(len) => len,
-            None => match flight.finished().await {
+        // A range needs the total: upstream's length, or the whole body once it has arrived,
+        // waited for without holding a place in a tail in memory.
+        let (total, slot) = if let Some(len) = head.length {
+            (len, slot)
+        } else {
+            drop(slot);
+            let len = match flight.finished().await {
                 Ok(len) => len,
                 Err(reason) => {
-                    return plain(StatusCode::BAD_GATEWAY, &format!("bad gateway: {reason}"));
+                    let message = format!("bad gateway: {reason}");
+                    return Some(plain(StatusCode::BAD_GATEWAY, &message));
                 }
-            },
+            };
+            // Its start was dropped from memory: fetched uncached instead.
+            (len, streaming.spool.join()?)
         };
-        match spec.resolve(total) {
+        Some(match spec.resolve(total) {
             Wanted::Unsatisfiable | Wanted::Full => {
                 let mut response =
                     plain(StatusCode::RANGE_NOT_SATISFIABLE, "range not satisfiable");
@@ -700,16 +759,13 @@ impl Inner {
                     headers.insert(header::CONTENT_RANGE, value);
                 }
                 headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-                let mut response = Response::new(Body::stream(flight.reader(
-                    streaming.spool,
-                    start,
-                    Some(end + 1),
-                )));
+                let mut response =
+                    Response::new(Body::stream(flight.reader(slot, start, Some(end + 1))));
                 *response.status_mut() = StatusCode::PARTIAL_CONTENT;
                 *response.headers_mut() = headers;
                 response
             }
-        }
+        })
     }
 
     /// A response for a stored entry, from the blob store; `None` if its blob is gone. `pin`

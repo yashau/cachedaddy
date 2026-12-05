@@ -117,6 +117,18 @@ packages, 8 MB of archives):
   `grpc: any` resolved 5.2.0 through the cache and 5.2.1 from pub.dev; a pin of 5.2.1 failed
   ("depends on grpc 5.2.1 which doesn't match any versions"), and its archive was refused with
   404, `{"code":"NotFound","message":"withheld by min_age: grpc 5.2.1 was released 66 hours ago, less than 30d"}`.
+- Flutter (the `flutter-client` and `flutter` steps, 2026-12-05; Flutter 3.50.1 from its release
+  archive): an app of `flutter`, `flutter_localizations` and `flutter_test` from the SDK beside
+  `flutter_riverpod`, `go_router`, `http`, `path_provider`, `provider`, `shared_preferences`,
+  `url_launcher` and `flutter_lints` (78 packages from pub.dev, among them the federated
+  plugins' platform packages and the exact versions the SDK's packages pin). `flutter pub get`
+  direct from pub.dev took 11.7 s; through an empty cache 10.9 s (334 requests, 450 upstream),
+  warm with `--enforce-lockfile` 3.8 s with none. Each run's `pubspec.lock` (its `url`s aside) and
+  archives equalled the direct run's; `flutter`, `flutter_localizations`, `flutter_test`,
+  `flutter_web_plugins` and `sky_engine` stayed `source: sdk`, and the cache was never asked for
+  them. With an empty pub cache Flutter also fetches its own tool's 72 packages (the pinned
+  versions of the SDK's `flutter_tools`) from `PUB_HOSTED_URL`, so they come through the cache
+  too.
 
 **Checked** (2026-12-04):
 - The hosted pub repository spec v2 (https://github.com/dart-lang/pub/blob/master/doc/repository-spec-v2.md,

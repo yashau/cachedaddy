@@ -63,6 +63,8 @@ See [upstreams that slow the cache down](/concepts/fetcher/slow-down).
 |---|---|---|---|---|
 | `cachedaddy.disk_full` | counter | | `cache`, `ecosystem`, `stage` (`spool`, `blob`, `metadata`) | Writes that found the disk full; each failed its commit and, for `spool` and `blob`, woke the evictor. `metadata`: the metadata store refused to record the fetch, which was served, not stored. |
 | `cachedaddy.writes_refused` | counter | | `cache`, `ecosystem`, `stage` (`spool`, `blob`) | Writes refused before they started, for want of room above the evictor's free-space mark. |
+| `cachedaddy.writes_abandoned` | counter | | `cache`, `ecosystem`, `stage` (`spool`, `blob`) | Writes under way stopped because the disk fell below its free-space floor (`free_space_min`): a blob's partial file removed at once, a fill's spool no longer grown (its clients get the rest through memory), an upload refused. None is stored. |
+| `cachedaddy.passed_uncached` | counter | | `cache`, `ecosystem` | Misses served straight from upstream and stored nowhere, for want of room (admission closed, or no room to spool them). |
 | `cachedaddy.metadata.in_service` | gauge | | none | 1 while the metadata store answers calls; 0 while it is out of service after a write failed, being opened again (`/readyz` is not ready then). |
 | `cachedaddy.metadata.writes_refused` | counter | | none | Metadata writes refused for want of room on the store's disk, each failing alone and changing nothing while the store stayed in service: a fetch then is served, not stored. |
 | `cachedaddy.metadata.outages` | counter | | none | Times the metadata store went out of service after a write failed, until it was opened again with no restart. |
@@ -83,6 +85,7 @@ See [upstreams that slow the cache down](/concepts/fetcher/slow-down).
 | `cachedaddy.orphans.deleted` | counter | | none | Blobs the sweep deleted. |
 | `cachedaddy.orphans.early_sweeps` | counter | | `trigger` (`free-space`, `disk-full`) | Sweeps that deleted orphans before their full grace. |
 | `cachedaddy.orphans.deleted_early` | counter | By | none | Bytes of orphans deleted before their full grace. |
+| `cachedaddy.admission.closed` | counter | | none | Times admission closed because the sweep could not keep the blob store's disk, or its room within `capacity`, above `free_space_low` (or it fell below the floor): until the room is back, no write starts and misses go uncached. |
 | `cachedaddy.reconciled` | counter | | `result` (`stray-blob`, `missing-blob`) | What startup reconciliation found. |
 
 The gauges are recorded at the end of every evictor pass. See [eviction](/concepts/eviction/overview).

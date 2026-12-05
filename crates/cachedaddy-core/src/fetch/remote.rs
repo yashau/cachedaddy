@@ -16,7 +16,7 @@ use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
 
 use super::flight::{End, Flight, Settled, State, Streaming};
-use super::spool::Spool;
+use super::spool::{Slot, Spool};
 use super::stream::{next, unfold};
 use super::{
     FETCH_BUFFER, Hashes, Inner, Job, attributes, expected_checksums, length, plain, streaming_head,
@@ -113,10 +113,14 @@ impl Service for Endpoint {
                 return plain(StatusCode::NOT_FOUND, "not in flight");
             };
             match flight.started().await {
-                State::Streaming(streaming) => {
-                    debug!(%peer, cache = %entry.cache, key = %entry.key, "streaming a fetch in flight to another replica");
-                    stream_to_peer(&flight, streaming)
-                }
+                State::Streaming(streaming) => match streaming.spool.join() {
+                    Some(slot) => {
+                        debug!(%peer, cache = %entry.cache, key = %entry.key, "streaming a fetch in flight to another replica");
+                        stream_to_peer(&flight, &streaming, slot)
+                    }
+                    // Passed on through memory, and its start is gone.
+                    None => plain(StatusCode::NOT_FOUND, "no body in flight"),
+                },
                 _ => plain(StatusCode::NOT_FOUND, "no body in flight"),
             }
         })
@@ -125,7 +129,7 @@ impl Service for Endpoint {
 
 /// The answer to a replica streaming `streaming`: the head it needs, the spool from byte 0 as
 /// it lands, then the SHA-256 of what was sent.
-fn stream_to_peer(flight: &Arc<Flight>, streaming: Streaming) -> Response {
+fn stream_to_peer(flight: &Arc<Flight>, streaming: &Streaming, slot: Slot) -> Response {
     let head = Arc::clone(&streaming.head);
     let mut headers = head.forward.clone();
     if let Some(len) = head.length {
@@ -134,7 +138,7 @@ fn stream_to_peer(flight: &Arc<Flight>, streaming: Streaming) -> Response {
     if let Ok(value) = HeaderValue::from_str(&replica::checksums_value(&head.checksums)) {
         headers.insert(CHECKSUMS, value);
     }
-    let reader = flight.reader(streaming.spool, 0, None);
+    let reader = flight.reader(slot, 0, None);
     let body = unfold(
         (reader, Some(Sha256::new())),
         |(mut reader, mut hasher)| async move {
@@ -277,7 +281,7 @@ impl Inner {
     ) -> Result<u64, String> {
         let route = &job.route;
         let idle = route.fetch.read_timeout.0;
-        let mut hasher = Hashes::new(expected, false);
+        let mut hasher = Hashes::new(expected, &[]);
         let mut tail = BytesMut::new();
         let mut written = 0u64;
         loop {
@@ -300,7 +304,7 @@ impl Inner {
                 let chunk = tail.split_to(tail.len() - SUFFIX).freeze();
                 hasher.update(&chunk);
                 let len = chunk.len() as u64;
-                if let Err(error) = self.spool_write(spool, written, chunk).await {
+                if let Err(error) = self.stream_write(route, spool, written, chunk, true).await {
                     self.spool_failed(route, &error, "cannot write the spool");
                     return Err(format!("cannot spool: {error}"));
                 }

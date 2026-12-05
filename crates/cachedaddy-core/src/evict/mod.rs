@@ -28,6 +28,7 @@
 
 mod policy;
 mod reconcile;
+mod watch;
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -217,13 +218,15 @@ impl Evictor {
     }
 
     /// Starts the periodic task: a pass at once, then every interval, and soon after a commit or
-    /// a full disk wakes it.
+    /// a full disk wakes it; and the watch on the blob store's disk, which keeps it from filling
+    /// (`evict/watch.rs`).
     pub fn spawn(&self) {
         let task = tokio::spawn(Arc::clone(&self.inner).run());
+        let watch = tokio::spawn(Arc::clone(&self.inner).watch());
         self.tasks
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(task);
+            .extend([task, watch]);
     }
 
     /// Starts startup reconciliation in the background (see [`Reconciled`]).
@@ -402,9 +405,14 @@ impl Inner {
 
     async fn pass_once(&self) -> Result<Pass> {
         let now = SystemTime::now();
+        // A write that fails (the store out of service) puts its touches back for the next
+        // flush or pass, as the fetcher's flush does: eviction chooses by them.
         let touches = self.memory.take_touches();
-        if !touches.is_empty() {
-            self.metadata.touch(touches).await?;
+        if !touches.is_empty()
+            && let Err(error) = self.metadata.touch(touches.clone()).await
+        {
+            self.memory.put_back_touches(touches);
+            return Err(error);
         }
         let config = self.config();
         let mut pass = Pass::default();
@@ -473,14 +481,14 @@ impl Inner {
         if freed > 0 && freed >= over {
             warn!(
                 freed,
-                "a disk is full: deleting orphaned blobs early freed enough; no entry is evicted"
+                "a write found a disk full or was refused room: deleting orphaned blobs early freed enough; no entry is evicted"
             );
             return Ok(0);
         }
         over -= freed;
         warn!(
             bytes = over,
-            "a disk is full: evicting the least recently used blobs now"
+            "a write found a disk full or was refused room: evicting the least recently used blobs now"
         );
         let mut evicted = 0;
         for _ in 0..MAX_ROUNDS {

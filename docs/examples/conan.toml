@@ -1,0 +1,46 @@
+# Conan 2 remote caches on one node: filesystem blobs, redb metadata. `cachedaddy check-config
+# --config docs/examples/conan.toml` prints it resolved, defaults filled in. The reference is the
+# docs, "Conan".
+#
+# Conan names the cache as a remote; the simplest is to point ConanCenter's own remote at it:
+#   conan remote update conancenter --url https://cache.example.org/conan
+# or to add it in front of the others:
+#   conan remote add cache https://cache.example.org/conan --index 0
+
+[[listener]]
+address = "[::]:443"
+tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
+
+# ConanCenter, the default upstream. Revision lists, `latest` and searches are fresh for five
+# minutes; a revision's files are kept, verified against the digests ConanCenter names for them.
+[[cache]]
+name = "conan"
+type = "conan"
+hosts = ["cache.example.org"]
+path_prefix = "/conan"
+
+# A private remote (an Artifactory Conan repository) with the cache's own token; set it from the
+# environment as CACHEDADDY_CACHE__CONAN_PRIVATE__FETCH__HEADERS__AUTHORIZATION (`Bearer
+# <token>`). Client credentials are never sent upstream, so anyone the cache admits reads what
+# this account can: the cache is limited to the internal network (or give it client
+# authentication, and clients log in to it with `conan remote login`).
+[[cache]]
+name = "conan-private"
+type = "conan"
+hosts = ["cache.example.org"]
+path_prefix = "/conan-private"
+upstream = "https://artifactory.example.org/artifactory/api/conan/conan-local"
+list_ttl = "1m"
+allow = ["10.0.0.0/8"]
+fetch = { headers = { authorization = "<set from the environment>" } }
+
+[limits]
+memory = "1GiB"
+
+[blob]
+type = "fs"
+path = "/var/lib/cachedaddy/blobs"
+
+[metadata]
+type = "redb"
+path = "/var/lib/cachedaddy/metadata.redb"

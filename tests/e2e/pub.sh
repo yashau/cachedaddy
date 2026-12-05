@@ -28,9 +28,19 @@
 #             young (`latest` the newest one left), `dart pub get` with `<package>: any` resolves
 #             the newest version old enough where pub.dev resolves the newest, a pin of the newest
 #             fails to resolve, and its archive is refused with 404 in the spec's error object.
+#   flutter-client installs the Flutter SDK (E2E_PUB_FLUTTER, the official release archive,
+#             checked against the SHA-256 Flutter's release list publishes; about 1.5 GB, 2.6 GB
+#             unpacked) under the client's lock, with its own HOME, and writes a Flutter app's
+#             pubspec.yaml: the SDK's own packages (flutter, flutter_localizations, flutter_test)
+#             beside pub.dev packages that depend on them.
+#   flutter   `flutter pub get` of the app straight from pub.dev, then on an empty store through
+#             the cache, cold (no lockfile) and warm (`--enforce-lockfile` on the direct run's
+#             lock, nothing fetched upstream): each run's pubspec.lock and archives equal to the
+#             direct run's, the SDK's packages resolved from the SDK (`source: sdk`) and never
+#             asked of the cache.
 #   stop      stops the unit and uninstalls it: data, configuration, binary, user; and removes
-#             the client's directory.
-# Needs sudo on the server, curl, unzip and jq on the client. Usage: pub.sh <step>...
+#             the client's directory, with the SDKs.
+# Needs sudo on the server, curl, unzip, xz and jq on the client. Usage: pub.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
 # shellcheck disable=SC2016
 E2E_UNIT=${E2E_PUB_UNIT:-cachedaddy-pub}
@@ -73,6 +83,31 @@ DATA=/var/lib/$E2E_UNIT
 # packages (no Flutter) that publish often, so one likely has a version younger than the age.
 MIN_AGE=${E2E_PUB_MIN_AGE:-30d}
 MIN_AGE_CANDIDATES=${E2E_PUB_MIN_AGE_CANDIDATES:-"grpc googleapis riverpod analyzer test build_runner dart_style protobuf"}
+# The Flutter SDK: a stable release and the SHA-256 Flutter's release list
+# (releases_linux.json) gives its archive.
+FLUTTER=${E2E_PUB_FLUTTER:-3.50.1}
+FLUTTER_SHA256=${E2E_PUB_FLUTTER_SHA256:-4ad17fc8462fbcef2ba19ff4a78c0a16b7147fde1add8578e267ea62cdb92678}
+# The Flutter app's dependencies, pubspec.yaml lines: the SDK's packages, and pub.dev packages
+# that depend on the SDK (state, navigation and federated plugins) or not (http).
+FLUTTER_DEPENDENCIES=${E2E_PUB_FLUTTER_DEPENDENCIES:-'dependencies:
+  flutter:
+    sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+  flutter_riverpod: any
+  go_router: any
+  http: any
+  path_provider: any
+  provider: any
+  shared_preferences: any
+  url_launcher: any
+dev_dependencies:
+  flutter_lints: any
+  flutter_test:
+    sdk: flutter'}
+# The SDK's packages the app's pubspec.lock must name with `source: sdk`.
+FLUTTER_SDK_PACKAGES=${E2E_PUB_FLUTTER_SDK_PACKAGES:-"flutter flutter_localizations flutter_test sky_engine"}
+CLIENT_LOCK=${E2E_PUB_CLIENT_LOCK:-/tmp/cachedaddy-client.lock}
 
 upstream_fetches() { # upstream requests so far
   metrics | metric_sum http_client_request_duration_seconds_count 'cache="pub"'
@@ -153,48 +188,72 @@ EOF
   wait_ready
 }
 
-# Runs `dart pub get` in a copy of the project with an empty pub cache of its own and prints its
-# time; checks the archives' SHA-256 and its pubspec.lock against the direct run's. Arguments:
-# the run's name, `direct` or `cache`, and `resolve` (no lockfile) or `frozen` (the direct run's
-# lock, enforced).
+# Runs `dart pub get` (or `flutter pub get`) in a copy of the project (or of the Flutter app)
+# with an empty pub cache of its own and prints its time; checks the archives' SHA-256 and its
+# pubspec.lock against the direct run's. Arguments: the run's name, `direct` or `cache`,
+# `resolve` (no lockfile) or `frozen` (the direct run's lock, enforced), and `dart` (the
+# default) or `flutter`, whose direct run is `flutter-direct`.
 pub_get() {
-  on_client "$DIR" "$1" "$2" "$3" "$BASE" <<'EOF'
+  on_client "$DIR" "$1" "$2" "$3" "$BASE" "${4:-dart}" <<'EOF'
 set -euo pipefail
-base=$HOME/$1 run=$2 form=$3 mode=$4 cache=$5
-export PATH=$base/dart-sdk/bin:$PATH
+base=$HOME/$1 run=$2 form=$3 mode=$4 cache=$5 tool=$6
 cd "$base"
+if [ "$tool" = flutter ]; then
+  # Flutter keeps its settings below HOME: the client's directory holds them.
+  export PATH=$base/flutter/bin:$PATH HOME=$base/flutter-home
+  project=$base/flutter-app direct=flutter-direct
+  get=(flutter --suppress-analytics pub get)
+else
+  export PATH=$base/dart-sdk/bin:$PATH
+  project=$base direct=direct
+  get=(dart --disable-analytics pub get)
+fi
 work=$base/work-$run
 if [ -d "$work" ]; then rm -r -- "$work"; fi
 mkdir -p "$work"
-cp pubspec.yaml "$work/"
+cp "$project/pubspec.yaml" "$work/"
 export PUB_CACHE=$work/pub-cache
 if [ "$form" = cache ]; then export PUB_HOSTED_URL=$cache; else unset PUB_HOSTED_URL; fi
 flags=()
 if [ "$mode" = frozen ]; then
-  sed "s|url: \"https://pub.dev\"|url: \"$cache/\"|" direct.lock >"$work/pubspec.lock"
+  sed "s|url: \"https://pub.dev\"|url: \"$cache/\"|" "$direct.lock" >"$work/pubspec.lock"
   flags=(--enforce-lockfile)
 fi
 cd "$work"
 start=$(date +%s.%N)
-dart --disable-analytics pub get "${flags[@]}" >"$base/$run.log" 2>&1 || { tail -30 "$base/$run.log"; exit 1; }
+"${get[@]}" "${flags[@]}" >"$base/$run.log" 2>&1 || { tail -30 "$base/$run.log"; exit 1; }
 end=$(date +%s.%N)
-# Every archive the client downloaded, by the SHA-256 it computed of the bytes.
-(cd "$PUB_CACHE/hosted-hashes"/*/ && grep -H . -- *.sha256 | sort) >"$base/$run.sha256"
+# Every archive of the project's lock the client downloaded, by the SHA-256 it computed of the
+# bytes. Flutter also fetches its own tool's packages into the pub cache when the pub cache it
+# fetched them into last is gone: those are counted, not compared.
+awk '/^  [^ ]+:$/ { name = substr($1, 1, length($1) - 1); source = "" }
+  /^    source: / { source = $2 }
+  /^    version: / && source == "hosted" { gsub(/"/, "", $2); print name "-" $2 ".sha256" }' \
+  pubspec.lock >"$base/$run.archives"
+(cd "$PUB_CACHE/hosted-hashes"/*/ && xargs grep -H . -- <"$base/$run.archives" | sort) >"$base/$run.sha256"
+all=$(find "$PUB_CACHE/hosted-hashes" -name '*.sha256' | wc -l)
 sed "s|url: \"$cache/\"|url: \"https://pub.dev\"|" pubspec.lock >"$base/$run.lock"
 printf '  %s: %.1f s, %s archives, %s MB of packages\n' "$run" "$(echo "$end - $start" | bc)" \
   "$(wc -l <"$base/$run.sha256")" "$(du -sm "$PUB_CACHE/hosted" | cut -f1)"
+others=$((all - $(wc -l <"$base/$run.sha256")))
+if [ "$others" != 0 ]; then echo "  and $others archives of the Flutter tool's own packages"; fi
+rm -- "$base/$run.archives"
 cd "$base"
+if [ "$tool" = flutter ]; then
+  echo "  from the SDK: $(awk '/^  [^ ]+:$/ { name = substr($1, 1, length($1) - 1) }
+    /^    source: sdk$/ { printf "%s ", name }' "$run.lock")"
+fi
 if [ "$form" = cache ]; then
   grep -q "url: \"$cache/\"" "$work/pubspec.lock" || { echo "  pubspec.lock does not name the cache"; exit 1; }
-  if cmp -s direct.sha256 "$run.sha256"; then
+  if cmp -s "$direct.sha256" "$run.sha256"; then
     echo "  every archive's sha256 equals the direct run's"
   else
-    echo "  archives differ from the direct run's:"; diff direct.sha256 "$run.sha256" | head; exit 1
+    echo "  archives differ from the direct run's:"; diff "$direct.sha256" "$run.sha256" | head; exit 1
   fi
-  if cmp -s direct.lock "$run.lock"; then
+  if cmp -s "$direct.lock" "$run.lock"; then
     echo "  pubspec.lock equals the direct run's (each url aside)"
   else
-    echo "  pubspec.lock differs from the direct run's:"; diff direct.lock "$run.lock" | head -20; exit 1
+    echo "  pubspec.lock differs from the direct run's:"; diff "$direct.lock" "$run.lock" | head -20; exit 1
   fi
 fi
 rm -r -- "$work"
@@ -315,9 +374,9 @@ EOF
     since=$(server_now)
     before=$(upstream_bodies)
     bytes=$(upstream_bytes)
-    on_client "$DIR" "$PARALLEL" "$BASE" <<'EOF'
+    on_client "$DIR" "$PARALLEL" "$BASE" "$CLIENT_LOCK" <<'EOF'
 set -euo pipefail
-base=$HOME/$1 n=$2 cache=$3
+base=$HOME/$1 n=$2 cache=$3 lock=$4
 export PATH=$base/dart-sdk/bin:$PATH PUB_HOSTED_URL=$cache
 cd "$base"
 for i in $(seq 1 "$n"); do
@@ -328,7 +387,7 @@ for i in $(seq 1 "$n"); do
   sed "s|url: \"https://pub.dev\"|url: \"$cache/\"|" direct.lock >"$work/pubspec.lock"
 done
 # The client host is shared: runs that need much of its memory hold its lock.
-exec 9>/tmp/cachedaddy-client.lock
+exec 9>"$lock"
 flock 9
 start=$(date +%s.%N)
 pids=()
@@ -510,6 +569,73 @@ rm -f direct-listing.json held-listing.json held-archive.json
 exit "$fail"
 EOF
     check $? "pub: min_age $MIN_AGE holds the young versions out of the listing and refuses their archives"
+    ;;
+
+  flutter-client)
+    on_client "$DIR" "$FLUTTER" "$FLUTTER_SHA256" "$FLUTTER_DEPENDENCIES" "$CLIENT_LOCK" <<'EOF'
+set -euo pipefail
+base=$HOME/$1 version=$2 sha256=$3 dependencies=$4 lock=$5
+mkdir -p "$base/flutter-home"
+cd "$base"
+export PATH=$base/flutter/bin:$PATH HOME=$base/flutter-home
+installed() { [ -x flutter/bin/flutter ] && [ "$(jq -r .frameworkVersion flutter/bin/cache/flutter.version.json 2>/dev/null)" = "$version" ]; }
+if ! installed; then
+  # Unpacking 2.6 GB holds the client's lock, for a client shared with other runs.
+  exec 9>"$lock"; flock 9
+  archive=flutter_linux_$version-stable.tar.xz
+  curl -fsSL -o "$archive" \
+    "https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/$archive"
+  echo "$sha256  $archive" | sha256sum -c --quiet
+  if [ -d flutter ]; then rm -r -- flutter; fi
+  tar -xJf "$archive"
+  rm -- "$archive"
+  flock -u 9
+fi
+flutter --disable-analytics >/dev/null 2>&1
+installed
+echo "  $(flutter --version 2>&1 | head -1)"
+mkdir -p flutter-app
+printf 'name: e2e_flutter\npublish_to: none\nenvironment:\n  sdk: ^3.6.0\n%s\n' "$dependencies" >flutter-app/pubspec.yaml
+echo "  flutter-app/pubspec.yaml written: $(grep -c ': any$' flutter-app/pubspec.yaml) pub.dev packages, $(grep -c 'sdk: flutter$' flutter-app/pubspec.yaml) of the SDK"
+EOF
+    check $? "pub: Flutter SDK $FLUTTER installed, the Flutter app's pubspec.yaml written"
+    ;;
+
+  flutter)
+    on_client "$DIR" <<'EOF'
+set -eu
+cd "$HOME/$1" && rm -f flutter-direct.lock flutter-direct.sha256
+EOF
+    pub_get flutter-direct direct resolve flutter
+    check $? "pub: the Flutter app's packages fetched directly from pub.dev"
+    fresh_store
+    since=$(server_now)
+    measured flutter-cold -- pub_get flutter-cold cache resolve flutter
+    check $? "pub: cold flutter pub get through the cache, pubspec.lock and archives equal to the direct run's"
+    cold=$FETCHED
+    measured flutter-warm -- pub_get flutter-warm cache frozen flutter
+    check $? "pub: warm flutter pub get --enforce-lockfile through the cache, archives equal to the direct run's"
+    check "$((FETCHED != 0))" "pub: the warm Flutter run inside the TTL fetched nothing upstream ($FETCHED; cold $cold)"
+    # The SDK's packages: `source: sdk` in the lock, and never asked of the cache.
+    on_client "$DIR" "$FLUTTER_SDK_PACKAGES" <<'EOF'
+set -eu
+cd "$HOME/$1"
+fail=0
+for package in $2; do
+  if ! awk -v want="$package" '/^  [^ ]+:$/ { name = substr($1, 1, length($1) - 1) }
+    /^    source: sdk$/ && name == want { found = 1 } END { exit !found }' flutter-direct.lock; then
+    echo "  $package is not from the SDK in the lock"; fail=1
+  fi
+done
+exit "$fail"
+EOF
+    check $? "pub: the Flutter app's lock takes $FLUTTER_SDK_PACKAGES from the SDK"
+    asked=$(access_since "$since" | jq -r --arg names "$FLUTTER_SDK_PACKAGES" \
+      'select(.cache == "pub") | .path | capture("^/pub/(api/)?packages/(?<name>[^/]+)").name
+       | select(. as $name | $names | split(" ") | index($name))' | sort -u | tr '\n' ' ')
+    echo "  SDK packages asked of the cache: ${asked:-none}"
+    [ -z "$asked" ]
+    check $? "pub: the cache was never asked for the SDK's packages"
     ;;
 
   stop)

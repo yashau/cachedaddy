@@ -64,7 +64,7 @@ What each refused write means to its client:
 | Write | Refused | The client |
 |---|---|---|
 | A fill's blob | after the client was served from the spool | gets the body; it is not stored, so a later request fetches again |
-| A fill's spool, with a `Content-Length` | before the body is read | 503 with `Retry-After: 10` and the reason (a stale copy is not served: upstream did not fail) |
+| A fill's spool, with a `Content-Length` | before the body is read | gets the body all the same, straight from upstream, checked as a stored body would be, and stored nowhere; a document the cache rewrites is read into memory instead and served from there (*Never full*, below) |
 | An Actions `Put Blob` or `Put Block`'s spool, with a `Content-Length` | before it is spooled (the body is read and dropped first, so the client sees the answer, not a reset) | 503 (Azure `ServerBusy`), which the Azure SDK retries with backoff; if every try fails, the toolkit warns `Failed to save` and the job goes on |
 | Its blob | after it is spooled | the same 503, retried the same way |
 | An Actions `Put Block List` (the join) | before the joined blob is written | the same 503, retried the same way |
@@ -87,3 +87,82 @@ needs sharing between replicas.
 read holds the file open, and on Linux an open file outlives its unlink (tested in
 `cachedaddy-blob-fs`). **On S3** the pins are what keep a read whole on one node; across replicas,
 see [*Across replicas*](/concepts/eviction/replicas).
+
+## Never full
+
+cachedaddy is never what fills the filesystem it stores on, whatever else does: other files,
+another process, a size limit set larger than the disk (`crates/cachedaddy-core/src/evict/watch.rs`,
+`fetch/uncached.rs`, `fetch/tail.rs`). The mark above makes room ahead of writes, but the sweep
+cannot always make it: orphans another replica may still read wait out `orphan_grace_min`, a body
+of unknown length reserves nothing, and another process can take what the sweep frees as fast as
+it frees it. Without what follows, an outside process holding a filesystem at a few per cent free
+drives it to nothing free under sustained misses, and writes then fail with `ENOSPC`. So, while
+clients are always answered:
+
+- **A watch measures the room** (`statvfs`) four times a second. Below the mark it wakes the evictor,
+  so the sweep runs even while no commit comes to wake it.
+- **Admission closes when the sweep cannot hold the mark:** a pass was short of room and freed less
+  than it lacked, a write was refused for room, or the disk is below the floor. While it is closed,
+  no new write starts. A miss is served straight from upstream and stored nowhere, checked on its
+  way as a stored body would be: the plan's digest, the request's and the answer's checksums, and
+  the checksum documents the protocol names, read beside it (uncached themselves) as a fill reads
+  them. Each chunk is held back until the next arrives and the last until every check has passed,
+  so a body that does not match ends in an error and is never taken for whole. A document the cache
+  rewrites is read into memory instead of spooled (within the memory cap), rewritten, and, if it
+  cannot be stored, served from memory. A write that needs room (an Actions upload) is refused at
+  once with a 503, without waiting for passes: there is nowhere to pass an upload, and its client
+  retries. Each episode is logged once at WARN when it starts and at INFO when it ends (with how
+  many misses went uncached), and counted in `cachedaddy.admission.closed`; the misses in
+  `cachedaddy.passed_uncached`.
+- **Admission reopens by itself** once the room, less what is reserved, is back at the mark and the
+  disk is above the floor, and it has been closed for at least 2 s, so it does not flap.
+- **The floor** (`[eviction] free_space_min`, default 1 GiB, at most half of `free_space_low`) is
+  room cachedaddy never takes; it leaves the metadata store room to commit. Below it, nothing new is
+  written to the disk, and every write under way stops at its next chunk. A blob being put has its
+  partial file removed at once (its clients were served from the spool already). A fill's spool
+  stops growing: the rest of the body reaches the clients already reading it through memory, in
+  order, so none of them is cut off, and the fill is not stored. The spool is unlinked, so what it
+  holds is freed once its last reader is done with it. That relay holds at most 4 MiB per fill,
+  what every reader has passed being dropped, and paces the upstream read to the slowest reader
+  beyond that, as a proxy that stores nothing would; a reader that reads nothing for 30 s is cut
+  off rather than hold up the others. A client that joins the fill once bytes were dropped fetches
+  the body uncached. A fill in parts stops its parts and asks for the rest in one range, relayed the
+  same way. An upload under way gets a 503. Each is logged at WARN and counted in
+  `cachedaddy.writes_abandoned`, not as a full disk.
+- **A capacity counts as room.** With `[eviction] capacity` set, the room within it (the capacity
+  less every stored blob's bytes, orphans included, as the sweep counts it) is watched the same
+  way, with its own mark and floor: `free_space_low` and `free_space_min` taken of the capacity.
+  Below that mark the evictor is woken and its sweep frees orphans for it; when the sweep cannot
+  hold the mark, or the store is within the floor of its capacity, admission closes, and it reopens
+  once both the disk and the capacity have their room back. While it is closed for the capacity, no
+  new blob is stored whatever room the disk has: a write that needs one (a document the cache
+  rewrites, an upload) is refused, counted in `cachedaddy.writes_refused` with `stage` `blob`, and
+  runs the full-disk round, as a refusal on a disk does. Writes under way go on: past a capacity
+  nothing fails, so stopping them would only lose their work. A store that reports no room (S3
+  with a quota) has only this: without a capacity, nothing measures its room and admission never
+  closes for it. The watch reads what is stored from the metadata store four times a second, a
+  read of one counter on redb and of a few rows on PostgreSQL, and only when a capacity is set.
+- **The metadata store's own room** is the store's to keep ([*A full disk under the redb metadata
+  store*](/concepts/eviction/purge)). When it refuses to record a fetch, the fetch's clients have
+  been served already and it is not stored, as above; that is counted in `cachedaddy.disk_full`
+  with `stage` `metadata`. It does not close admission: the store may be on a disk of its own,
+  which nothing here measures, and where it shares the blob store's disk, the watch closes
+  admission well before that disk is full.
+
+`tests/load/disk-churn.sh` runs this end to end: a filesystem of its own, loop-mounted; an origin
+that makes its files on the fly; workers that check every byte of every answer; and an outside
+process that eats the filesystem's space down to a few per cent free for a while, then lets go.
+The test uses a 16 GiB filesystem, a `max_size` of 6 GiB, and 16 workers fetching 64 MiB files,
+a quarter of them chunked. The eater holds the filesystem at 4 % free for three minutes. Without
+the watch, the admission control and the floor, the run ends like this:
+
+- the filesystem reaches 0 bytes free and three writes fail with `ENOSPC`;
+- a quarter of the requests are answered 503;
+- three bodies are cut off.
+
+With them, every one of more than 9,000 requests is answered 200, whole and right. About 6,000
+misses are served uncached while the eater holds the disk. The least room seen is the 4 % the eater
+leaves, since cachedaddy writes nothing into it, and caching resumes once the eater lets go. With the mark off
+(`free_space_low = "0%"`), so that only the floor stops writes already under way, more than 14,000
+requests are answered whole, and 168 writes are abandoned at the floor with none of their clients
+cut off.
