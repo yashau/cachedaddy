@@ -40,6 +40,10 @@ const MANIFEST: &str = "// swift-tools-version:5.7\nimport PackageDescription\n\
 const MANIFEST_58: &str = "// swift-tools-version:5.8\nimport PackageDescription\n\nlet package = Package(name: \"LinkedList\")\n";
 const SIGNATURE: &str = "bm90IGEgcmVhbCBzaWduYXR1cmUsIGtlcHQgYXMgd3JpdHRlbg==";
 
+/// The token of principal `ci` of the `/swift-auth` cache's auth scheme, and its SHA-256.
+const TOKEN: &str = "swift-client-token";
+const TOKEN_SHA256: &str = "809d3386e811c0280659a4e11bd94878bbc46b6e4b6ce8c46ee9c04bf971c917";
+
 fn hex(bytes: &[u8]) -> String {
     Digest::from_bytes(Sha256::digest(bytes).into()).to_string()
 }
@@ -302,6 +306,19 @@ impl Cache {
             list_ttl = "{hour}ms"
             release_ttl = "{hour}ms"
             fetch = {{ headers = {{ authorization = "Bearer upstream-token" }} }}
+
+            [[auth]]
+            name = "local"
+            type = "static"
+            principals = [{{ name = "ci", token_sha256 = "{TOKEN_SHA256}" }}]
+
+            [[cache]]
+            name = "swift-auth"
+            type = "swift"
+            hosts = ["swift.test"]
+            path_prefix = "/swift-auth"
+            upstream = "http://{upstream}{ROOT}/"
+            auth = ["local"]
 
             [blob]
             type = "fs"
@@ -686,8 +703,6 @@ async fn lookups_availability_and_errors_answer_as_a_registry_does() {
     let publish = cache.send("PUT", "/mona/LinkedList/1.2.0", "json").await;
     assert_eq!(publish.status, 405);
     assert_eq!(publish.header("content-version"), "1");
-    let login = cache.send("POST", "/login", "json").await;
-    assert_eq!(login.status, 405);
     // The cache's own errors: problem details in version 1, as a registry answers them.
     let lookup = cache.get("/identifiers", "json").await;
     assert_eq!(lookup.status, 400);
@@ -714,6 +729,72 @@ async fn lookups_availability_and_errors_answer_as_a_registry_does() {
         cache.registry.total(),
         before,
         "none of these asked upstream"
+    );
+    cache.stop().await;
+}
+
+/// `swift package-registry login` against a cache with client authentication: its auth scheme
+/// checks the credentials (Basic or Bearer), wrong or missing ones get 401, and the cache answers
+/// a login with good ones itself, at `/login` and at its root (where `SwiftPM` posts for a URL
+/// with a path); the registry is served only to a client that sends them, and they never go
+/// upstream.
+#[tokio::test]
+async fn a_login_is_checked_by_the_auth_scheme_and_answered_by_the_cache() {
+    let cache = Cache::start().await;
+    let json = "application/vnd.swift.registry.v1+json";
+    let basic = format!("Basic {}", STANDARD.encode(format!("ci:{TOKEN}")));
+    let bearer = format!("Bearer {TOKEN}");
+    let before = cache.registry.total();
+    for credential in [basic.as_str(), bearer.as_str()] {
+        for target in ["/swift-auth/login", "/swift-auth"] {
+            let headers = [("authorization", credential), ("accept", json)];
+            let login = send(cache.address, "POST", target, &headers).await;
+            assert_eq!(login.status, 200, "{target} {credential}");
+            assert_eq!(login.header("content-version"), "1");
+        }
+    }
+    for credential in [
+        Some("Bearer not-the-token-at-all"),
+        Some("Basic Y2k6d3Jvbmc="),
+        None,
+    ] {
+        let headers: Vec<_> = credential
+            .map(|c| ("authorization", c))
+            .into_iter()
+            .collect();
+        let login = send(cache.address, "POST", "/swift-auth/login", &headers).await;
+        assert_eq!(login.status, 401, "{credential:?}");
+    }
+    // A cache without auth schemes admits everyone: a login there succeeds too.
+    assert_eq!(cache.send("POST", "/login", "json").await.status, 200);
+    assert_eq!(
+        cache.registry.total(),
+        before,
+        "a login never asks upstream"
+    );
+
+    let anonymous = send(
+        cache.address,
+        "GET",
+        "/swift-auth/mona/LinkedList",
+        &[("accept", json)],
+    )
+    .await;
+    assert_eq!(anonymous.status, 401);
+    let listed = send(
+        cache.address,
+        "GET",
+        "/swift-auth/mona/LinkedList",
+        &[("authorization", bearer.as_str()), ("accept", json)],
+    )
+    .await;
+    assert_eq!(listed.status, 200);
+    assert_eq!(listed.header("content-version"), "1");
+    let asked = cache.upstream("/mona/LinkedList");
+    assert_eq!(asked.len(), 1);
+    assert!(
+        asked[0].headers.get("authorization").is_none(),
+        "the client's credentials went upstream"
     );
     cache.stop().await;
 }

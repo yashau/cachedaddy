@@ -147,6 +147,27 @@ fn each_endpoint_has_its_class_key_and_upstream() {
     assert_eq!(availability.upstreams, Vec::new());
 }
 
+/// `swift package-registry login` posts to `/login`, or to the registry's URL itself when it has
+/// a path: the cache answers 200, never asking upstream (the core has checked the credentials).
+#[test]
+fn a_login_is_answered_by_the_cache() {
+    let swift = swift();
+    for target in ["/login", "/", ""] {
+        let login = request(Method::Post, target, &[("authorization", "Bearer token")]);
+        let plan = swift.classify(&login).unwrap();
+        assert_eq!(plan.class, Class::Synthesised, "{target}");
+        assert_eq!(plan.upstreams, Vec::new(), "{target}");
+        let answer = swift.synthesise(&login).unwrap();
+        assert_eq!(answer.headers.get("content-version"), Some("1"), "{target}");
+        assert!(answer.body.is_empty(), "{target}");
+    }
+    // Only a POST: a read of /login is a path no registry has.
+    assert!(matches!(
+        swift.classify(&get("/login")),
+        Err(Error::NotFound)
+    ));
+}
+
 #[test]
 fn writes_other_paths_and_other_api_versions_are_refused() {
     let swift = swift();
@@ -154,10 +175,15 @@ fn writes_other_paths_and_other_api_versions_are_refused() {
         let refused = swift.classify(&request(method, "/mona/LinkedList/1.1.1", &[]));
         assert!(matches!(refused, Err(Error::Unsupported(_))), "{refused:?}");
     }
-    assert!(matches!(
-        swift.classify(&request(Method::Post, "/login", &[])),
-        Err(Error::Unsupported(_))
-    ));
+    for target in ["/login/x", "/mona/LinkedList", "/availability"] {
+        assert!(
+            matches!(
+                swift.classify(&request(Method::Post, target, &[])),
+                Err(Error::Unsupported(_))
+            ),
+            "{target}"
+        );
+    }
     for target in [
         "/login",
         "/mona",
