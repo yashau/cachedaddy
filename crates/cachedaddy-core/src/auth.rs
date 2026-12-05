@@ -45,7 +45,7 @@ pub(crate) fn credential(value: &str) -> Option<Credential> {
 }
 
 /// Decodes standard base64 (RFC 4648 section 4), padding optional; `None` if it is not.
-fn base64(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn base64(text: &str) -> Option<Vec<u8>> {
     let text = text.as_bytes();
     let unpadded = match text {
         [rest @ .., b'=', b'='] | [rest @ .., b'='] => rest,

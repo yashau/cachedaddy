@@ -197,20 +197,20 @@ repository for that, and let cachedaddy sit in front of the public upstreams.
 ## 📦 Supported ecosystems
 
 Every ecosystem is a protocol plugin, and a deployment runs any number of caches of each type
-(two npm registries, five PyPI indexes, a dozen HTTP upstreams). 27 of them are built, in four
+(two npm registries, five PyPI indexes, a dozen HTTP upstreams). 30 of them are built, in four
 groups:
 
 | Group | Ecosystems |
 |---|---|
-| 🧑‍💻 Language registries | npm · PyPI · Maven · Go · crates · Composer · RubyGems · Hex · NuGet · Conda · pub · Swift · CRAN · CPAN |
-| 🐧 OS packages | apt · RPM · apk · Homebrew |
+| 🧑‍💻 Language registries | npm · PyPI · Maven · Go · crates · Composer · RubyGems · Hex · NuGet · Conda · pub · Swift · CRAN · CPAN · Julia |
+| 🐧 OS packages | apt · RPM · apk · Arch Linux · FreeBSD pkg · Homebrew |
 | 🏗️ Containers and infra | OCI · Helm · Terraform/OpenTofu |
 | 🧰 CI and tooling | GitHub Actions cache · git and Git LFS · Hugging Face Hub · Sigstore TUF · Go vulnerability database · Generic HTTP |
 
 Expand a group for what is cached and the one client setting that points at it.
 
 <details>
-<summary><b>🧑‍💻 Language registries</b> (14 ecosystems)</summary>
+<summary><b>🧑‍💻 Language registries</b> (15 ecosystems)</summary>
 
 | Ecosystem | What's cached | Point the client at it |
 |---|---|---|
@@ -228,17 +228,20 @@ Expand a group for what is cached and the one client setting that points at it.
 | **Swift packages** | source archives (kept, sha256-verified against their release metadata) and manifests (kept), release lists and `/identifiers` (10 min), release metadata (1 h); any SE-0292 registry, links pointed at the cache | `swift package-registry set --global https://cache.example.org/swift` |
 | **CRAN** (R) | source packages (kept; one moved to `Archive/` since its index was read is fetched from there), binaries (1 day), `PACKAGES` indexes (5 min); CRAN, Bioconductor | `options(repos = c(CRAN = "https://cache.example.org/cran"))` in `Rprofile.site` |
 | **CPAN** (Perl) | distributions (kept, sha256-verified against their author's `CHECKSUMS`), `02packages.details.txt.gz` and the other indexes, `CHECKSUMS` (5 min); CPAN or a private tree in its layout | `cpanm --from https://cache.example.org/cpan`, or `cpm install --resolver 02packages,https://cache.example.org/cpan` |
+| **Julia** | registry, package and artifact tarballs by git tree hash (kept), `/registries` (1 min); pkg.julialang.org's regional and storage redirects followed; the `julia` preset | `JULIA_PKG_SERVER=https://cache.example.org/julia` |
 
 </details>
 
 <details>
-<summary><b>🐧 OS packages</b> (4 ecosystems)</summary>
+<summary><b>🐧 OS packages</b> (6 ecosystems)</summary>
 
 | Ecosystem | What's cached | Point the client at it |
 |---|---|---|
 | **apt** | `pool/` files and `by-hash` indexes (kept), `InRelease` and indexes (2 min), ordered upstream failover | `deb http://apt.cache.example.org/ubuntu noble main` |
 | **RPM** (dnf, yum, zypper) | packages and metadata named by checksum (kept, metadata verified against `repomd.xml`), `repomd.xml` and its signature (2 min), ordered upstream failover | `baseurl=http://rpm.cache.example.org/fedora/updates/$releasever/Everything/$basearch/` in place of `metalink=` |
+| **Arch Linux** (pacman) | packages and their signatures (kept, each verified against its sync database's SHA-256), `<repo>.db` and its signature (2 min), ordered upstream failover | `Server = https://cache.example.org/arch/archlinux/$repo/os/$arch` in `/etc/pacman.d/mirrorlist` |
 | **Alpine apk** | packages (kept), `APKINDEX.tar.gz` (2 min), ordered upstream failover | `http://apk.cache.example.org/alpine/v3.22/main` in `/etc/apk/repositories` |
+| **FreeBSD pkg** | packages named by their hash (kept), `meta.conf` and the signed catalogue (2 min, revalidated together), ordered upstream failover | `FreeBSD: { url: "http://pkg.cache.example.org/freebsd/${ABI}/latest", mirror_type: "none" }` in `/usr/local/etc/pkg/repos/FreeBSD.conf` |
 | **Homebrew** | bottles and their manifests from ghcr.io (kept, verified by digest), the signed JSON API (5 min, served untouched); an `oci` cache and the `homebrew-api` preset under one name | `HOMEBREW_ARTIFACT_DOMAIN=https://homebrew.cache.example.org` and `HOMEBREW_API_DOMAIN=https://homebrew.cache.example.org/api` |
 
 </details>
@@ -264,7 +267,7 @@ Expand a group for what is cached and the one client setting that points at it.
 | **Hugging Face Hub** | model, dataset and space files by commit (kept, verified by their LFS sha256), repository metadata and file listings (1 min); the Xet path turned off so downloads stay on the cache | `HF_ENDPOINT=https://cache.example.org/hf` |
 | **Sigstore TUF** | versioned metadata and hashed targets (kept), `timestamp.json` (1 min) | `cosign initialize --mirror https://cache.example.org/tuf` |
 | **Go vulnerability database** | the index (5 min) and each report (1 h), revalidated by `ETag`, gzipped files served as sent; the `go-vulndb` preset | `govulncheck -db https://cache.example.org/govulndb ./...`, or `GOVULNDB=...` for gopls |
-| **Generic HTTP** | any upstream, a path allowlist, freshness per pattern; presets for GitHub releases (assets verified by their release's digest), the GitHub API's release and tag listings, codeload, mise's version lists, Homebrew's JSON API and the Go vulnerability database | `MISE_URL_REPLACEMENTS`, `PLAYWRIGHT_DOWNLOAD_HOST`, ... |
+| **Generic HTTP** | any upstream, a path allowlist, freshness per pattern; presets for GitHub releases (assets verified by their release's digest), the GitHub API's release and tag listings, codeload, mise's version lists, Homebrew's JSON API, the Go vulnerability database and Julia's package servers | `MISE_URL_REPLACEMENTS`, `PLAYWRIGHT_DOWNLOAD_HOST`, ... |
 
 > [!NOTE]
 > Hugging Face repositories cloned over git and Git LFS go through the git cache; the Hub's
@@ -278,12 +281,11 @@ Not built yet, so not in the count above. The same plugin shape applies to each:
 feature and one registry line.
 
 <details>
-<summary><b>🔮 6 more ecosystems on the roadmap</b></summary>
+<summary><b>🔮 3 more ecosystems on the roadmap</b></summary>
 
 | Group | Planned |
 |---|---|
-| 🧑‍💻 Language registries | Julia · Conan |
-| 🐧 OS packages | pacman · FreeBSD pkg |
+| 🧑‍💻 Language registries | Conan |
 | 🏗️ Containers and infra | Ansible Galaxy · Chef Supermarket |
 
 > [!NOTE]
@@ -382,6 +384,8 @@ tested with real clients; each example is a complete, `check-config`-tested conf
 | apt | [docs: apt](docs/src/content/docs/ecosystems/apt.mdx) | [apt.toml](docs/examples/apt.toml) |
 | dnf, yum, zypper | [docs: RPM](docs/src/content/docs/ecosystems/rpm.mdx) | [rpm.toml](docs/examples/rpm.toml) |
 | apk | [docs: apk](docs/src/content/docs/ecosystems/apk.mdx) | [apk.toml](docs/examples/apk.toml) |
+| pacman | [docs: Arch Linux](docs/src/content/docs/ecosystems/arch.mdx) | [arch.toml](docs/examples/arch.toml) |
+| FreeBSD pkg | [docs: FreeBSD pkg](docs/src/content/docs/ecosystems/freebsd.mdx) | [freebsd.toml](docs/examples/freebsd.toml) |
 | npm, pnpm, Yarn, bun | [docs: npm](docs/src/content/docs/ecosystems/npm.mdx) | [npm.toml](docs/examples/npm.toml) |
 | pip, uv, Poetry | [docs: PyPI](docs/src/content/docs/ecosystems/pypi.mdx) | [pypi.toml](docs/examples/pypi.toml) |
 | Maven, Gradle, sbt | [docs: Maven](docs/src/content/docs/ecosystems/maven.mdx) | [maven.toml](docs/examples/maven.toml) |
@@ -394,6 +398,7 @@ tested with real clients; each example is a complete, `check-config`-tested conf
 | Mix, rebar3 | [docs: Hex](docs/src/content/docs/ecosystems/hex.mdx) | [hex.toml](docs/examples/hex.toml) |
 | cpanm, cpm | [docs: CPAN](docs/src/content/docs/ecosystems/cpan.mdx) | [cpan.toml](docs/examples/cpan.toml) |
 | R (install.packages, renv, pak) | [docs: CRAN](docs/src/content/docs/ecosystems/cran.mdx) | [cran.toml](docs/examples/cran.toml) |
+| Julia (Pkg) | [docs: Julia](docs/src/content/docs/ecosystems/julia.mdx) | [julia.toml](docs/examples/julia.toml) |
 | SwiftPM | [docs: Swift package registry](docs/src/content/docs/ecosystems/swift.mdx) | [swift.toml](docs/examples/swift.toml) |
 | git, Git LFS | [docs: git](docs/src/content/docs/ecosystems/git.mdx) | [git.toml](docs/examples/git.toml) |
 | GitHub Actions | [docs: GitHub Actions cache](docs/src/content/docs/actions-cache/overview.mdx) | [actions.toml](docs/examples/actions.toml) |
@@ -547,7 +552,7 @@ default build has them all), and configuration builds any number of instances of
 
 | Plugin kind | In the box |
 |---|---|
-| Protocols | oci, apt, rpm, apk, cran, cpan, npm, pypi, maven, go, crates, composer, conda, pub, rubygems, hex, swift, git, actions, tuf, helm, terraform, huggingface, http |
+| Protocols | oci, apt, rpm, apk, arch, freebsd, cran, cpan, npm, pypi, maven, go, crates, composer, conda, pub, rubygems, hex, swift, git, actions, tuf, helm, terraform, huggingface, http |
 | Blob stores | fs, s3 |
 | Metadata stores | redb, postgres |
 | Coordination | in-process, postgres |

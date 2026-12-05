@@ -25,8 +25,8 @@ openapi = true     # /openapi.json and /openapi, on the client listeners and the
 **From the protocols.** Each protocol describes itself (`Protocol::describe(base)`: a title, the
 anchor of its section here, its clients' settings, its clients' credential settings, its paths),
 and the core assembles the documents, so a new ecosystem documents itself with the rest of its
-crate. A protocol may read its configuration (the OCI cache names its registries, apt, RPM and
-apk their trees, a generic HTTP cache its preset and its paths), and names an upstream only where
+crate. A protocol may read its configuration (the OCI cache names its registries, apt, RPM, Arch
+and apk their trees, a generic HTTP cache its preset and its paths), and names an upstream only where
 a client's setting rewrites the upstream's own URL (git's `insteadOf`, a generic HTTP cache's
 `<cache>/<path>` in place of `<upstream>/<path>`): an upstream the client already uses, never a
 credential (no upstream URL may hold one). README.md's client table and this design's settings

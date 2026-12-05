@@ -11,11 +11,13 @@
     feature = "proto-actions",
     feature = "proto-apk",
     feature = "proto-apt",
+    feature = "proto-arch",
     feature = "proto-composer",
     feature = "proto-conda",
     feature = "proto-cpan",
     feature = "proto-crates",
     feature = "proto-cran",
+    feature = "proto-freebsd",
     feature = "proto-git",
     feature = "proto-go",
     feature = "proto-helm",
@@ -173,6 +175,16 @@ hosts = ["cache.example.org"]
 path_prefix = "/rubygems"
 
 [[cache]]
+name = "arch"
+type = "arch"
+hosts = ["cache.example.org"]
+path_prefix = "/arch"
+
+[[cache.repository]]
+path = "/archlinux"
+upstream = "https://geo.mirror.pkgbuild.com"
+
+[[cache]]
 name = "swift"
 type = "swift"
 hosts = ["cache.example.org"]
@@ -232,6 +244,15 @@ path = "/alpine"
 upstream = "https://dl-cdn.alpinelinux.org/alpine"
 
 [[cache]]
+name = "freebsd"
+type = "freebsd"
+hosts = ["pkg.cache.example.org"]
+
+[[cache.repository]]
+path = "/freebsd"
+upstream = "https://pkg.FreeBSD.org"
+
+[[cache]]
 name = "actions"
 type = "actions"
 hosts = ["actions-cache.example.org"]
@@ -249,6 +270,13 @@ type = "http"
 hosts = ["cache.example.org"]
 path_prefix = "/govulndb"
 preset = "go-vulndb"
+
+[[cache]]
+name = "julia"
+type = "http"
+hosts = ["cache.example.org"]
+path_prefix = "/julia"
+preset = "julia"
 
 [[cache]]
 name = "homebrew-api"
@@ -273,7 +301,7 @@ path = "{scratch}/metadata.redb"
 "#;
 
 /// The sample's hosts.
-const HOSTS: [&str; 10] = [
+const HOSTS: [&str; 11] = [
     "cache.example.org",
     "npm.cache.example.org",
     "crates.cache.example.org",
@@ -281,6 +309,7 @@ const HOSTS: [&str; 10] = [
     "apt.cache.example.org",
     "rpm.cache.example.org",
     "apk.cache.example.org",
+    "pkg.cache.example.org",
     "actions-cache.example.org",
     "api.github.cache.example.org",
     "homebrew.cache.example.org",
@@ -417,7 +446,7 @@ async fn the_quick_start_shows_the_llms_txt_its_configuration_serves() {
 /// The scheme each sample cache is reached by in the documentation's examples.
 fn scheme_of(ecosystem: &str) -> &'static str {
     match ecosystem {
-        "apt" | "rpm" | "apk" => "http",
+        "apt" | "rpm" | "apk" | "freebsd" => "http",
         _ => "https",
     }
 }

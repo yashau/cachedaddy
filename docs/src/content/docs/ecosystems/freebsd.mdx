@@ -1,0 +1,114 @@
+---
+title: "FreeBSD pkg"
+description: "A read-only mirror by path of FreeBSD pkg repositories, for pkg with mirror_type none."
+sidebar:
+  order: 25
+---
+
+`cachedaddy-proto-freebsd`, `type = "freebsd"`: a read-only mirror by path of any number of pkg
+repository trees (`pkg.FreeBSD.org`, a poudriere build's output, a vendor's), each under its own
+path below the cache, with its own upstream mirrors and path allowlist, for pkg 1.x and 2.x. A
+tree is any directory at or above repositories: `https://pkg.FreeBSD.org` holds every ABI
+(`FreeBSD:14:amd64`) and branch (`latest`, `quarterly`, `kmods_latest`, `base_latest`,
+`release_<n>`). It shares with apt the repository paths, upstream lists, allowlist patterns, the
+path's one spelling and proxy-mode matching (crate `cachedaddy-mirror`; see *apt*). Pure
+configuration and classification; the core does revalidation, stale on failure, coalescing and
+negative caching.
+[examples/freebsd.toml](https://github.com/yashau/cachedaddy/blob/main/docs/examples/freebsd.toml) is a complete configuration, checked by `check-config` in
+the tests.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `index_ttl` | `2m` | how long `meta.conf`, the catalogue, `Latest/` and packages named by their version alone are fresh |
+| `negative_ttl` | `1m` | how long an upstream 404 or 410 is remembered; the core's `fetch.negative_ttl` overrides it |
+| `[[cache.repository]]` | at least one | a tree: |
+| &nbsp;&nbsp;`path` | required | where it is served below the cache: `/freebsd`, or `/`; segments of letters, digits and `-._~+` |
+| &nbsp;&nbsp;`upstream` | required | the tree's root, `http` or `https`, no query, fragment or credentials; or a list of mirrors, tried in order on a connect error, a timeout or a 5xx |
+| &nbsp;&nbsp;`paths` | every catalogue, package and `Latest/` signature (the [keys](/reference/configuration/protocols/freebsd)) | patterns below the tree it serves (as apt's); anything else (directory listings, `meta`, release images) is 404 without asking upstream. `["/FreeBSD:14:amd64/**"]` serves one ABI |
+| &nbsp;&nbsp;`index_ttl` | the cache's | this tree's |
+
+**Requests** are read as apt's (*apt*, Requests): GET and HEAD only (a write is 405), the path in
+one spelling, the longest repository `path` wins, a directory is 404, the query is dropped. A
+repository is the directory holding `meta.conf`; its packages are in `All/` (a base repository's
+in `Hashed/`), and the base system's bootstrap files in `Latest/`.
+
+| Path below the tree | Class |
+|---|---|
+| `…/meta.conf`; `…/meta.txz` (older repositories) | mutable, `index_ttl` |
+| a catalogue archive beside `meta.conf`: `data.pkg`, `packagesite.pkg`, `files.pkg`, or the `.tzst`, `.txz`, `.tbz`, `.tgz`, `.tar` spellings of older repositories | mutable, `index_ttl`, never older than its repository's `meta.conf` |
+| `…/All/Hashed/<name>-<version>~<hash>.pkg`; `…/Hashed/…` | immutable |
+| `…/All/<name>-<version>.pkg` (a package named by its version alone) | mutable, `index_ttl`, never older than its repository's `meta.conf` |
+| `…/Latest/pkg.pkg`; `…/Latest/pkg.pkg.sig` | mutable, `index_ttl`; a signature never older than the file it signs |
+| anything else the allowlist admits | mutable, `index_ttl` |
+
+The key is the tree's `path` plus the path below it; each upstream gets its base plus the path
+below, `+` and `~` encoded (`$` as it is). The stats group is the tree (`freebsd`), and for a
+package its name (`freebsd/py311-pip`), split from the version at the last `-` (a pkg version
+holds none). No document is rewritten or synthesised. `pkg.FreeBSD.org` answers its
+`base_release_<n>` repositories with a redirect to `*.pkgbase.freebsd.org`, which the cache
+follows for that upstream without any `fetch.redirect_hosts`.
+
+**Signatures, and why nothing is verified by the cache.** Each catalogue archive (a tar
+compressed by the repository's `packing_format`) carries its signature inside (`data.sig` and,
+for fingerprints, the signing certificate `data.pub`), so it is served exactly as upstream wrote
+it and pkg checks it against the fingerprints in `/usr/share/keys/pkg` (or the repository's
+`pubkey`). The catalogue names each package's digest (`sum`) and path (`repopath`); pkg checks
+every package it fetches against that digest. The cache could only read it by decompressing a
+signed archive of tens of megabytes, so a package is stored as fetched and pkg authenticates it.
+
+**Consistency.** `pkg update` asks for `meta.conf`, then the catalogue it names (pkg 2.x reads
+`data.pkg`; older clients `packagesite.pkg`), each with `If-Modified-Since` set to its catalogue's
+time; a `304` for the archive ends the update. A catalogue archive is fresh only while it was
+fetched at or after its repository's `meta.conf`, so revalidating `meta.conf` revalidates the
+archives too, and a client never gets a catalogue older than the `meta.conf` it was served. A
+package named by its hash (`pkg repo --hash`, as `pkg.FreeBSD.org` publishes every package) gets
+a new name for every rebuild, so any catalogue a client holds finds its packages while the
+mirror keeps them. A package named by its version alone keeps its name when it is rebuilt (after
+a dependency changed), so it carries the same bond: after `meta.conf` is revalidated it is
+revalidated too (a conditional request), and a client is never served a build older than the
+catalogue it read. A `Latest/` signature is fresh only while fetched at or after the file it
+signs, so the base system's bootstrap never gets a signature of the file before. When every
+upstream fails, the last good catalogue is served (stale on failure), and the packages it names
+that are cached.
+
+**Clients**, with only the repository URL changed (the cache at `pkg.cache.example.org`). The
+system's own `/etc/pkg/FreeBSD.conf` keeps its `signature_type` and `fingerprints`; a file in
+`/usr/local/etc/pkg/repos/` with the same repository name overrides the keys it sets:
+
+| Client | Setting |
+|---|---|
+| pkg on FreeBSD 14, `/usr/local/etc/pkg/repos/FreeBSD.conf` | `FreeBSD: { url: "http://pkg.cache.example.org/freebsd/${ABI}/latest", mirror_type: "none" }` (or `quarterly`; `FreeBSD-kmods` likewise with `kmods_latest`) |
+| pkg on FreeBSD 15 | the same for each of its repositories: `FreeBSD-ports` (`.../${ABI}/latest`), `FreeBSD-ports-kmods` (`.../${ABI}/kmods_latest`), `FreeBSD-base` (`.../${ABI}/base_latest`) |
+| a poudriere repository | `url: "http://pkg.cache.example.org/poudriere"`, its own `signature_type` and `pubkey` as before |
+| the base system's bootstrap (`pkg bootstrap`) | the same repository file: it fetches `Latest/pkg.pkg` and `Latest/pkg.pkg.sig` from the repository's `url` |
+| as a proxy | `HTTP_PROXY=http://pkg.cache.example.org/` (or `pkg_env` in `pkg.conf`) with an `http://` repository URL of the configured upstream host, listed in the cache's `hosts`: matched against the upstream's own path, as apt's proxy mode; `https://` repositories cannot go through it (`CONNECT` is 405) |
+| over HTTPS | `https://` repository URLs; a private CA in `/usr/local/share/certs` and `certctl rehash` |
+
+`mirror_type: "none"` is required: with `srv` pkg looks up `_http._tcp` SRV records of the URL's
+host, and with `http` it fetches a mirror list, neither of which the cache answers. The repository
+URL may name the cache by `http://`: pkg verifies the catalogue's signature and each package's
+digest whatever the transport. pkg's fetcher removes `./` from the paths it builds (a base
+repository's `repopath` is `./Hashed/...`); a client that sends a `.` segment gets 400.
+
+**Choices.** `index_ttl` defaults to two minutes, as apk's: a burst of `pkg update`s asks
+upstream once, and a new build (about daily for `latest`) shows two minutes late at most. The
+default `paths` serve catalogues, packages and `Latest/` at any depth and nothing else: not the
+directory listings, nor `meta` (a copy of `meta.conf` no pkg reads). The catalogue is not parsed,
+so packages are not verified by the cache and no minimum release age is offered: its release
+times are inside signed archives the cache would have to unpack.
+
+**Checked** on 2026-12-05: pkg 2.9.4's sources (`pkg_repo.c`: `meta.conf`, then `meta.txz` for
+older repositories, the archive as `<name>.pkg` and then `<name>.<packing_format>`, the
+`If-Modified-Since` of the catalogue's time, `files` fetched optionally; `fetch.c`: a package's
+URL is the repository URL plus its `repopath`); the manual pages `pkg-repo(8)` (`--hash`
+appends a short hash of the package contents to its file name), `pkg.conf(5)` (`MIRROR_TYPE`
+`NONE`, `SRV` and `HTTP`, `SIGNATURE_TYPE` `FINGERPRINTS`, `PKG_ENV` and `HTTP_PROXY`) and
+`fetch(3)`; FreeBSD's `/etc/pkg/FreeBSD.conf` for 14 (`FreeBSD`, `FreeBSD-kmods`) and 15
+(`FreeBSD-ports`, `FreeBSD-ports-kmods`, `FreeBSD-base`); `pkg.FreeBSD.org`'s tree
+(`FreeBSD:14:amd64/latest`: `meta.conf` with `packing_format = "tzst"`, `data.pkg`,
+`packagesite.pkg`, `files.pkg`, `Latest/`; every catalogue entry's `path` in `All/Hashed/`, a base
+repository's in `./Hashed/`; an `ETag` and `Last-Modified` on each file; `Cache-Control: no-cache`
+on the catalogue and `Latest/`, one week on a hashed package; `base_release_<n>` redirected to
+`cloudfront.aws.pkgbase.freebsd.org`). pkg 2.9.4 built for Linux from its release tarball, as the
+tests use it, ran `pkg update` and `pkg fetch` against `pkg.FreeBSD.org` with fingerprint checking
+on.
