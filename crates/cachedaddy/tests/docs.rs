@@ -14,6 +14,7 @@
     feature = "proto-composer",
     feature = "proto-conda",
     feature = "proto-crates",
+    feature = "proto-cran",
     feature = "proto-git",
     feature = "proto-go",
     feature = "proto-helm",
@@ -125,6 +126,16 @@ name = "hex"
 type = "hex"
 hosts = ["cache.example.org"]
 path_prefix = "/hex"
+
+[[cache]]
+name = "cran"
+type = "cran"
+hosts = ["cache.example.org"]
+path_prefix = "/cran"
+
+[[cache.repository]]
+path = "/"
+upstream = "https://cloud.r-project.org"
 
 [[cache]]
 name = "terraform"
