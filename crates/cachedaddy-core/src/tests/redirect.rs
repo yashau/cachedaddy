@@ -5,6 +5,8 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use cachedaddy_api::StatsCounts;
+
 use super::{PlanStub, admin, caches, local, send, with_headers};
 use crate::settings::Listener;
 use crate::{Inherited, Metrics, Route, RouteTable, Server, Spec};
@@ -30,12 +32,14 @@ fn routes(tls: &[SocketAddr]) -> Vec<Route> {
         .collect()
 }
 
-/// A server whose one plain listener redirects to `tls` (at `https_port`, when set).
-async fn start(tls: &[SocketAddr], https_port: Option<u16>) -> (Server, SocketAddr) {
+/// A server whose one plain listener redirects to `tls` (at `https_port`, when set), and its
+/// metrics.
+async fn start(tls: &[SocketAddr], https_port: Option<u16>) -> (Server, SocketAddr, Arc<Metrics>) {
     let mut listener = Listener::new(local());
     listener.redirect_to_https = true;
     listener.https_port = https_port;
     listener.trusted_proxies = super::prefixes(&["127.0.0.0/8"]);
+    let metrics = Arc::new(Metrics::new().unwrap());
     let server = Server::start(
         Spec {
             listeners: vec![listener],
@@ -47,12 +51,12 @@ async fn start(tls: &[SocketAddr], https_port: Option<u16>) -> (Server, SocketAd
             certificates: crate::Certificates::new(),
         },
         Arc::new(PlanStub),
-        Arc::new(Metrics::new().unwrap()),
+        Arc::clone(&metrics),
         Inherited::default(),
     )
     .unwrap();
     let address = server.addresses().await[0];
-    (server, address)
+    (server, address, metrics)
 }
 
 fn request(method: &str, host: &str, target: &str, headers: &str) -> Vec<u8> {
@@ -71,7 +75,7 @@ fn location(head: &str) -> &str {
 
 #[tokio::test]
 async fn what_a_tls_listener_serves_is_redirected_and_the_listeners_own_caches_answer() {
-    let (_server, address) = start(&[secure(8443), secure(443)], None).await;
+    let (_server, address, metrics) = start(&[secure(8443), secure(443)], None).await;
     // Kept to plain HTTP: answered here, as ever.
     let own = send(address, request("GET", "npm.example.org", "/lodash", "")).await;
     assert!(own.body.contains("cache: npm\n"), "{own:?}");
@@ -97,11 +101,13 @@ async fn what_a_tls_listener_serves_is_redirected_and_the_listeners_own_caches_a
     .await;
     assert_eq!(doc.status, 308, "{doc:?}");
     assert_eq!(location(&doc.head), "https://cache.example.org/llms.txt");
+    // A redirect is answered before any cache is chosen: no cache's request, hit or miss.
+    assert_eq!(metrics.stats.totals("pypi"), StatsCounts::default());
 }
 
 #[tokio::test]
 async fn a_host_no_tls_listener_serves_is_404_never_a_redirect() {
-    let (_server, address) = start(&[secure(443)], None).await;
+    let (_server, address, _) = start(&[secure(443)], None).await;
     for (host, path) in [
         ("nothing.example.org", "/"),
         ("evil.example.net", "/pypi/simple/"),
@@ -127,14 +133,14 @@ async fn a_host_no_tls_listener_serves_is_404_never_a_redirect() {
 
 #[tokio::test]
 async fn the_redirect_names_the_tls_listeners_port_or_https_port() {
-    let (_server, address) = start(&[secure(8443)], None).await;
+    let (_server, address, _) = start(&[secure(8443)], None).await;
     let reply = send(address, request("GET", "cache.example.org", "/x", "")).await;
     assert_eq!(location(&reply.head), "https://cache.example.org:8443/x");
-    let (_server, address) = start(&[secure(443)], Some(10443)).await;
+    let (_server, address, _) = start(&[secure(443)], Some(10443)).await;
     let reply = send(address, request("GET", "cache.example.org", "/x", "")).await;
     assert_eq!(location(&reply.head), "https://cache.example.org:10443/x");
     // A TLS listener on port 0 has no port to name until `https_port` names one.
-    let (_server, address) = start(&[secure(0)], None).await;
+    let (_server, address, _) = start(&[secure(0)], None).await;
     let reply = send(address, request("GET", "cache.example.org", "/x", "")).await;
     assert_eq!(reply.status, 404, "{reply:?}");
 }

@@ -29,11 +29,13 @@ OCI `manifest` or `blob`, see *Types* below). Each row has:
 - `errors` (requests answered with a 5xx) and `bytes_served` (response body bytes sent).
 - `upstream_requests`: HTTP requests the cache sent upstream, or tried to (one that got no
   connection counts too), whatever they were for: a miss's fetch, a revalidation whether it was
-  answered 304 or with a new body, each redirect followed, each part of a ranged fetch, a token
+  answered 304 or with a new body, each redirect followed, each part of a ranged fetch (and each
+  asked again beside a part that stalled past `part_stall`, whichever answer wins), a token
   request, a call forwarded with the client's credential. So it is not `misses`: one miss can make
   several upstream requests, a revalidation makes one without being a miss, a coalesced request
-  makes none, and a request answered from storage makes none. A resend on a fresh connection,
-  after a reused one failed before any answer, is the same request.
+  makes none, and a request answered from storage, or redirected to HTTPS before any cache was
+  chosen, makes none. A resend on a fresh connection, after a reused one failed before any
+  answer, is the same request.
 - `upstream_not_found`: upstream answers of 404 or 410, whether or not the cache then remembers
   them as a negative entry, tries the plan's next upstream, or (a revalidation's) keeps serving
   the stale copy. `negative` counts the requests answered from what was remembered.

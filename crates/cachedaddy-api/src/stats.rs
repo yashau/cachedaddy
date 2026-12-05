@@ -47,8 +47,8 @@ pub struct StatsCounts {
     pub evictions: u64,
     /// HTTP requests sent upstream (or tried: one that got no connection counts too), whatever
     /// they were for: a miss's fetch, a revalidation (answered 304 or not), each redirect
-    /// followed, each ranged part, a token request, a call forwarded with the client's
-    /// credential. One miss can make several, a revalidation makes one without being a miss,
+    /// followed, each ranged part (and each asked again beside a stalled one), a token request,
+    /// a call forwarded with the client's credential. One miss can make several, a revalidation makes one without being a miss,
     /// and a coalesced request makes none. Counted as `upstream_bytes` is.
     pub upstream_requests: u64,
     /// Upstream answers of 404 or 410, whether or not the cache then remembers them (a negative
