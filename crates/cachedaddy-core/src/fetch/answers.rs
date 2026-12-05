@@ -9,7 +9,7 @@ use http::{HeaderValue, StatusCode, header};
 
 use super::memory::{Cached, Missing};
 use crate::body::Body;
-use crate::handler::{Outcome, Response, Served};
+use crate::handler::{Forward, Outcome, Response, Served};
 
 /// A plain-text response.
 pub(super) fn plain(status: StatusCode, message: &str) -> Response {
@@ -75,6 +75,12 @@ pub(super) fn with_served(
         fetched_at,
         stale_fetched_at,
     });
+    response
+}
+
+/// Says how the request went upstream, for the response's `Cache-Status`.
+pub(super) fn with_forward(mut response: Response, forward: Forward) -> Response {
+    response.body_mut().note_mut().forward = Some(forward);
     response
 }
 

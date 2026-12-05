@@ -131,6 +131,11 @@ eviction, and writes a metric point and a JSON access line.</sub>
   the trace.
 - **The access line** carries `cache`, `result`, `key`, `fetched_at_ms`, `upstream_ms`,
   `principal`, `client` and `trace_id`, among others.
+- **Every response** says what the cache did in a `Cache-Status` field (RFC 9211):
+  `cachedaddy; hit`, or `cachedaddy; fwd=uri-miss; fwd-status=200; stored` and the like, so
+  `curl -I` or a test sees a hit without reading counters ([response
+  headers](docs/src/content/docs/reference/response-headers.mdx); `cache_status = false` turns
+  it off).
 - **Stats rows** count requests, hits, misses, revalidations, refetches of stale copies, stale,
   coalesced, errors, bytes served, upstream requests (revalidations and redirects included),
   upstream not-found answers, upstream bytes and upstream errors, and Actions cache saves and
@@ -517,9 +522,10 @@ The full list, by area. Click to expand.
   X25519MLKEM768. Listeners refuse clients without it unless set to `pq-first`; outbound
   connections fall back to classical groups only where the server has no ML-KEM, and count each
   fallback.
-- 🔭 **Observability:** JSON access logs with trace ids, Prometheus `/metrics` with OpenTelemetry
-  names, and optional OTLP (traces, metrics, logs), Loki and Sentry exporters on bounded queues
-  that never sit on a request's path. Nothing leaves the machine unless you configure it.
+- 🔭 **Observability:** `Cache-Status` on every response, JSON access logs with trace ids,
+  Prometheus `/metrics` with OpenTelemetry names, and optional OTLP (traces, metrics, logs), Loki
+  and Sentry exporters on bounded queues that never sit on a request's path. Nothing leaves the
+  machine unless you configure it.
 - 📊 **Stats API:** hourly and daily history per cache, per package (or image, module, crate,
   Actions repository), per named client prefix and per request type (OCI manifests and blobs),
   with storage per group, on `/stats` and `/stats/top`. No log scraping,

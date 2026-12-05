@@ -345,7 +345,9 @@ async fn serve(
         }
     }
     .await;
-    dress(route, rest, response)
+    let mut response = dress(route, rest, response);
+    crate::cache_status::mark(&mut response, routes.cache_status());
+    response
 }
 
 /// An error the core answered for `route`, its body in the protocol's own format when it has

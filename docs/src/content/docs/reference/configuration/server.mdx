@@ -1,11 +1,19 @@
 ---
 title: Server and limits keys
-description: The process-wide sections, [limits], [shutdown], [handover], [docs], [touches] and [min_age], with their defaults.
+description: The process-wide key cache_status and sections, [limits], [shutdown], [handover], [docs], [touches] and [min_age], with their defaults.
 sidebar:
   order: 4
 ---
 
-These sections set how the process as a whole behaves. Each one may be left out; every key has a default.
+These keys and sections set how the process as a whole behaves. Each one may be left out; every key has a default.
+
+## cache_status
+
+A top-level key: written before the first section header, as TOML reads every key after a header as that section's. A reload applies it.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `cache_status` | boolean | `true` | Add the `Cache-Status` field (RFC 9211) to every answer a cache decides: `cachedaddy; hit`, `cachedaddy; fwd=uri-miss; fwd-status=200; stored` and the rest (see [response headers](/reference/response-headers)). `false` leaves it out, for a cache whose clients should not learn whether an object was fetched before them. |
 
 ## limits
 

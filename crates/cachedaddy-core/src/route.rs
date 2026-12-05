@@ -156,7 +156,7 @@ impl fmt::Debug for Route {
 
 /// Every cache by host, each host's caches longest prefix first. Immutable: a reload builds a new
 /// table and swaps it in whole.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct RouteTable {
     /// Fixed by the configuration (each cache's hosts): foldhash. A client's `Host` is only
     /// looked up, never added.
@@ -166,6 +166,21 @@ pub struct RouteTable {
     /// The configured addresses of the TLS listeners, in the configuration's order: where a
     /// plain listener's `redirect_to_https` sends a client.
     secure: Vec<SocketAddr>,
+    /// Whether a cache's answers carry `Cache-Status` (the top-level `cache_status`).
+    cache_status: bool,
+}
+
+impl Default for RouteTable {
+    /// No caches.
+    fn default() -> Self {
+        Self {
+            by_host: ConfigMap::default(),
+            caches: 0,
+            docs: Docs::default(),
+            secure: Vec::new(),
+            cache_status: true,
+        }
+    }
 }
 
 impl RouteTable {
@@ -200,8 +215,7 @@ impl RouteTable {
         Ok(Self {
             by_host,
             caches,
-            docs: Docs::default(),
-            secure: Vec::new(),
+            ..Self::default()
         })
     }
 
@@ -217,6 +231,20 @@ impl RouteTable {
     pub fn with_secure(mut self, secure: Vec<SocketAddr>) -> Self {
         self.secure = secure;
         self
+    }
+
+    /// The table with `cache_status` saying whether a cache's answers carry `Cache-Status` (on
+    /// by default).
+    #[must_use]
+    pub fn with_cache_status(mut self, cache_status: bool) -> Self {
+        self.cache_status = cache_status;
+        self
+    }
+
+    /// Whether a cache's answers carry `Cache-Status`.
+    #[must_use]
+    pub fn cache_status(&self) -> bool {
+        self.cache_status
     }
 
     /// The configured addresses of the TLS listeners.

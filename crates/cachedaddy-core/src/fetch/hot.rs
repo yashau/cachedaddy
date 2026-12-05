@@ -64,7 +64,7 @@ impl Eq for Hot {}
 pub(crate) struct ServedHead {
     /// The entry's fields (none of the core's internal ones), a `Cache-Control` placeholder
     /// where the answer's goes, then `ETag`, `Last-Modified` (if stored), `Accept-Ranges` and
-    /// `Content-Length`: the order a hit's fields have always gone out in.
+    /// `Content-Length`, then a hit's `Cache-Status`: the order a hit's fields go out in.
     pub(crate) headers: HeaderMap,
     /// Upstream's `Cache-Control`, its values joined, for the protocol's own.
     pub(crate) upstream_cache_control: Option<String>,
@@ -95,6 +95,12 @@ impl ServedHead {
         }
         headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
         headers.insert(header::CONTENT_LENGTH, HeaderValue::from(entry.size));
+        // A hit's `Cache-Status`, so a hit adds no field to its clone; the router replaces it
+        // for any other answer from the entry (`crate::cache_status`).
+        headers.insert(
+            crate::cache_status::NAME.clone(),
+            crate::cache_status::HIT.clone(),
+        );
         Self {
             headers,
             upstream_cache_control,

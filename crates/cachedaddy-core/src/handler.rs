@@ -78,6 +78,12 @@ pub struct Note {
     pub served: Option<Served>,
     /// What the cache's minimum release age did, if anything.
     pub min_age: Option<MinAgeNote>,
+    /// How the request went upstream, for the response's `Cache-Status`; `None` when it was
+    /// served from storage or the cache answered it itself.
+    pub(crate) forward: Option<Forward>,
+    /// Its head already carries `Cache-Status: cachedaddy; hit`: it is an entry's shared head
+    /// ([`crate::cache_status`]).
+    pub(crate) hit_field: bool,
     /// The stats group a write counts under, known only once its job token or signed URL is
     /// verified (the Actions cache's repository); a plan's group is the router's already.
     pub(crate) group: Option<String>,
@@ -99,6 +105,74 @@ pub struct Served {
     pub fetched_at: Option<SystemTime>,
     /// When the stale entry a fetch revalidated was fetched; `None` for a first fetch.
     pub stale_fetched_at: Option<SystemTime>,
+}
+
+/// How a fetcher forwarded a request, for the response's `Cache-Status` field (RFC 9211; the
+/// docs, *Response headers*).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Forward {
+    /// Why it went upstream (`fwd`).
+    pub(crate) reason: Fwd,
+    /// What the next hop (upstream, or the replica fetching it) last answered (`fwd-status`);
+    /// `None` when this process did not ask (it waited for another replica's commit).
+    pub(crate) status: Option<http::StatusCode>,
+    /// The answer is stored (`stored`): committed, or being streamed to its commit.
+    pub(crate) stored: bool,
+    /// It was served from another request's fetch (`collapsed`): a fetch in flight it joined,
+    /// here or on another replica.
+    pub(crate) collapsed: bool,
+}
+
+impl Forward {
+    /// Forwarded for `reason`, answered `status`, not stored.
+    pub(crate) const fn unstored(reason: Fwd, status: http::StatusCode) -> Self {
+        Self {
+            reason,
+            status: Some(status),
+            stored: false,
+            collapsed: false,
+        }
+    }
+
+    /// The same, stored.
+    #[must_use]
+    pub(crate) const fn stored(self) -> Self {
+        Self {
+            stored: true,
+            ..self
+        }
+    }
+
+    /// The same, collapsed too if `collapsed`.
+    #[must_use]
+    pub(crate) const fn collapsed(self, collapsed: bool) -> Self {
+        Self {
+            collapsed: self.collapsed || collapsed,
+            ..self
+        }
+    }
+}
+
+/// Why a request went upstream: RFC 9211's `fwd` values the cache uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fwd {
+    /// Nothing stored for it (`uri-miss`).
+    UriMiss,
+    /// A stored copy past its freshness (`stale`).
+    Stale,
+    /// A path the cache never stores (`bypass`).
+    Bypass,
+}
+
+impl Fwd {
+    /// Its token.
+    pub(crate) const fn token(self) -> &'static str {
+        match self {
+            Self::UriMiss => "uri-miss",
+            Self::Stale => "stale",
+            Self::Bypass => "bypass",
+        }
+    }
 }
 
 /// What a cache's minimum release age did with a request, for its access line (`min_age`,

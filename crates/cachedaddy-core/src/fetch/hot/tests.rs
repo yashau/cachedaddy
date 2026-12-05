@@ -79,11 +79,14 @@ fn every_hit_sends_the_fields_it_always_did_whatever_the_hits_before_it() {
         ("last-modified", "Tue, 01 Dec 2026 00:00:00 GMT"),
         ("accept-ranges", "bytes"),
         ("content-length", "11"),
+        ("cache-status", "cachedaddy; hit"),
     ]);
     assert_eq!(plain(None), full);
-    // A stale hit's warning goes before the length, once.
+    // A stale hit's warning goes before the length, once (the router sets its `Cache-Status`).
     let mut stale = full.clone();
-    stale.insert(6, ("warning".to_owned(), STALE.to_owned()));
+    let length = stale.remove(6);
+    stale.push(("warning".to_owned(), STALE.to_owned()));
+    stale.push(length);
     assert_eq!(plain(Some(STALE)), stale);
     // Neither changed the head the next hit is made from.
     assert_eq!(plain(None), full);

@@ -7,6 +7,7 @@
 //! that fails verification reaches every client as an aborted stream, never as a complete one.
 
 use std::io;
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
@@ -96,6 +97,12 @@ pub(crate) struct Flight {
     pub(crate) upstream: OnceLock<Duration>,
     /// When the stale entry the fetch revalidates was fetched, if it revalidates one.
     pub(crate) stale_fetched_at: OnceLock<SystemTime>,
+    /// The status of the last answer upstream (or the replica fetching it) gave, 0 for none
+    /// yet: a response's `fwd-status` ([`Flight::answered`]).
+    answered: AtomicU16,
+    /// Its body is streamed from the replica fetching it, not from upstream: its clients'
+    /// requests were collapsed into that replica's fetch.
+    pub(crate) relayed: AtomicBool,
     /// The fetch's task, so a shutdown past its grace period can stop it.
     pub(crate) task: OnceLock<tokio::task::AbortHandle>,
 }
@@ -106,8 +113,20 @@ impl Flight {
             state: watch::Sender::new(State::Pending),
             upstream: OnceLock::new(),
             stale_fetched_at: OnceLock::new(),
+            answered: AtomicU16::new(0),
+            relayed: AtomicBool::new(false),
             task: OnceLock::new(),
         })
+    }
+
+    /// Records that the next hop answered with `status`; the last answer is the one served.
+    pub(crate) fn answer(&self, status: StatusCode) {
+        self.answered.store(status.as_u16(), Ordering::Relaxed);
+    }
+
+    /// The status of the last answer the next hop gave, if it gave one.
+    pub(crate) fn answered(&self) -> Option<StatusCode> {
+        StatusCode::from_u16(self.answered.load(Ordering::Relaxed)).ok()
     }
 
     /// Settles the fetch.

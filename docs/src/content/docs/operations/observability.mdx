@@ -105,6 +105,12 @@ call; for a 10 KiB hit that was about a tenth of the user-space instructions. So
 - A test records the same requests from several threads both ways, through these and through the
   synchronous instruments as they were, and compares every line of the families in `/metrics`.
 
+Each answer a cache decides also tells its client what the cache did, in a `Cache-Status`
+field (RFC 9211): `cachedaddy; hit`, or why it went upstream and what upstream answered, such as
+`cachedaddy; fwd=uri-miss; fwd-status=200; stored`. `curl -I` shows it, so a test can check that
+a second pull was served from the cache without reading counters other traffic also moves. Every
+value: [*Response headers*](/reference/response-headers).
+
 The access line (target `cachedaddy::access`) has `method`, `host`, `path` (without the query,
 which may hold tokens), `status`, `bytes` sent, `complete` (false when the body failed or the
 client left; a body that sent its whole `Content-Length` is complete, though hyper's HTTP/1 path
