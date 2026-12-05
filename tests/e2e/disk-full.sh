@@ -5,7 +5,9 @@
 #          127.0.0.1, serving files written for the purpose on the ordinary disk). What the cache
 #          keeps (blobs and redb metadata) is on one ext4 image of E2E_DISKFULL_SIZE, loop-mounted,
 #          small enough to fill; the spool too with E2E_DISKFULL_SPOOL=image (by default it is on
-#          the ordinary disk, so misses while full stream from it: a full spool aborts them). The
+#          the ordinary disk, so misses while full stream from it: a full spool aborts them); with
+#          E2E_DISKFULL_BLOBS=disk the blobs are on the ordinary disk, leaving the metadata alone
+#          on the image (its writes are then the ones the full disk refuses). The
 #          evictor's free-space round is off (free_space_low = "0%"): the test is what happens when
 #          the disk fills anyway.
 #   run    stores E2E_DISKFULL_WARM files, then runs E2E_DISKFULL_WORKERS parallel fetchers for the
@@ -36,6 +38,7 @@ FILES=${E2E_DISKFULL_FILES:-4000}
 FILE_KIB=${E2E_DISKFULL_FILE_KIB:-16}
 MISS_RATE=${E2E_DISKFULL_MISS_RATE:-20}
 SPOOL=${E2E_DISKFULL_SPOOL:-disk}
+BLOBS=${E2E_DISKFULL_BLOBS:-image}
 WARM=${E2E_DISKFULL_WARM:-200}
 WORKERS=${E2E_DISKFULL_WORKERS:-16}
 BEFORE=${E2E_DISKFULL_BEFORE:-10}
@@ -48,9 +51,9 @@ for step in "$@"; do
   echo "== $step" | tee -a "$out"
   case $step in
   setup)
-    on_server "$UNIT" "$E2E_BINARY" "$PORT" "$ADMIN" "$UPSTREAM" "$SIZE" "$HOST" "$FILES" "$FILE_KIB" "$SPOOL" <<'EOF' | tee -a "$out"
+    on_server "$UNIT" "$E2E_BINARY" "$PORT" "$ADMIN" "$UPSTREAM" "$SIZE" "$HOST" "$FILES" "$FILE_KIB" "$SPOOL" "$BLOBS" <<'EOF' | tee -a "$out"
 set -eu
-unit=$1 binary=$2 port=$3 admin=$4 upstream=$5 size=$6 host=$7 files=$8 kib=$9 spool=${10}
+unit=$1 binary=$2 port=$3 admin=$4 upstream=$5 size=$6 host=$7 files=$8 kib=$9 spool=${10} blobs=${11}
 me=$(id -un)
 for p in "$port" "${admin##*:}" "${upstream##*:}"; do
   if ss -ltn | grep -q ":$p "; then echo "port $p is taken" >&2; exit 1; fi
@@ -91,7 +94,7 @@ class = "immutable"
 
 [blob]
 type = "fs"
-path = "$lib/disk/blobs"
+path = "$lib/$( [ "$blobs" = image ] && echo disk/blobs || echo blobs )"
 
 [metadata]
 type = "redb"

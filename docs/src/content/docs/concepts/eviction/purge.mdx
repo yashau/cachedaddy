@@ -44,7 +44,8 @@ after each, and holds at most one prefix's listing (about 1/256 of the store) in
 fetch's commit: for a streamed body its clients already have the verified bytes, unless the
 spool itself was full, when every waiter's body is aborted; a rewritten document answers 503. It
 is logged, counted in `cachedaddy.disk_full` (`stage` `spool` or `blob`), and wakes the evictor
-(a metadata write refused for space counts too, `stage` `metadata`: see below).
+(a metadata write refused for space is counted too, `stage` `metadata`, without waking it: see
+below).
 Its sweep (on the replica holding the sweep's lease) first deletes every orphan past
 `orphan_grace_min`, oldest first ([*Short of room*](/concepts/eviction/overview)); then, at most once an interval, it evicts the
 least recently used blobs down to a low-water share of what entries refer to (reason
@@ -66,8 +67,9 @@ room for before redb sees it, and opens the file again by itself if a write fail
 - *Refused, in service.* When the disk has no room to top the slack up, a write that records
   something new (an entry, stats, state) runs while half the slack is left, and after that is
   refused at once with "no space left on device", changing nothing. The fetch it belonged to is
-  served, not stored, and counted in `cachedaddy.disk_full` (`stage` `metadata`), which wakes the
-  evictor as the other stages do. Writes that free space or keep eviction's order (touches,
+  served, not stored, and counted in `cachedaddy.disk_full` (`stage` `metadata`). That does not
+  wake the evictor: the store may have a disk of its own, which evicting blobs would not free;
+  where it shares the blobs' disk, their writes fail too and wake it. Writes that free space or keep eviction's order (touches,
   evictions, forgetting orphans, pruning stats) still commit, into what is left of the slack, so
   eviction can free the disk; lookups and hits go on, and `/readyz` stays ready: the store serves
   everything it holds. It is logged at ERROR when it starts (at most once a minute while it

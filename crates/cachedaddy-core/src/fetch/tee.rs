@@ -340,7 +340,7 @@ impl Inner {
         if let Err(error) = self.metadata.put_entry(at.clone(), entry.clone()).await {
             if room::disk_full(&error) {
                 // The metadata store's disk: it refused the write cleanly and stays in service.
-                self.disk_full(route, "metadata", &error);
+                self.metadata_full(route, &error);
             } else {
                 error!(cache = %route.name, key = %at.key, %error, "cannot record the entry");
             }
