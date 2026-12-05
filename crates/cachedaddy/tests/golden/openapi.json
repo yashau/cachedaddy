@@ -311,6 +311,154 @@
         ]
       }
     },
+    "/arch/archlinux/{repository}/{package}": {
+      "get": {
+        "operationId": "arch-1-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "repository",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "package",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A package (`.pkg.tar.zst`) or its `.sig`, kept once fetched",
+        "tags": [
+          "arch"
+        ]
+      },
+      "head": {
+        "operationId": "arch-1-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "repository",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "package",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A package (`.pkg.tar.zst`) or its `.sig`, kept once fetched",
+        "tags": [
+          "arch"
+        ]
+      }
+    },
+    "/arch/archlinux/{repository}/{repo}.db": {
+      "get": {
+        "operationId": "arch-0-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "repository",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "repo",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A repository's sync database (also `.files`, and either's `.sig`); `{repository}` is `<repo>/os/<arch>` on an Arch Linux mirror",
+        "tags": [
+          "arch"
+        ]
+      },
+      "head": {
+        "operationId": "arch-0-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "repository",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "repo",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A repository's sync database (also `.files`, and either's `.sig`); `{repository}` is `<repo>/os/<arch>` on an Arch Linux mirror",
+        "tags": [
+          "arch"
+        ]
+      }
+    },
     "/conda/{channel}/channeldata.json": {
       "get": {
         "operationId": "conda-3-get",
@@ -5270,6 +5418,14 @@
         "url": "https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/conda.mdx"
       },
       "name": "anaconda"
+    },
+    {
+      "description": "The Arch Linux pacman repository mirror cache at `https://cache.example.org/arch/`. No credentials needed.",
+      "externalDocs": {
+        "description": "Arch Linux pacman repository mirror: layout, freshness and every client's settings",
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/arch.mdx"
+      },
+      "name": "arch"
     },
     {
       "description": "The conda channels cache at `https://cache.example.org/conda/`. No credentials needed.",

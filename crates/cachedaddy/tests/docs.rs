@@ -10,6 +10,7 @@
     feature = "proto-actions",
     feature = "proto-apk",
     feature = "proto-apt",
+    feature = "proto-arch",
     feature = "proto-composer",
     feature = "proto-conda",
     feature = "proto-crates",
@@ -148,6 +149,16 @@ name = "rubygems"
 type = "rubygems"
 hosts = ["cache.example.org"]
 path_prefix = "/rubygems"
+
+[[cache]]
+name = "arch"
+type = "arch"
+hosts = ["cache.example.org"]
+path_prefix = "/arch"
+
+[[cache.repository]]
+path = "/archlinux"
+upstream = "https://geo.mirror.pkgbuild.com"
 
 [[cache]]
 name = "swift"

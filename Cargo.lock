@@ -391,6 +391,7 @@ dependencies = [
  "cachedaddy-proto-actions",
  "cachedaddy-proto-apk",
  "cachedaddy-proto-apt",
+ "cachedaddy-proto-arch",
  "cachedaddy-proto-composer",
  "cachedaddy-proto-conda",
  "cachedaddy-proto-crates",
@@ -785,6 +786,7 @@ dependencies = [
  "cachedaddy-jwt",
  "cachedaddy-proto-actions",
  "cachedaddy-proto-apt",
+ "cachedaddy-proto-arch",
  "cachedaddy-proto-composer",
  "cachedaddy-proto-conda",
  "cachedaddy-proto-crates",
@@ -899,6 +901,19 @@ dependencies = [
  "cachedaddy-mirror",
  "http",
  "serde",
+ "toml",
+]
+
+[[package]]
+name = "cachedaddy-proto-arch"
+version = "0.0.0-dev"
+dependencies = [
+ "cachedaddy-api",
+ "cachedaddy-mirror",
+ "flate2",
+ "ruzstd",
+ "serde",
+ "sha2",
  "toml",
 ]
 
