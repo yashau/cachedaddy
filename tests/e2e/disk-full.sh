@@ -127,7 +127,8 @@ for pass in stored hits; do
   echo
 done
 # The load: workers fetch stored files, and a file never fetched (each cold file once) whenever
-# one is due at `rate` a second; one line per answer: seconds since the start, kind, status.
+# one is due at `rate` a second (each worker at most every other request); one line per answer:
+# seconds since the start, kind, status.
 cat >"$work/load.py" <<'PY'
 import http.client, random, sys, threading, time
 port, host, warm, files, workers, seconds, rate, out = sys.argv[1:9]
@@ -142,10 +143,12 @@ due = [start]
 def worker(n):
     rng = random.Random(n)
     conn = None
+    kind = "miss"
     while time.monotonic() - start < seconds:
-        kind, i = "hit", rng.randint(1, warm)
+        # A miss at most every other request, so hits go on however many misses are due.
+        last, kind, i = kind, "hit", rng.randint(1, warm)
         with lock:
-            if cold and time.monotonic() >= due[0]:
+            if last == "hit" and cold and time.monotonic() >= due[0]:
                 due[0] += 1 / rate
                 kind, i = "miss", cold.pop()
         status = 0

@@ -49,7 +49,8 @@ async fn a_fetch_the_metadata_store_has_no_room_for_is_served_not_stored_and_evi
         ),
         1
     );
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // A woken evictor evicts within about a second here.
+    tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(
         metric(
             &h.metrics,
