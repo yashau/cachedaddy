@@ -158,9 +158,15 @@ sidebar:
   toolchain and the runner image's own stable moves with each image. Miri has no schedule: its
   nightly is date-pinned in `mise.toml`, so an unchanged main has nothing new to find, and a new
   nightly arrives only through a pin change, which runs Miri in its pull request. `miri.yml` runs
-  every shard by hand on any branch (`gh workflow run miri.yml --ref <branch>`). No workflow
-  runs on a schedule, so a failure always shows on the pull request or push that caused it, or to
-  whoever started a run by hand. On a push to main `housekeeping.yml` (not part of the gate, and
+  every shard by hand on any branch (`gh workflow run miri.yml --ref <branch>`). No gate
+  workflow runs on a schedule, so a failure always shows on the pull request or push that caused
+  it, or to whoever started a run by hand. **Code scanning** (`codeql.yml`, CodeQL's advanced
+  setup, apart from the gate and not required by `ci`) analyses the Rust code, the Python helpers
+  in `tests/` and the workflows without a build, on every pull request and push to main and once
+  a week, the one schedule kept: CodeQL's queries change with its action, so an unchanged main can
+  gain alerts. Test-only code (integration tests, test modules in files of their own, the fuzz
+  targets) is left out by `.github/codeql/codeql-config.yml`; an alert in a test module inside a
+  source file is dismissed as used in tests. Alerts are under the repository's Security tab. On a push to main `housekeeping.yml` (not part of the gate, and
   the only workflow holding `actions: write`) deletes superseded caches. **Releases** (`release.yml`, `RELEASING.md`): a CalVer tag `vYYYY.M.N` pushed by the
   owner is checked (`scripts/release-version.sh`), the gate runs on it (ci.yml, called), the
   binaries for x86_64 and aarch64 Linux and the image are built with the version stamped from the

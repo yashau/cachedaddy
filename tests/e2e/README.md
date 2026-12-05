@@ -31,6 +31,11 @@ hosts need passwordless sudo, curl, jq, bc and nftables; the server also openssl
 sysstat (`pidstat`) and iperf3; the client sysstat (`mpstat`), iperf3, mise and node (for `npx`).
 On Ubuntu: `apt-get install -y curl jq bc nftables sysstat iperf3 openssl python3`.
 
+The Python helper servers some scripts start (`auth-logger.py`, `ipv6-origin.py`) have unit
+tests of their own, in process on loopback with nothing else needed:
+`python3 -B tests/e2e/helpers_test.py`. They are not in the gate (it has no Python); run them
+after changing a helper.
+
 ## Configuration
 
 Everything is an environment variable; the defaults are placeholders.

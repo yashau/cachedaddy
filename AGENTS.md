@@ -23,6 +23,11 @@ Code comments cite the docs by section name: `(the docs, *Compression*)`.
   with build caching on (main saves, pull requests read), superseded runs on a pull request
   cancelled, and one aggregate job named `ci` as the required check (below). Releases are
   `release.yml`, from a CalVer tag only the owner pushes ([RELEASING.md](RELEASING.md)).
+- **Code scanning** is CodeQL's advanced setup, `codeql.yml` (Rust, the Python helpers in
+  `tests/`, the workflows; no build), on pull requests, pushes to main and once a week, with
+  test-only code left out by `.github/codeql/codeql-config.yml`. It is not a gate task and `ci`
+  does not require it: alerts are triaged in code scanning (a test-only one is dismissed as used
+  in tests), and default setup stays off.
 - Scratch files stay out of the repository and out of a RAM-backed `/tmp`. Never `rm -rf`;
   delete by exact path.
 
@@ -84,8 +89,8 @@ all four). A new protocol crate joins the lighter protocol shard. There is no sc
 run: the nightly is date-pinned, so an unchanged main has nothing new to find, and a new nightly
 arrives only through a pin change, which runs Miri in its pull request. `.github/workflows/miri.yml`
 runs every shard by hand on any branch: `gh workflow run miri.yml --ref <branch>`, or run it
-locally. No workflow runs on a schedule, so a failure shows on the pull request or push that
-caused it. Miri covers the `--lib`
+locally. No gate workflow runs on a schedule (CodeQL's weekly scan is the one schedule), so a
+failure shows on the pull request or push that caused it. Miri covers the `--lib`
 tests of `cachedaddy-api` and of the protocol crates the task lists (a new protocol crate is
 added there), plus an allow-list of pure modules of `cachedaddy-core` and of the binary's
 configuration tests; Miri cannot run sockets, files, C libraries or the clock. A test that

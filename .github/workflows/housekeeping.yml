@@ -2,8 +2,9 @@ name: Housekeeping
 
 # On every push to main, beside CI and not part of the gate: deletes superseded caches. A workflow
 # of its own so that no gate job holds `actions: write` and ci.yml can be called (by release.yml)
-# without granting it. Nothing is installed; the step warns rather than fails. No workflow runs on
-# a schedule: Miri and fuzzing run in ci.yml on the changes that reach them, and by hand.
+# without granting it. Nothing is installed; the step warns rather than fails. No gate workflow runs
+# on a schedule (CodeQL's weekly scan, codeql.yml, is the one schedule): Miri and fuzzing run in
+# ci.yml on the changes that reach them, and by hand.
 on:
   push:
     branches: [main]
