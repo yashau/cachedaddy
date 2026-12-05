@@ -53,7 +53,7 @@ BASE="http://$HOST:$PORT"
 DIR=${E2E_GIT_CLIENT_DIR:-e2e-git} # on the client, under its home
 # The client's own git server, as the server reaches it.
 CLIENT_ADDR=${E2E_CLIENT_ADDR:-${E2E_CLIENT#*@}}
-ORIGIN_PORT=${E2E_GIT_ORIGIN_PORT:-18190}
+ORIGIN_PORT=${E2E_GIT_ORIGIN_PORT:-18271}
 ORIGIN_REFS_TTL=${E2E_GIT_ORIGIN_REFS_TTL:-5s}
 ORIGIN_PACK_TTL=${E2E_GIT_ORIGIN_PACK_TTL:-20s}
 # Small, medium and large GitHub repositories (git/git is about 320 MB).

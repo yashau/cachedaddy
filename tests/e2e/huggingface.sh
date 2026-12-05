@@ -54,7 +54,7 @@ METADATA_TTL=${E2E_HF_METADATA_TTL:-10m}
 PARALLEL=${E2E_HF_PARALLEL:-16}
 # The latency step: a local static upstream on the server, the size of its large files, and the
 # small-request probe's rate (requests a second) and length (seconds per phase).
-LOCAL_PORT=${E2E_HF_LOCAL_PORT:-18156}
+LOCAL_PORT=${E2E_HF_LOCAL_PORT:-18267}
 BIG=${E2E_HF_BIG:-3G}
 PROBE_RATE=${E2E_HF_PROBE_RATE:-50}
 PROBE_SECONDS=${E2E_HF_PROBE_SECONDS:-12}

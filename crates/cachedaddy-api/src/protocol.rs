@@ -177,6 +177,15 @@ pub trait Protocol: Send + Sync + Debug {
         None
     }
 
+    /// Whether an upstream's 404 or 410 to `upstream` moves on to the plan's next upstream, as a
+    /// 5xx does, rather than standing: a CRAN source package superseded since the index that
+    /// names it was fetched has moved to the repository's archive, which the plan names next.
+    /// The last upstream's answer stands. The default, `false`, lets a 404 stand.
+    fn missing_tries_next(&self, upstream: &UpstreamRequest) -> bool {
+        let _ = upstream;
+        false
+    }
+
     /// Whether the cache's configured upstream fields (`fetch.headers`, its credentials) go
     /// with `upstream`, to that upstream's own origin. A protocol whose plans reach two services
     /// with one cache may keep a token to the one it belongs to: a GitHub release cache sends its
@@ -199,8 +208,13 @@ pub trait Protocol: Send + Sync + Debug {
     /// for it, or `None` to give up, which fails the fetch. The core sends it with the same
     /// hygiene as any upstream request, reads at most 64 KiB of its answer, passes that to
     /// [`Protocol::token`] and retries the original request once with `Authorization: Bearer
-    /// <token>`. A token is reused for the same challenge, and for requests of the same
-    /// [`Protocol::token_scope`], until shortly before it expires. The default gives up.
+    /// <token>`. A token is reused for the same token request, and for requests of the same
+    /// [`Protocol::token_scope`], until shortly before it expires; requests needing one token at
+    /// once share its fetch. For a request with a scope and no token held for it, the core also
+    /// asks for a token before sending it, handing this the challenge the upstream's origin last
+    /// sent less its `scope` (and `error`): a protocol that names the scope from `upstream`
+    /// when the challenge names none saves that request the `401` round trip. The default gives
+    /// up.
     fn token_request(
         &self,
         upstream: &UpstreamRequest,
