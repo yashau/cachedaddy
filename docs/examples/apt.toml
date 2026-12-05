@@ -17,7 +17,10 @@ tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
 
 # Every repository under its own path: `deb http://apt.cache.example.org/ubuntu noble main`.
 # InRelease, Release and the index files by name are fresh for 2 minutes; by-hash index files
-# and pool files are kept until evicted, by-hash ones verified against their SHA-256.
+# and pool files are kept until evicted, by-hash ones verified against their SHA-256. The
+# signing keys a repository publishes at its root (`extra_files`, by default `*.asc`, `*.gpg`,
+# `*.key` and `gpg`) are served too, fresh for an hour (`key_ttl`), so an image build can
+# `curl http://apt.cache.example.org/postgresql/ACCC4CF8.asc` before its first `apt update`.
 #
 # The upstream hosts are names of the cache too, so apt can also use it as a proxy
 # (`Acquire::http::Proxy "http://apt.cache.example.org/";`), for these repositories only: a
