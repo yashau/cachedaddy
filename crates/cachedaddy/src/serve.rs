@@ -93,7 +93,8 @@ pub fn routes(
         .collect();
     Ok(RouteTable::new(routes)?
         .with_docs(config.docs)
-        .with_secure(secure))
+        .with_secure(secure)
+        .with_cache_status(config.cache_status))
 }
 
 /// The configured addresses of the listeners a cache's `listeners` names, which is how the core

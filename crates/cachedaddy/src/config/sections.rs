@@ -36,6 +36,7 @@ pub(super) fn sections(mut table: Table, registry: &Registry, p: &mut Problems) 
             );
         }
     }
+    let mut cache_status = true;
     let mut log = Log::default();
     let mut limits = Limits::default();
     let mut admin = Admin::default();
@@ -73,6 +74,9 @@ pub(super) fn sections(mut table: Table, registry: &Registry, p: &mut Problems) 
         }
         let reads = p.1.len();
         match key.as_str() {
+            "cache_status" => {
+                cache_status = p.parse(value, "cache_status").unwrap_or(true);
+            }
             "log" => log = p.parse(value, "log").unwrap_or_default(),
             "limits" => limits = p.parse(value, "limits").unwrap_or_default(),
             "admin" => admin = p.parse(value, "admin").unwrap_or_default(),
@@ -232,6 +236,7 @@ pub(super) fn sections(mut table: Table, registry: &Registry, p: &mut Problems) 
         .unzip();
     Some(Loaded {
         config: Config {
+            cache_status,
             log,
             limits,
             admin,

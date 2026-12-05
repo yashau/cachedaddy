@@ -644,12 +644,22 @@ async fn a_replica_streams_another_replicas_fetch_in_flight() {
     .await;
     let blob = Arc::clone(&a.instances.blob);
     let path = "/files/gated.bin";
-    let mut on_a = a.send(path).await.into_body();
+    let on_a = a.send(path).await;
+    assert_eq!(
+        on_a.headers()["cache-status"],
+        "cachedaddy; fwd=uri-miss; fwd-status=200; stored"
+    );
+    let mut on_a = on_a.into_body();
     let mut got_a = first_chunk(&mut on_a).await;
     let on_b = tokio::time::timeout(Duration::from_secs(10), b.send(path))
         .await
         .expect("B answers while A's upstream is held");
     assert_eq!(on_b.status(), 200);
+    // Collapsed into A's fetch: A answered B's request for it.
+    assert_eq!(
+        on_b.headers()["cache-status"],
+        "cachedaddy; fwd=uri-miss; fwd-status=200; stored; collapsed"
+    );
     let mut on_b = on_b.into_body();
     let mut got_b = tokio::time::timeout(Duration::from_secs(10), first_chunk(&mut on_b))
         .await

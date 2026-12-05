@@ -29,9 +29,9 @@ use super::{Counted, Held, Inner, Job, Lookup, aged, attributes};
 use super::{header_map, heavy, held_response};
 use super::{missing, none_match, plain, range};
 use super::{remembered, stale_allowed, stored_headers, streamed_not_modified};
-use super::{with_outcome, with_served};
+use super::{with_forward, with_outcome, with_served};
 use crate::body::Body;
-use crate::handler::Response;
+use crate::handler::{Forward, Fwd, Response};
 use crate::hashing::HashedKey;
 use crate::metrics::Count;
 use crate::pins::Pin;
@@ -115,10 +115,10 @@ impl Inner {
         plan: &Plan,
         uncached: Option<super::uncached::Checks>,
     ) -> Response {
-        let result = if uncached.is_some() {
-            "uncached"
+        let (result, reason) = if uncached.is_some() {
+            ("uncached", Fwd::UriMiss)
         } else {
-            "pass"
+            ("pass", Fwd::Bypass)
         };
         // Client credentials never go upstream (R22), but for a protocol that must forward them
         // to its own upstream (the Actions cache's artifact calls), and then only to its origin;
@@ -211,7 +211,10 @@ impl Inner {
         let mut response = Response::new(body);
         *response.status_mut() = status;
         *response.headers_mut() = headers;
-        with_outcome(response, result, upstream)
+        with_forward(
+            with_outcome(response, result, upstream),
+            Forward::unstored(reason, status),
+        )
     }
 
     /// The index's value for `key`, falling through to the metadata store. An entry read from
@@ -612,6 +615,8 @@ impl Inner {
         let result = |own: &'static str| if leader { own } else { "coalesced" };
         let replaced = flight.stale_fetched_at.get().copied();
         let served = |response, fetched_at| with_served(response, key, fetched_at, replaced);
+        // How it went upstream, for its `Cache-Status`.
+        let forward = forwarded(flight, leader);
         let response = match progress {
             State::Pending => plain(StatusCode::BAD_GATEWAY, "bad gateway: the fetch stopped"),
             State::Streaming(streaming) => {
@@ -631,10 +636,8 @@ impl Inner {
                     let response = self.uncached(route, request, plan).await;
                     return Ok(served(response, None));
                 };
-                return Ok(served(
-                    with_outcome(response, result("miss"), upstream),
-                    None,
-                ));
+                let response = with_outcome(response, result("miss"), upstream);
+                return Ok(served(with_forward(response, forward.stored()), None));
             }
             State::Settled(Settled::Entry { entry, result: own }) => {
                 let (pin, _) = self.pins.pin(Some(key), Some(entry.digest)).await;
@@ -644,6 +647,9 @@ impl Inner {
                 {
                     Some(response) => {
                         let response = with_outcome(response, result(own), upstream);
+                        // Committed by another replica's fetch this one waited for.
+                        let forward = forward.stored().collapsed(own == "coalesced");
+                        let response = with_forward(response, forward);
                         return Ok(served(response, Some(entry.fetched_at)));
                     }
                     None => plain(
@@ -691,8 +697,13 @@ impl Inner {
             // A rewritten document with no room to store it: served from memory.
             State::Settled(Settled::Document(document)) => document.response(route, request, plan),
         };
+        // Upstream's answer, worded by the cache, or the cache's own when upstream gave none.
+        let response = with_outcome(response, result("miss"), upstream);
         Ok(served(
-            with_outcome(response, result("miss"), upstream),
+            match forward.status {
+                Some(_) => with_forward(response, forward),
+                None => response,
+            },
             None,
         ))
     }
@@ -910,5 +921,22 @@ impl Inner {
                 Err(error) => Err(error),
             },
         }
+    }
+}
+
+/// How a request served from `flight` went upstream, for its `Cache-Status`: to renew a stale
+/// entry or for one not stored, with what upstream (or the replica fetching it) last answered;
+/// collapsed when the request joined the fetch, or the fetch streams another replica's. Not
+/// stored until a branch says it is.
+fn forwarded(flight: &Flight, leader: bool) -> Forward {
+    Forward {
+        reason: if flight.stale_fetched_at.get().is_some() {
+            Fwd::Stale
+        } else {
+            Fwd::UriMiss
+        },
+        status: flight.answered(),
+        stored: false,
+        collapsed: !leader || flight.relayed.load(std::sync::atomic::Ordering::Relaxed),
     }
 }

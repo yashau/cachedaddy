@@ -3,6 +3,7 @@
 //! request, when its response body ends.
 
 mod addr;
+mod cache_status;
 mod record;
 mod redirect;
 mod trace;
@@ -345,7 +346,11 @@ async fn serve(
         }
     }
     .await;
-    dress(route, rest, response)
+    let mut response = dress(route, rest, response);
+    if routes.cache_status() {
+        cache_status::mark(&mut response);
+    }
+    response
 }
 
 /// An error the core answered for `route`, its body in the protocol's own format when it has

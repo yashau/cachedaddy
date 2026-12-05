@@ -72,7 +72,7 @@ async fn a_referrers_list_is_cached_and_filtered_when_the_registry_did_not() {
 async fn a_registry_without_the_api_is_a_404_and_its_tag_schema_is_served() {
     let cache = Cache::start().await;
     let target = format!("/v2/legacy/app/referrers/{}", subject());
-    for _ in 0..3 {
+    for round in 0..3 {
         let missing = cache.get(&target).await;
         assert_eq!(
             missing.status,
@@ -83,6 +83,13 @@ async fn a_registry_without_the_api_is_a_404_and_its_tag_schema_is_served() {
         // The registry's own code, not `NAME_UNKNOWN`, which a client reads as a repository
         // that may not exist yet rather than a registry without the API.
         assert_eq!(missing.code(), "MANIFEST_UNKNOWN");
+        // The registry's 404 passed on, then remembered.
+        let expected = if round == 0 {
+            "cachedaddy; fwd=uri-miss; fwd-status=404"
+        } else {
+            "cachedaddy; hit"
+        };
+        assert_eq!(missing.header("cache-status"), expected);
     }
     assert_eq!(
         cache.upstream.count(&Method::GET, &target),

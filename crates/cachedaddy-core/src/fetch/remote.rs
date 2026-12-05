@@ -209,6 +209,11 @@ impl Inner {
             )
             .await?;
         let _ = flight.upstream.set(started.elapsed());
+        // The holder answered 200 with upstream's head: this fetch is collapsed into its.
+        flight.answer(StatusCode::OK);
+        flight
+            .relayed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let Some(_buffers) = self.memory.reserve(FETCH_BUFFER).await else {
             flight.settle(Settled::Status(
                 StatusCode::SERVICE_UNAVAILABLE,

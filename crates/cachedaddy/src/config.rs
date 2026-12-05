@@ -35,7 +35,8 @@ pub use restart::{RESTART_ONLY, restart_only_changes};
 use sections::sections;
 
 /// The top-level sections.
-const SECTIONS: [&str; 23] = [
+const SECTIONS: [&str; 24] = [
+    "cache_status",
     "log",
     "limits",
     "admin",
@@ -104,6 +105,9 @@ const HEADER_SIZES: std::ops::RangeInclusive<u64> = (1 << 10)..=(1 << 20);
 /// A validated configuration, as `check-config` prints it.
 #[derive(Debug, Serialize)]
 pub struct Config {
+    /// `cache_status`: whether a cache's answers carry the `Cache-Status` field (RFC 9211);
+    /// on unless set to `false`.
+    pub cache_status: bool,
     /// `[log]`.
     pub log: Log,
     /// `[limits]`.
