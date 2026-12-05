@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use cachedaddy_api::{
-    Algorithm, Bytes, Class, Document, Error, Headers, Method, Plan, Protocol, Request,
+    Algorithm, Bytes, Checksum, Class, Document, Error, Headers, Method, Plan, Protocol, Request,
 };
 
 use crate::{Conan, ConanConfig};
@@ -219,6 +219,90 @@ fn a_file_is_verified_against_the_digests_its_answer_names() {
     // A list is not checked by them.
     let list = plan(&format!("{RECIPE}/revisions/{RREV}/files"));
     assert_eq!(conan().answer_checksums(&list, &headers), Vec::new());
+}
+
+/// zlib 1.3.1's recipe manifest, as in `manifest`'s tests.
+const MANIFEST: &str = "1765284693\n\
+    conandata.yml: 7388d3b9c983326938e00bcdaadb8533\n\
+    conanfile.py: 373b2b3b570caa67d7fcce21b9d484c1\n\
+    export_source/patches/1.3.1/0001-fix-cmake.patch: 258ad7382f40ea5933cd48a5501f843d\n";
+
+#[test]
+fn a_file_the_manifest_lists_is_verified_against_its_md5_on_any_remote() {
+    let files = format!("{RECIPE}/revisions/{RREV}/files");
+    let path = format!("{files}/conanfile.py");
+    let file = plan(&path);
+    // MD5 is asked for only for such a file, beside the remote's own digests.
+    assert_eq!(
+        conan().checksum_algorithms(&file),
+        [Algorithm::Sha1, Algorithm::Sha256, Algorithm::Md5]
+    );
+    let documents = conan().checksum_documents(&request(Method::Get, &path, None), &file);
+    assert_eq!(documents.len(), 1);
+    assert_eq!(documents[0].path, format!("{files}/conanmanifest.txt"));
+    assert!(documents[0].fetch, "fetched through the cache, so checked");
+    // The manifest's MD5 of the file: what a remote without digest fields is checked by.
+    let read = |path: &str, body: &str| {
+        conan().document_checksums(
+            &request(Method::Get, path, None),
+            &documents[0],
+            Document {
+                headers: Headers::new(),
+                body: Bytes::from(body.to_owned()),
+            },
+        )
+    };
+    let named = read(&path, MANIFEST);
+    assert_eq!(named.len(), 1);
+    assert_eq!(named[0].algorithm, Algorithm::Md5);
+    assert_eq!(
+        named[0],
+        Checksum::md5_from_hex("373b2b3b570caa67d7fcce21b9d484c1").unwrap()
+    );
+    // A package's `conaninfo.txt`, the same way.
+    let info = format!("{RECIPE}/revisions/{RREV}/packages/{PACKAGE}/revisions/{PREV}/files");
+    let package = read(
+        &format!("{info}/conaninfo.txt"),
+        "1\nconaninfo.txt: d41d8cd98f00b204e9800998ecf8427e\n",
+    );
+    assert_eq!(package.len(), 1);
+    // A file the manifest does not list is not checked by it.
+    assert_eq!(
+        read(
+            &path,
+            "1\nconandata.yml: 7388d3b9c983326938e00bcdaadb8533\n"
+        ),
+        []
+    );
+    // Never the manifest itself, its archives (whose members it lists), its metadata or a list.
+    for name in [
+        "conanmanifest.txt",
+        "conan_export.tgz",
+        "conan_sources.tgz",
+        "metadata/logs/build.log",
+    ] {
+        let path = format!("{files}/{name}");
+        let other = plan(&path);
+        assert_eq!(
+            conan().checksum_documents(&request(Method::Get, &path, None), &other),
+            [],
+            "{name}"
+        );
+        assert_eq!(
+            conan().checksum_algorithms(&other),
+            Algorithm::STRONG,
+            "{name}"
+        );
+    }
+    let package = format!("{info}/conan_package.tzst");
+    assert_eq!(
+        conan().checksum_documents(&request(Method::Get, &package, None), &plan(&package)),
+        []
+    );
+    assert_eq!(
+        conan().checksum_documents(&request(Method::Get, &files, None), &plan(&files)),
+        []
+    );
 }
 
 #[test]

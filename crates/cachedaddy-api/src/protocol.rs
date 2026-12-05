@@ -6,8 +6,8 @@ use std::time::{Duration, SystemTime};
 use bytes::Bytes;
 
 use crate::{
-    Aged, CacheKey, Checksum, ClientBase, Description, Digest, Error, Headers, Method, Released,
-    Releases, Request, Result, Secret, Sourced, WriteAnswer, WriteCall, WriteOutcome,
+    Aged, Algorithm, CacheKey, Checksum, ClientBase, Description, Digest, Error, Headers, Method,
+    Released, Releases, Request, Result, Secret, Sourced, WriteAnswer, WriteCall, WriteOutcome,
 };
 
 /// One ecosystem (npm, OCI, apt, generic HTTP...): it maps a client request to a cache key, a
@@ -324,6 +324,18 @@ pub trait Protocol: Send + Sync + Debug {
     fn answer_checksums(&self, plan: &Plan, headers: &Headers) -> Vec<Checksum> {
         let _ = (plan, headers);
         Vec::new()
+    }
+
+    /// The algorithms the checksums of `plan`'s object may be in, whichever names them (the
+    /// request, the answer, a checksum document): a checksum in any other is dropped, and while
+    /// its checksum documents are still being read the body is hashed in each of these (beside
+    /// SHA-256, always), since their digests arrive only after it starts. The default is
+    /// [`Algorithm::STRONG`]. [`Algorithm::Md5`] is listed only where the ecosystem's own
+    /// documents name a file by nothing stronger (a Conan revision's manifest), and only for
+    /// the plans they verify: it is a check of integrity, not of authenticity.
+    fn checksum_algorithms(&self, plan: &Plan) -> &'static [Algorithm] {
+        let _ = plan;
+        &Algorithm::STRONG
     }
 
     /// Documents of the same cache that may name the digest of `plan`'s object, tried in order

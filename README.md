@@ -229,7 +229,7 @@ Expand a group for what is cached and the one client setting that points at it.
 | **CRAN** (R) | source packages (kept; one moved to `Archive/` since its index was read is fetched from there), binaries (1 day), `PACKAGES` indexes (5 min); CRAN, Bioconductor | `options(repos = c(CRAN = "https://cache.example.org/cran"))` in `Rprofile.site` |
 | **CPAN** (Perl) | distributions (kept, sha256-verified against their author's `CHECKSUMS`), `02packages.details.txt.gz` and the other indexes, `CHECKSUMS` (5 min); CPAN or a private tree in its layout | `cpanm --from https://cache.example.org/cpan`, or `cpm install --resolver 02packages,https://cache.example.org/cpan` |
 | **Julia** | registry, package and artifact tarballs by git tree hash (kept), `/registries` (1 min); pkg.julialang.org's regional and storage redirects followed; the `julia` preset | `JULIA_PKG_SERVER=https://cache.example.org/julia` |
-| **Conan** (C, C++) | recipe and package files by revision (kept, verified against the remote's `X-Checksum-Sha256`, each manifest against its revision), revision lists, `latest` and searches (5 min), file lists (24 h); ConanCenter or any Conan 2 remote | `conan remote update conancenter --url https://cache.example.org/conan` |
+| **Conan** (C, C++) | recipe and package files by revision (kept, verified against the remote's `X-Checksum-Sha256`, each manifest against its revision, and `conanfile.py` and `conaninfo.txt` against the manifest's MD5 on any remote), revision lists, `latest` and searches (5 min), file lists (24 h); ConanCenter or any Conan 2 remote | `conan remote update conancenter --url https://cache.example.org/conan` |
 
 </details>
 

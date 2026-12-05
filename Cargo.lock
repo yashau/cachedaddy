@@ -637,6 +637,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "listenfd",
+ "md-5",
  "opentelemetry",
  "opentelemetry-prometheus",
  "opentelemetry_sdk",

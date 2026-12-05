@@ -66,7 +66,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use self::answers::{held_response, missing, plain, remembered, with_outcome, with_served};
 use self::cache_control::set_cache_control;
@@ -514,7 +514,8 @@ fn attributes(route: &Route) -> [KeyValue; 2] {
 
 /// Every digest a fetched body must match: the plan's SHA-256, the job's (from the request and
 /// a checksum document), and those the protocol reads from the answer's fields
-/// ([`cachedaddy_api::Protocol::answer_checksums`]).
+/// ([`cachedaddy_api::Protocol::answer_checksums`]), each but the plan's only in an algorithm
+/// the protocol lists for the plan ([`checksum_allowed`]).
 fn expected_checksums(job: &Job, answer: &HeaderMap) -> Vec<Checksum> {
     let mut fields = Headers::new();
     for (name, value) in answer {
@@ -534,11 +535,36 @@ fn expected_checksums(job: &Job, answer: &HeaderMap) -> Vec<Checksum> {
         .cloned()
         .chain(job.route.protocol.answer_checksums(&job.plan, &fields))
     {
-        if !all.contains(&checksum) {
+        if checksum_allowed(job, &checksum) && !all.contains(&checksum) {
             all.push(checksum);
         }
     }
     all
+}
+
+/// Whether `checksum` is in an algorithm the protocol lists for the job's plan
+/// ([`cachedaddy_api::Protocol::checksum_algorithms`]): MD5 only where it asks for it. One that
+/// is not is dropped, logged.
+fn checksum_allowed(job: &Job, checksum: &Checksum) -> bool {
+    let listed = job
+        .route
+        .protocol
+        .checksum_algorithms(&job.plan)
+        .contains(&checksum.algorithm);
+    if !listed {
+        debug!(cache = %job.route.name, key = %job.key.key, ?checksum, "a checksum in an algorithm the protocol does not list for this object; not checked");
+    }
+    listed
+}
+
+/// The algorithms a body is hashed in while its checksum documents are still being read
+/// (`every`), beside the expected digests' own: those the protocol lists for the plan.
+fn every_algorithm(job: &Job, every: bool) -> &'static [Algorithm] {
+    if every {
+        job.route.protocol.checksum_algorithms(&job.plan)
+    } else {
+        &[]
+    }
 }
 
 /// The checksum documents' being read for a fetch: their digests, or why the fetch fails (a
@@ -559,7 +585,7 @@ async fn with_later(
         Ok(Err(why)) => return Err(why),
         Ok(Ok(more)) => {
             for checksum in more {
-                if !expected.contains(&checksum) {
+                if checksum_allowed(job, &checksum) && !expected.contains(&checksum) {
                     expected.push(checksum);
                 }
             }
@@ -572,21 +598,27 @@ async fn with_later(
 }
 
 /// The body's hashes in every algorithm some expected checksum is in, as it streams: SHA-256
-/// always (the content address), SHA-1 and SHA-512 only when asked for, or while expected
-/// checksums may still arrive.
+/// always (the content address), SHA-1, SHA-512 and MD5 only when asked for, or while expected
+/// checksums may still arrive in them.
 struct Hashes {
     sha256: Sha256,
     sha1: Option<sha1::Sha1>,
     sha512: Option<sha2::Sha512>,
+    md5: Option<md5::Md5>,
 }
 
 impl Hashes {
-    fn new(expected: &[Checksum], every: bool) -> Self {
-        let wants = |algorithm| every || expected.iter().any(|c| c.algorithm == algorithm);
+    /// Hashes for `expected`, and for every algorithm in `every` (the protocol's, while its
+    /// checksum documents are still being read: [`every_algorithm`]).
+    fn new(expected: &[Checksum], every: &[Algorithm]) -> Self {
+        let wants = |algorithm| {
+            every.contains(&algorithm) || expected.iter().any(|c| c.algorithm == algorithm)
+        };
         Self {
             sha256: Sha256::new(),
             sha1: wants(Algorithm::Sha1).then(sha1::Sha1::new),
             sha512: wants(Algorithm::Sha512).then(sha2::Sha512::new),
+            md5: wants(Algorithm::Md5).then(md5::Md5::new),
         }
     }
 
@@ -598,6 +630,9 @@ impl Hashes {
         if let Some(sha512) = &mut self.sha512 {
             sha512.update(chunk);
         }
+        if let Some(md5) = &mut self.md5 {
+            md5.update(chunk);
+        }
     }
 
     /// The content address, and the first expected checksum the body does not match.
@@ -605,11 +640,13 @@ impl Hashes {
         let digest = Digest::from_bytes(self.sha256.finalize().into());
         let sha1 = self.sha1.map(|h| h.finalize().to_vec());
         let sha512 = self.sha512.map(|h| h.finalize().to_vec());
+        let md5 = self.md5.map(|h| h.finalize().to_vec());
         let wrong = expected.iter().find(|checksum| {
             let actual = match checksum.algorithm {
                 Algorithm::Sha256 => Some(digest.as_bytes().to_vec()),
                 Algorithm::Sha1 => sha1.clone(),
                 Algorithm::Sha512 => sha512.clone(),
+                Algorithm::Md5 => md5.clone(),
             };
             actual.as_deref() != Some(checksum.value.as_slice())
         });

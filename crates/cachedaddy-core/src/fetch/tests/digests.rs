@@ -371,3 +371,42 @@ async fn a_checksum_document_only_read_when_stored_never_goes_upstream() {
     assert_eq!(h.metric("cachedaddy_verification_failures_total"), 1);
     h.stop().await;
 }
+
+#[tokio::test]
+async fn an_md5_is_checked_only_where_the_protocol_asks_for_it() {
+    let h = Harness::new().await;
+    // `m5` lists MD5: the MD5 its checksum document names verifies the body, with no digest in
+    // the answer's fields.
+    for _ in 0..2 {
+        assert_eq!(h.get("/m5/checked").await.text(), "checked body");
+    }
+    assert_eq!(
+        h.upstream.count("/checked"),
+        1,
+        "stored: the second is a hit"
+    );
+    assert_eq!(h.upstream.count("/checked.md5"), 1);
+    let wrong = h.get("/m5/wrongsum").await;
+    assert_eq!(wrong.status, 200);
+    assert!(wrong.body.is_err(), "a mismatch is an aborted stream");
+    assert!(
+        h.metadata
+            .get_entry(Harness::key("/m5/wrongsum"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(h.metric("cachedaddy_verification_failures_total"), 1);
+    // `c` does not: a (wrong) MD5 its checksum document names is not checked.
+    assert_eq!(h.get("/c/md5only").await.text(), "md5 only body");
+    assert_eq!(h.upstream.count("/md5only.sha256"), 1);
+    assert!(
+        h.metadata
+            .get_entry(Harness::key("/c/md5only"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(h.metric("cachedaddy_verification_failures_total"), 1);
+    h.stop().await;
+}

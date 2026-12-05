@@ -348,7 +348,7 @@ impl Inner {
             spool.clone(),
             follow,
             size,
-            Hashes::new(expected, all),
+            Hashes::new(expected, super::every_algorithm(job, all)),
         )));
         let object = Object {
             job,
