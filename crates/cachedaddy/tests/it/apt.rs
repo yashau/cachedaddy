@@ -7,7 +7,7 @@
 use std::convert::Infallible;
 use std::ffi::OsString;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -41,6 +41,8 @@ const HOUR: Duration = Duration::from_secs(3600);
 struct FakeRepository {
     /// The published release, from 1.
     version: AtomicUsize,
+    /// While set, every answer is a 502.
+    down: AtomicBool,
     seen: Mutex<Vec<(String, HeaderMap)>>,
 }
 
@@ -96,6 +98,13 @@ fn listed(release: &[u8]) -> String {
 
 const DEB: &[u8] = b"!<arch>\ndebian-binary   a fake package";
 
+/// The signing key the repository publishes beside its archive, re-signed with each release.
+fn signing_key(version: usize) -> String {
+    format!(
+        "-----BEGIN PGP PUBLIC KEY BLOCK-----\nkey, signatures of release {version}\n-----END PGP PUBLIC KEY BLOCK-----\n"
+    )
+}
+
 fn reply(
     status: u16,
     headers: &[(&str, &str)],
@@ -122,6 +131,9 @@ fn answer(
         .lock()
         .unwrap()
         .push((target.clone(), request.headers().clone()));
+    if state.down.load(Ordering::SeqCst) {
+        return reply(502, &[], "down");
+    }
     let version = state.version.load(Ordering::SeqCst);
     let conditional = |etag: String, body: String| {
         if request
@@ -137,6 +149,7 @@ fn answer(
     let by_hash = "/repo/dists/stable/main/binary-amd64/by-hash/SHA256/";
     match target.as_str() {
         "/repo/dists/stable/InRelease" => conditional(format!("\"r{version}\""), release(version)),
+        "/repo/ACCC4CF8.asc" => conditional(format!("\"k{version}\""), signing_key(version)),
         "/repo/dists/stable/main/binary-amd64/Packages" => {
             conditional(format!("\"p{version}\""), packages(version))
         }
@@ -226,6 +239,7 @@ impl Cache {
             type = "apt"
             hosts = ["apt.test", "localhost"]
             release_ttl = "{ttl}ms"
+            key_ttl = "{ttl}ms"
 
             [[cache.repository]]
             path = "/fake"
@@ -666,6 +680,65 @@ async fn writes_and_paths_outside_a_repository_are_refused_without_asking_upstre
     cache.stop().await;
 }
 
+#[tokio::test]
+async fn a_signing_key_beside_the_repository_is_served_cold_then_warm() {
+    let cache = Cache::start().await;
+    let key = cache.get("/fake/ACCC4CF8.asc").await;
+    assert_eq!(key.status, 200, "{key:?}");
+    assert_eq!(key.text(), signing_key(1), "upstream's bytes, unchanged");
+    cache.committed("/fake/ACCC4CF8.asc").await;
+    assert_eq!(cache.get("/fake/ACCC4CF8.asc").await.text(), signing_key(1));
+    assert_eq!(
+        cache.repository.count("/repo/ACCC4CF8.asc"),
+        1,
+        "the warm read asks nobody"
+    );
+    // Only key names at the repository's root: nothing else is asked for.
+    for path in ["/fake/keys/ACCC4CF8.asc", "/fake/README", "/fake/gpg.txt"] {
+        assert_eq!(cache.get(path).await.status, 404, "{path}");
+    }
+    assert_eq!(cache.repository.total(), 1);
+    cache.stop().await;
+}
+
+#[tokio::test]
+async fn a_signing_key_is_revalidated_after_its_ttl_and_served_stale_while_upstream_fails() {
+    let cache = Cache::start_with_ttl(TTL).await;
+    assert_eq!(cache.get("/fake/ACCC4CF8.asc").await.text(), signing_key(1));
+    cache.committed("/fake/ACCC4CF8.asc").await;
+    let stored = Instant::now();
+    // Unchanged: revalidated with a 304.
+    past_the_release_ttl(&cache, stored).await;
+    assert_eq!(cache.get("/fake/ACCC4CF8.asc").await.text(), signing_key(1));
+    cache.fetcher.idle().await;
+    let revalidated = cache
+        .repository
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(target, headers)| {
+            target == "/repo/ACCC4CF8.asc" && headers.contains_key("if-none-match")
+        })
+        .count();
+    assert_eq!(revalidated, 1, "never immutable: asked again past key_ttl");
+    // Upstream fails: the stale key is served rather than an error.
+    let stored = Instant::now();
+    cache.repository.down.store(true, Ordering::SeqCst);
+    past_the_release_ttl(&cache, stored).await;
+    let stale = cache.get("/fake/ACCC4CF8.asc").await;
+    assert_eq!(stale.status, 200, "{stale:?}");
+    assert_eq!(stale.text(), signing_key(1));
+    // The key is re-signed upstream: the new one is served once its TTL has passed.
+    cache.fetcher.idle().await;
+    cache.repository.down.store(false, Ordering::SeqCst);
+    cache.repository.publish();
+    let stored = Instant::now();
+    past_the_release_ttl(&cache, stored).await;
+    assert_eq!(cache.get("/fake/ACCC4CF8.asc").await.text(), signing_key(2));
+    cache.stop().await;
+}
+
 /// The shipped example configuration is valid, and check-config prints every default.
 #[test]
 fn check_config_accepts_the_example() {
@@ -684,6 +757,8 @@ fn check_config_accepts_the_example() {
     for printed in [
         r#"release_ttl = "2m""#,
         r#"negative_ttl = "1m""#,
+        r#"key_ttl = "1h""#,
+        r#"extra_files = ["/*.asc", "/*.gpg", "/*.key", "/gpg"]"#,
         r#"path = "/ubuntu""#,
         r#"upstream = ["http://archive.ubuntu.com/ubuntu", "http://us.archive.ubuntu.com/ubuntu"]"#,
         r#"paths = ["/dists/**", "/pool/**"]"#,

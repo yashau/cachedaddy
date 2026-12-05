@@ -22,6 +22,17 @@ const CONFIG: &str = r#"
     path = "/flat"
     upstream = "http://flat.example.org/repo"
     paths = ["/**"]
+
+    [[repository]]
+    path = "/nokeys"
+    upstream = "http://nokeys.example.org/repo"
+    extra_files = []
+
+    [[repository]]
+    path = "/keys"
+    upstream = "https://keys.example.org/repo"
+    paths = ["/dists/noble/**"]
+    extra_files = ["/**"]
 "#;
 
 /// The protocol of every test, built once: parsing the configuration for each request was most
@@ -203,9 +214,99 @@ fn a_flat_repository_binds_its_indexes_to_the_release_beside_them() {
         ["/flat/stable/InRelease", "/flat/stable/Release"]
     );
     assert_eq!(plan("/flat/stable/foo_1.0_all.deb").class, Class::Immutable);
-    let other = plan("/flat/KEY.gpg");
+    let other = plan("/flat/stable/README");
     assert_eq!(other.class, TWO_MINUTES);
     assert_eq!(keys(&other), [] as [&str; 0]);
+    assert_eq!(plan("/flat/KEY.gpg").class, ONE_HOUR, "a key file");
+    let signature = plan("/flat/Release.gpg");
+    assert_eq!(signature.class, TWO_MINUTES, "a release file, not a key");
+    assert_eq!(keys(&signature), ["/flat/Release"]);
+}
+
+const ONE_HOUR: Class = Class::Mutable {
+    ttl: Duration::from_hours(1),
+};
+
+#[test]
+fn signing_keys_beside_a_repository_are_served_and_revalidated() {
+    for (path, upstream) in [
+        (
+            "/ubuntu/ACCC4CF8.asc",
+            "http://archive.ubuntu.com/ubuntu/ACCC4CF8.asc",
+        ),
+        (
+            "/ubuntu/archive.key",
+            "http://archive.ubuntu.com/ubuntu/archive.key",
+        ),
+        (
+            "/ubuntu/KEY.gpg",
+            "http://archive.ubuntu.com/ubuntu/KEY.gpg",
+        ),
+        (
+            "/docker/ubuntu/gpg",
+            "https://download.docker.com/linux/ubuntu/gpg",
+        ),
+    ] {
+        let plan = plan(path);
+        assert_eq!(plan.key.as_str(), path);
+        assert_eq!(plan.class, ONE_HOUR, "{path}: mutable, never immutable");
+        assert_eq!(urls(&plan)[0], upstream, "{path}: its own upstream only");
+        assert_eq!(keys(&plan), [] as [&str; 0], "{path}");
+        assert_eq!(plan.expected_digest, None, "{path}");
+        assert!(!plan.rewrite, "{path}: passed through unchanged");
+    }
+    assert_eq!(
+        urls(&plan("/ubuntu/ACCC4CF8.asc")).len(),
+        2,
+        "the repository's mirrors, nothing else"
+    );
+    assert_eq!(
+        plan("/docker/ubuntu/gpg").group.as_deref(),
+        Some("docker/ubuntu")
+    );
+    // By default only at the repository's root, and only key names.
+    for path in [
+        "/ubuntu/keys/ACCC4CF8.asc",
+        "/ubuntu/gpg.txt",
+        "/ubuntu/GPG",
+        "/ubuntu/README",
+        "/ubuntu/ACCC4CF8.asc/",
+    ] {
+        assert!(matches!(refused(path), Error::NotFound), "{path}");
+    }
+    // An empty list serves none.
+    assert!(matches!(refused("/nokeys/gpg"), Error::NotFound));
+    assert!(matches!(refused("/nokeys/ACCC4CF8.asc"), Error::NotFound));
+    // A pattern may reach deeper.
+    assert_eq!(plan("/keys/gpgkey/repo.gpg.key").class, ONE_HOUR);
+    // Through the proxy: the upstream's own path.
+    let proxied = apt()
+        .classify(&request(
+            Method::Get,
+            "http://download.docker.com",
+            "/linux/ubuntu/gpg",
+        ))
+        .unwrap();
+    assert_eq!(proxied.key.as_str(), "/docker/ubuntu/gpg");
+}
+
+#[test]
+fn extra_files_never_widen_the_archive_layout() {
+    // `/keys` serves `extra_files = ["/**"]` beside `paths = ["/dists/noble/**"]`: a release
+    // file, an index or a package outside `paths` is still 404.
+    for path in [
+        "/keys/dists/jammy/InRelease",
+        "/keys/dists/jammy/main/binary-amd64/Packages.gz",
+        "/keys/pool/main/h/hello/hello_1.0_amd64.deb",
+        "/keys/Release.gpg",
+        "/keys/stable/Packages.gz",
+        "/keys/foo_1.0_all.deb",
+    ] {
+        assert!(matches!(refused(path), Error::NotFound), "{path}");
+    }
+    // Inside `paths` the archive's classes win over `extra_files`.
+    assert_eq!(plan("/keys/dists/noble/InRelease").class, TWO_MINUTES);
+    assert_eq!(plan("/keys/dists/noble/Release.gpg").class, TWO_MINUTES);
 }
 
 #[test]
