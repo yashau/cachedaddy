@@ -110,7 +110,9 @@ rules = [
 # An upstream that publishes a request limit per address can be paced: at most `requests` sent
 # in any `window`, `concurrent` at once; a request that would wait more than fetch.budget_wait
 # (2 s) is answered as if the upstream were held (a stale copy, else 503 with Retry-After).
-# Counted in each replica: with N replicas behind one address, give each 1/N.
+# Replicas sharing a PostgreSQL metadata store count `requests` per `window` together, so give
+# the upstream's own figure (`concurrent` is each process's). The upstream's rate-limit fields,
+# while fresh, can only tighten a budget configured here, never lift it.
 # fetch = { upstreams = { "https://releases.hashicorp.com" = { budget = { requests = 1000, window = "1h", concurrent = 8 } } } }
 # An identifying User-Agent, for upstreams that ask for contact details:
 # fetch = { user_agent_suffix = "(+https://example.org/cache; mailto=ops@example.org)" }
