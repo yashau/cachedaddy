@@ -68,5 +68,28 @@ sidebar:
   [client authentication](/security/client-authentication), with prefixes that may skip it (`anonymous_from`). A request must pass the allowlists *and* the cache's auth.
   A cache may also be kept to some listeners (`listeners`; see [*Configuration*](/configuration/file), *Caches per
   listener*), so a plain-HTTP listener for apt does not expose the rest in plain text.
+- **Redirecting plain HTTP** (`redirect_to_https = true` on a plain-HTTP listener): a request
+  that no cache on that listener answers gets `308 Permanent Redirect` to the same URL over
+  HTTPS, `https://<host>[:<port>]<path>[?<query>]`, when a TLS listener of the same server
+  serves that URL: a cache answers that host and path there, or it is one of the documents about
+  a host with caches there (`/llms.txt`, `/openapi.json`). Everything else is unchanged:
+  - the caches on the listener (an apt cache kept to plain HTTP) answer as before, and the
+    allowlists come first;
+  - a host no TLS listener serves (a name the configuration does not have, the server's bare
+    address) stays the 404 it was. The `Location` never names a host the configuration does
+    not serve over TLS, so the listener is not an open redirect for any `Host` a client sends,
+    and a client that typed a wrong name learns it there rather than at a certificate error;
+  - `308`, not `301`: the client repeats the request with its method and body (RFC 9110
+    15.4.9), so an upload or a `POST` is not turned into a `GET`. A method no cache serves at
+    all is 405 before any route is looked at, as on any listener;
+  - a request that reached a trusted proxy over HTTPS (`X-Forwarded-Proto: https` or
+    `Forwarded: proto=https`) is not redirected, so a proxy that ends TLS in front of a plain
+    listener never loops;
+  - the port is that of the TLS listener serving the URL (443 when one of them is on it, left
+    out of the URL), or `https_port` where clients reach HTTPS at another port than the one
+    the listener binds (a port mapping or a load balancer). A TLS listener on port 0 has no
+    port to name: set `https_port`;
+  - the admin and internal listeners are separate sections and never redirect. It applies on a
+    reload, like the rest of a listener's keys.
 - **Actions cache**: every request's job token (a JWT) is verified against GitHub's published
   keys (fetched and cached), and its claims scope the request to repository and branch.
