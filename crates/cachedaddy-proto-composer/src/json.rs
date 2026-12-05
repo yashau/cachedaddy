@@ -23,11 +23,11 @@ pub struct Dist {
 /// Only what the lookup reads; serde skips the rest of each version unbuilt.
 #[derive(Deserialize)]
 struct Metadata {
-    packages: HashMap<String, Vec<Version>>,
+    packages: HashMap<String, Vec<Entry>>,
 }
 
 #[derive(Deserialize)]
-struct Version {
+struct Entry {
     #[serde(default)]
     dist: Option<Value>,
     #[serde(default)]

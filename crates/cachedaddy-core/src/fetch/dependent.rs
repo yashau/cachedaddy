@@ -234,24 +234,10 @@ impl Inner {
         // A rewritten document is stored as upstream sent it, not as it is served: its bytes
         // are read.
         let by_digest = !plan.rewrite && !to_path && protocol.resolves_by_digest(request);
-        let source = if by_digest {
-            match self
-                .dependency_digest(route, dependency.clone(), plan.clone(), &key)
-                .await
-            {
-                Ok(Some(digest)) => Ok(Source::Digest(digest)),
-                Ok(None) => self
-                    .shared_read(route, dependency, plan, &key)
-                    .await
-                    .map(Source::Read),
-                Err(unread) => Err(unread),
-            }
-        } else {
-            self.shared_read(route, dependency, plan, &key)
-                .await
-                .map(Source::Read)
-        };
-        let source = match source {
+        let source = match self
+            .dependency_source(route, dependency, plan, &key, by_digest)
+            .await
+        {
             Ok(source) => source,
             Err(Unread::Failed(error)) => return Err(again(&error)),
             Err(Unread::NotFound) if !last => return Err(Error::NotFound),
@@ -313,6 +299,31 @@ impl Inner {
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// What a plan is made from: the digest of the dependency's entry when the protocol plans
+    /// `by_digest` and the entry gives it, otherwise the document read whole.
+    async fn dependency_source(
+        self: &Arc<Self>,
+        route: &Arc<Route>,
+        dependency: Request,
+        plan: Plan,
+        key: &HashedKey,
+        by_digest: bool,
+    ) -> Got<Source> {
+        if by_digest {
+            match self
+                .dependency_digest(route, dependency.clone(), plan.clone(), key)
+                .await
+            {
+                Ok(Some(digest)) => return Ok(Source::Digest(digest)),
+                Ok(None) => {}
+                Err(unread) => return Err(unread),
+            }
+        }
+        self.shared_read(route, dependency, plan, key)
+            .await
+            .map(Source::Read)
     }
 
     /// The SHA-256 the dependency's entry was stored under, once it is served (fresh,
