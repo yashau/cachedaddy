@@ -73,6 +73,8 @@ See [upstreams that slow the cache down](/concepts/fetcher/slow-down).
 | `cachedaddy.denied` | counter | | `cache`, `ecosystem`, `what` | What a denylist held back, counted as `cachedaddy.min_age.withheld` counts it. |
 | `cachedaddy.actions.uploads_gone` | counter | | `cache`, `reason` (`committed`, `replaced`, `expired`, `incomplete`) | Requests to an Actions cache upload that was not there. |
 | `cachedaddy.actions.reservations_refused` | counter | | `cache`, `reason` (`repository`, `cache`) | Reservations refused while uploads in progress held their cap. |
+| `cachedaddy.actions.saves` | counter | | `cache` | Actions cache saves committed: a `FinalizeCacheEntryUpload` that made its entry. A refused, repeated or abandoned save is not one. |
+| `cachedaddy.actions.saved_bytes` | counter | By | `cache` | The bytes of those saves (`cachedaddy_actions_saved_bytes_bytes_total`). |
 
 ## Eviction
 

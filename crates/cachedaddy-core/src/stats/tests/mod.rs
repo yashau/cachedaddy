@@ -1,6 +1,7 @@
 //! The stats history in process: an injected clock moves across bucket ends (nothing sleeps),
 //! and a redb store in a scratch directory keeps the rows.
 
+mod counts;
 mod harness;
 
 use std::sync::atomic::Ordering;
@@ -29,6 +30,9 @@ async fn requests_count_per_cache_group_and_named_client() {
     h.request("pypi", Some("numpy"), "192.0.2.1", "pass", 5);
     h.metrics.stats.upstream("npm", None, 4096, false);
     h.metrics.stats.upstream("npm", None, 0, true);
+    h.metrics.stats.upstream_call("npm", None, false, false);
+    h.metrics.stats.upstream_call("npm", None, false, true);
+    h.metrics.stats.saved("npm", None, 7);
     h.metrics.stats.evicted("npm", 3);
     h.at_flush(t(10, 1, 0)).await;
 
@@ -49,6 +53,11 @@ async fn requests_count_per_cache_group_and_named_client() {
             upstream_bytes: 4096,
             upstream_errors: 1,
             evictions: 3,
+            upstream_requests: 2,
+            upstream_not_found: 1,
+            saves: 1,
+            saved_bytes: 7,
+            refetched: 0,
             storage_bytes: Some(0),
         }
     );
@@ -395,7 +404,8 @@ async fn a_series_has_a_point_per_bucket() {
             "period=hour&from=2026-11-29&to=2026-11-28",
             "from is after to",
         ),
-        ("period=hour&group=a&client=b", "not both"),
+        ("period=hour&group=a&client=b", "not several"),
+        ("period=hour&client=a&type=b", "not several"),
         ("period=hour&from=0", "at most 10000"),
     ] {
         let failed = h.stats.series(&params(query)).await.unwrap_err();
@@ -453,7 +463,7 @@ async fn top_lists_the_most_first() {
         .collect();
     assert_eq!(names, [("npm", "apps", 7), ("pypi", "ci", 1)]);
     for (query, error) in [
-        ("by=package", "by must be group or client"),
+        ("by=package", "by must be group, client or type"),
         ("window=1y", "window must be"),
         ("sort=fun", "sort must be one of"),
         ("sort=storage_bytes&by=client", "needs by=group"),
@@ -541,10 +551,10 @@ async fn a_group_name_past_the_longest_counts_as_other() {
 #[test]
 fn the_accumulator_s_memory_bound_grows_with_groups_clients_and_caches() {
     let defaults = settings::Stats::default();
-    // A cache's totals and 1000 groups at 2 KiB each: about 2 MiB a cache.
-    assert_eq!(memory_bound(&defaults, 1), 1001 * 2048);
-    assert_eq!(memory_bound(&defaults, 20), 20 * 1001 * 2048);
-    assert_eq!(memory_bound(&apps(), 2), 2 * 1003 * 2048);
+    // A cache's totals, 1000 groups and 16 types at 2 KiB each: about 2 MiB a cache.
+    assert_eq!(memory_bound(&defaults, 1), 1017 * 2048);
+    assert_eq!(memory_bound(&defaults, 20), 20 * 1017 * 2048);
+    assert_eq!(memory_bound(&apps(), 2), 2 * 1019 * 2048);
     assert_eq!(memory_bound(&defaults, 0), 0);
 }
 

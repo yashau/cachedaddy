@@ -160,6 +160,10 @@ pub(crate) struct ActionsMetrics {
     /// progress held their cap, by `cache` and `reason`: `repository` (the repository's) or
     /// `cache` (the cache's). Each is also logged at WARN.
     pub(crate) reservations_refused: Counter<u64>,
+    /// `cachedaddy.actions.saves`: saves committed (a finalize that made its entry), by `cache`.
+    pub(crate) saves: Counter<u64>,
+    /// `cachedaddy.actions.saved_bytes`: the bytes of the entries saves committed, by `cache`.
+    pub(crate) saved_bytes: Counter<u64>,
 }
 
 impl ActionsMetrics {
@@ -175,7 +179,24 @@ impl ActionsMetrics {
                 "cachedaddy.actions.reservations_refused",
                 "Actions cache reservations refused while uploads in progress held their cap.",
             ),
+            saves: counter(
+                meter,
+                "cachedaddy.actions.saves",
+                "Actions cache saves committed.",
+            ),
+            saved_bytes: bytes(
+                meter,
+                "cachedaddy.actions.saved_bytes",
+                "Bytes of the Actions cache entries saves committed.",
+            ),
         }
+    }
+
+    /// Counts a save `cache` committed, of `size` bytes.
+    pub(crate) fn saved(&self, cache: &str, size: u64) {
+        let attributes = [KeyValue::new("cache", cache.to_owned())];
+        self.saves.add(1, &attributes);
+        self.saved_bytes.add(size, &attributes);
     }
 }
 

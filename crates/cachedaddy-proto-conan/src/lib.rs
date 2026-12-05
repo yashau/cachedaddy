@@ -123,6 +123,7 @@ impl Conan {
             rewrite,
             group: group.map(str::to_owned),
             fresh_after: Vec::new(),
+            stats_type: None,
         }
     }
 
@@ -135,6 +136,7 @@ impl Conan {
             rewrite: false,
             group: None,
             fresh_after: Vec::new(),
+            stats_type: None,
         }
     }
 

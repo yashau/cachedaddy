@@ -40,6 +40,7 @@ fn plan() -> Plan {
         rewrite: false,
         group: None,
         fresh_after: Vec::new(),
+        stats_type: None,
     }
 }
 

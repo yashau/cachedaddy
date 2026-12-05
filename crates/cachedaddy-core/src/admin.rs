@@ -714,8 +714,8 @@ pub(crate) const ROUTES: [AdminRoute; 10] = [
         method: AdminMethod::Get,
         guarded: true,
         document: false,
-        summary: "The groups or named clients with the most of one count over a window, or the \
-                  groups holding the most now",
+        summary: "The groups, named clients or types with the most of one count over a window, \
+                  or the groups holding the most now",
         parameters: &TOP_PARAMS,
         answers: &[
             (200, "the ranking, most first", Answer::Json("Top")),
@@ -817,7 +817,8 @@ pub(crate) const ROUTES: [AdminRoute; 10] = [
 ];
 
 /// The parameters `/stats` takes; with `period` it is a series.
-pub(crate) const SERIES_PARAMS: [&str; 6] = ["period", "from", "to", "cache", "group", "client"];
+pub(crate) const SERIES_PARAMS: [&str; 7] =
+    ["period", "from", "to", "cache", "group", "client", "type"];
 
 /// The parameters `/stats/top` takes.
 pub(crate) const TOP_PARAMS: [&str; 5] = ["by", "window", "sort", "limit", "cache"];

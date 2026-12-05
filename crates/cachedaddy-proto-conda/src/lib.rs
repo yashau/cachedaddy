@@ -181,6 +181,7 @@ fn plan(path: &str, class: Class, upstreams: Vec<UpstreamRequest>) -> Plan {
         rewrite: false,
         group: None,
         fresh_after: Vec::new(),
+        stats_type: None,
     }
 }
 

@@ -110,6 +110,7 @@ impl Tuf {
                     rewrite: false,
                     group: Some(role),
                     fresh_after,
+                    stats_type: None,
                 }
             }
             Target::File { path, hash, name } => {
@@ -132,6 +133,7 @@ impl Tuf {
                     rewrite: false,
                     group: Some(name),
                     fresh_after,
+                    stats_type: None,
                 }
             }
         }

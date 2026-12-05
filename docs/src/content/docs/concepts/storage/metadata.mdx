@@ -29,7 +29,7 @@ a count per (cache, blob).
 
 | Table | Key | Value |
 |---|---|---|
-| `meta` | name | `schema` (4), `format` (the redb major that wrote the file), `total_size`, `orphaned_size` |
+| `meta` | name | `schema` (5), `format` (the redb major that wrote the file), `total_size`, `orphaned_size` |
 | `entries` | (cache, key) | digest, size, fetched-at, last-used, ETag, Last-Modified, headers, stats group |
 | `entries_by_last_used` | (cache, last-used, key) | none: each cache's LRU order |
 | `blobs` | digest | size, reference count, last-used, orphaned-at |
@@ -41,7 +41,7 @@ a count per (cache, blob).
 | `group_blobs` | (cache, group, digest) | how many of the group's entries refer to the blob |
 | `group_sizes` | (cache, group) | bytes of the distinct blobs the group refers to, its entries |
 | `orphans` | (orphaned-at, digest) | none: unreferenced blobs, oldest first |
-| `stats_hourly`, `stats_daily` | (bucket start in seconds, cache, kind, name) | the twelve counts, the storage level (see [*Stats history*](/operations/stats-history)) |
+| `stats_hourly`, `stats_daily` | (bucket start in seconds, cache, kind (`cache`, `group`, `client`, `type`), name) | the seventeen counts, the storage level (see [*Stats history*](/operations/stats-history)) |
 
 Times are nanoseconds since the Unix epoch. Every index changes in the transaction that changes
 its rows. Listings read 256 rows a page, each page its own snapshot, so a policy that stops early
@@ -76,7 +76,7 @@ Shared by every replica.
 
 | Table | Key | Columns |
 |---|---|---|
-| `meta` | name | `schema` (4): the version the store was last migrated to |
+| `meta` | name | `schema` (6): the version the store was last migrated to |
 | `entries` | (cache, key) | digest, size, fetched-at, last-used, ETag, Last-Modified, header names and values (two arrays, in order), stats group (`grp`) |
 | `blobs` | digest | size, reference count, last-used, orphaned-at (set exactly while the count is zero) |
 | `cache_blobs` | (cache, digest) | how many of the cache's entries refer to the blob |
@@ -85,7 +85,7 @@ Shared by every replica.
 | `group_sizes` | (cache, grp, shard) | bytes of the distinct blobs the group refers to and its entries, in 16 shards |
 | `sizes` | shard | bytes of every blob with a record and of the orphaned ones, in 16 shards |
 | `leases` | (cache, key, part) | the coordinator's: fencing token, owner, holder, expires-at (see [*Coalescing*](/concepts/replicas)) |
-| `stats_hourly`, `stats_daily` | (start, cache, kind, name) | the twelve counts and `storage_bytes` (see [*Stats history*](/operations/stats-history)) |
+| `stats_hourly`, `stats_daily` | (start, cache, kind (`cache`, `group`, `client`, `type`), name) | the seventeen counts and `storage_bytes` (see [*Stats history*](/operations/stats-history)) |
 
 Indexes: `entries (cache, last_used, key)` for each cache's LRU order, `entries (digest)` to evict a
 blob with every entry referring to it, and two partial indexes on `blobs`: `(last_used, digest)
@@ -209,7 +209,8 @@ The dump is JSON Lines: a header `{"dump":{"version":2}}`; every blob record
 headers as `[name, value]` pairs in order, `group` the stats group or `null`); every state document (`{"state":{"key","value"}}`,
 the value in standard base64: the ACME account, certificates and failure counts, so a restored
 store serves its certificates without ordering again); every stats row (`{"stats":{"period", "start_s","cache","kind","name","counts"}}`, hourly rows then daily, the counts by name with
-`storage_bytes` `null` where the row has no level: the whole history, R38); and
+`storage_bytes` `null` where the row has no level: the whole history, R38; a count a dump lacks,
+written before it was counted, reads as 0); and
 `{"end":{"blobs":n,"entries":n,"state":n,"stats":n}}`, so a truncated dump is an error, not a
 smaller store. Version 1 (blobs and entries only) is not read: no release wrote one, and a
 format upgrade that dropped the history and the certificates would lose what R49 promises to

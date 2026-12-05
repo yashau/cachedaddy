@@ -190,6 +190,7 @@ impl Pypi {
             rewrite: true,
             group,
             fresh_after: Vec::new(),
+            stats_type: None,
         })
     }
 
@@ -210,6 +211,7 @@ impl Pypi {
             rewrite: false,
             group: files::project_of(&file.filename),
             fresh_after: Vec::new(),
+            stats_type: None,
         })
     }
 
@@ -330,6 +332,7 @@ impl cachedaddy_api::Protocol for Pypi {
                     rewrite: false,
                     group: Some(legacy.project),
                     fresh_after: Vec::new(),
+                    stats_type: None,
                 });
             }
             None => {}

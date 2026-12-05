@@ -646,3 +646,25 @@ fn anonymous_manifest_pulls_spend_the_published_pull_limits() {
         None
     );
 }
+
+#[test]
+fn the_stats_count_manifests_blobs_and_lists_apart() {
+    let oci = cache("");
+    let typed = |target: &str| plan(&oci, target).unwrap().stats_type;
+    assert_eq!(typed("/v2/alpine/manifests/3.20"), Some("manifest"));
+    assert_eq!(
+        typed(&format!("/v2/alpine/manifests/sha256:{HEX}")),
+        Some("manifest")
+    );
+    assert_eq!(
+        typed(&format!("/v2/alpine/blobs/sha256:{HEX}")),
+        Some("blob")
+    );
+    assert_eq!(typed("/v2/alpine/tags/list"), Some("tags"));
+    assert_eq!(
+        typed(&format!("/v2/alpine/referrers/sha256:{HEX}")),
+        Some("referrers")
+    );
+    // The ping asks for no image.
+    assert_eq!(typed("/v2/"), None);
+}

@@ -102,6 +102,7 @@ impl Pub {
             rewrite,
             group: Some(name.to_owned()),
             fresh_after: Vec::new(),
+            stats_type: None,
         }
     }
 
@@ -131,6 +132,7 @@ impl Pub {
             rewrite: false,
             group: Some(archive.name.to_owned()),
             fresh_after: Vec::new(),
+            stats_type: None,
         })
     }
 }

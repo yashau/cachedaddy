@@ -151,6 +151,7 @@ impl HuggingFace {
             rewrite: false,
             group: Some(file.repo.group()),
             fresh_after: Vec::new(),
+            stats_type: None,
         }
     }
 
@@ -170,6 +171,7 @@ impl HuggingFace {
             rewrite: *document == path::Document::Tree,
             group: Some(repo.group()),
             fresh_after: Vec::new(),
+            stats_type: None,
         }
     }
 
@@ -212,6 +214,7 @@ impl Protocol for HuggingFace {
                 rewrite: false,
                 group: Some(file.repo.group()),
                 fresh_after: Vec::new(),
+                stats_type: None,
             }),
             Path::Api { repo, document } => {
                 if !request.query.as_deref().is_none_or(path::query_ok) {

@@ -254,6 +254,7 @@ impl Git {
                     rewrite: false,
                     group: Some(crate::group(repo)),
                     fresh_after: Vec::new(),
+                    stats_type: None,
                 })
             }
         }
@@ -317,6 +318,7 @@ impl Git {
             rewrite: true,
             group: Some(crate::group(repo)),
             fresh_after: Vec::new(),
+            stats_type: None,
         })
     }
 

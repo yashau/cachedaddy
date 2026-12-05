@@ -278,6 +278,7 @@ impl cachedaddy_api::Protocol for Apt {
             rewrite: false,
             group,
             fresh_after: after.iter().map(|path| key(path)).collect(),
+            stats_type: None,
         })
     }
 

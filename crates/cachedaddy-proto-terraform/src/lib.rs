@@ -121,6 +121,7 @@ fn fetch(key: String, class: Class, url: String, rewrite: bool, group: String) -
         rewrite,
         group: Some(group),
         fresh_after: Vec::new(),
+        stats_type: None,
     }
 }
 
@@ -134,6 +135,7 @@ fn dependent(key: String, group: String) -> Plan {
         rewrite: false,
         group: Some(group),
         fresh_after: Vec::new(),
+        stats_type: None,
     }
 }
 

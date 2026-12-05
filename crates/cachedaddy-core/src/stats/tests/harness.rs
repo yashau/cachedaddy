@@ -154,6 +154,13 @@ impl MetadataStore for Store {
     ) -> BoxFuture<'_, Result<u64>> {
         self.inner.prune_stats(hours_before, days_before)
     }
+    fn stats_start(
+        &self,
+        period: Period,
+        cache: Option<CacheName>,
+    ) -> BoxFuture<'_, Result<Option<SystemTime>>> {
+        self.inner.stats_start(period, cache)
+    }
 }
 
 pub(super) struct Harness {
@@ -236,9 +243,33 @@ impl Harness {
         self.metrics.stats.request(&Finished {
             cache,
             group,
+            kind: None,
             client: client.parse::<IpAddr>().unwrap(),
             result,
+            stale: false,
             status,
+            bytes,
+        });
+    }
+
+    /// A request of the type `kind` (`Plan::stats_type`), answered `status` (200 if `None`);
+    /// `stale` when a stale copy was asked upstream again for it.
+    pub(super) fn request_typed(
+        &self,
+        cache: &str,
+        group: Option<&str>,
+        kind: &str,
+        (result, stale, status): (&str, bool, Option<u16>),
+        bytes: u64,
+    ) {
+        self.metrics.stats.request(&Finished {
+            cache,
+            group,
+            kind: Some(kind),
+            client: "192.0.2.1".parse::<IpAddr>().unwrap(),
+            result,
+            stale,
+            status: Some(status.unwrap_or(200)),
             bytes,
         });
     }
@@ -284,6 +315,10 @@ pub(super) fn group(name: &str) -> Dimension {
 
 pub(super) fn client(name: &str) -> Dimension {
     Dimension::Client(name.to_owned())
+}
+
+pub(super) fn kind(name: &str) -> Dimension {
+    Dimension::Type(name.to_owned())
 }
 
 /// Checks an answer against the admin API's schema of it, strictly: what the code answers and

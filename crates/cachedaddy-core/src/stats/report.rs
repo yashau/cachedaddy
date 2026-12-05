@@ -41,8 +41,32 @@ impl Stats {
         Ok(rows)
     }
 
+    /// Where the kept history of `period` begins, for every cache or one: the start of the
+    /// earliest bucket with a whole-cache row, or the current bucket's if none is stored yet
+    /// (its counts are live until the first flush).
+    async fn history_start(&self, period: Period, cache: Option<CacheName>) -> Result<Value> {
+        let length = match period {
+            Period::Hour => self.bucket(),
+            Period::Day => self.day(),
+        };
+        let current = at(floor(self.clock.now(), length));
+        let first = self.store.stats_start(period, cache).await?;
+        Ok(json!(rfc3339(
+            first.map_or(current, |first| first.min(current))
+        )))
+    }
+
+    /// Where the hourly and the daily history of every cache or one begin.
+    async fn history_starts(&self, cache: Option<CacheName>) -> Result<Value> {
+        Ok(json!({
+            "hour": self.history_start(Period::Hour, cache.clone()).await?,
+            "day": self.history_start(Period::Day, cache).await?,
+        }))
+    }
+
     /// `/stats`: per cache and in total, the counts of the last 24 hours (hourly buckets) and of
-    /// the last 7 and 30 days (daily buckets, today's included), with each cache's storage now.
+    /// the last 7 and 30 days (daily buckets, today's included), with each cache's storage now
+    /// and where its hourly and daily history begin.
     ///
     /// # Errors
     ///
@@ -112,6 +136,12 @@ impl Stats {
                 configured.map_or(Value::Null, |(_, ecosystem)| json!(ecosystem)),
             );
             item.insert("configured".to_owned(), json!(configured.is_some()));
+            if let Ok(name) = CacheName::new(&cache) {
+                item.insert(
+                    "history_start".to_owned(),
+                    self.history_starts(Some(name)).await?,
+                );
+            }
             if let Some((name, _)) = configured {
                 let size = self.store.cache_size(name.clone()).await?;
                 let objects = self.store.cache_objects(name.clone()).await?;
@@ -129,6 +159,7 @@ impl Stats {
         );
         total.insert("storage_bytes_cached".to_owned(), json!(storage_total));
         total.insert("objects".to_owned(), json!(objects_total));
+        total.insert("history_start".to_owned(), self.history_starts(None).await?);
         Ok(json!({
             "generated_at": rfc3339(now),
             "bucket_seconds": bucket,
@@ -138,7 +169,8 @@ impl Stats {
     }
 
     /// `/stats?period=hour|day`: one point per bucket from `from` to `to` (zeros included), for
-    /// every cache together or one, and for a whole cache or one group or client.
+    /// every cache together or one, and for a whole cache or one group, client or type; with
+    /// where that cache's (or every cache's) history of the period begins.
     ///
     /// # Errors
     ///
@@ -195,13 +227,22 @@ impl Stats {
                     .map_err(|_| invalid(format!("cache: {name:?} is not a cache name")))
             })
             .transpose()?;
-        let (kind, name) = match (params.get("group"), params.get("client")) {
-            (Some(_), Some(_)) => {
-                return Err(invalid("give group or client, not both".to_owned()));
+        let named: Vec<(DimensionKind, &str)> = [
+            (DimensionKind::Group, "group"),
+            (DimensionKind::Client, "client"),
+            (DimensionKind::Type, "type"),
+        ]
+        .into_iter()
+        .filter_map(|(kind, key)| Some((kind, params.get(key)?)))
+        .collect();
+        let (kind, name) = match named.as_slice() {
+            [] => (DimensionKind::Cache, None),
+            [(kind, name)] => (*kind, Some((*name).to_owned())),
+            _ => {
+                return Err(invalid(
+                    "give one of group, client and type, not several".to_owned(),
+                ));
             }
-            (Some(group), None) => (DimensionKind::Group, Some(group.to_owned())),
-            (None, Some(client)) => (DimensionKind::Client, Some(client.to_owned())),
-            (None, None) => (DimensionKind::Cache, None),
         };
         let rows = self
             .rows(StatsQuery {
@@ -245,6 +286,7 @@ impl Stats {
                 Value::Object(point)
             })
             .collect();
+        let history_start = self.history_start(period, cache.clone()).await?;
         Ok(json!({
             "period": match period { Period::Hour => "hour", Period::Day => "day" },
             "bucket_seconds": length,
@@ -253,11 +295,13 @@ impl Stats {
             "cache": cache.as_ref().map(CacheName::as_str),
             "group": (kind == DimensionKind::Group).then_some(name.as_deref()).flatten(),
             "client": (kind == DimensionKind::Client).then_some(name.as_deref()).flatten(),
+            "type": (kind == DimensionKind::Type).then_some(name.as_deref()).flatten(),
+            "history_start": history_start,
             "points": points,
         }))
     }
 
-    /// `/stats/top`: the groups or named clients with the most of one count over the last 24
+    /// `/stats/top`: the groups, named clients or types with the most of one count over the last 24
     /// hours, 7 or 30 days, for every cache or one; or the groups holding the most storage or
     /// objects now. Groups carry their storage and objects now beside their counts.
     ///
@@ -274,9 +318,10 @@ impl Stats {
         let kind = match params.get("by").unwrap_or("group") {
             "group" => DimensionKind::Group,
             "client" => DimensionKind::Client,
+            "type" => DimensionKind::Type,
             other => {
                 return Err(invalid(format!(
-                    "by must be group or client, not {other:?}"
+                    "by must be group, client or type, not {other:?}"
                 )));
             }
         };
@@ -413,24 +458,11 @@ impl Stats {
     }
 }
 
-/// One item `/stats/top` ranks: (cache, group or client) and its counts over the window.
+/// One item `/stats/top` ranks: (cache, group, client or type) and its counts over the window.
 type Ranked = ((String, String), StatsCounts);
 
 /// The counts `/stats/top` sorts by, in [`StatsCounts::counts`] order.
-const SORTS: [&str; 12] = [
-    "requests",
-    "hits",
-    "misses",
-    "revalidated",
-    "stale",
-    "coalesced",
-    "negative",
-    "errors",
-    "bytes_served",
-    "upstream_bytes",
-    "upstream_errors",
-    "evictions",
-];
+const SORTS: [&str; StatsCounts::LEN] = StatsCounts::NAMES;
 
 /// The most buckets one `/stats?period=` answer has.
 const MAX_POINTS: u64 = 10_000;

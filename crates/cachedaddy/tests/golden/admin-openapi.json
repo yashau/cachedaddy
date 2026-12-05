@@ -3,7 +3,7 @@
     "schemas": {
       "CacheSummary": {
         "additionalProperties": false,
-        "description": "One cache: its storage and objects now (configured caches only) and its counts per window.",
+        "description": "One cache: its storage and objects now (configured caches only), where its history begins, and its counts per window.",
         "properties": {
           "24h": {
             "$ref": "#/components/schemas/Counts"
@@ -29,6 +29,9 @@
               "null"
             ]
           },
+          "history_start": {
+            "$ref": "#/components/schemas/HistoryStart"
+          },
           "objects": {
             "minimum": 0,
             "type": "integer"
@@ -41,13 +44,14 @@
         "required": [
           "cache",
           "ecosystem",
-          "configured"
+          "configured",
+          "history_start"
         ],
         "type": "object"
       },
       "Counts": {
         "additionalProperties": false,
-        "description": "What a cache, group or client did over a window or in a bucket. `upstream_bytes`, `upstream_errors`, `evictions` and `storage_bytes` are counted per cache only.",
+        "description": "What a cache, group, client or type did over a window or in a bucket. `evictions` and `storage_bytes` are counted per cache only; client and type rows have no upstream counts, and only cache and group rows have saves.",
         "properties": {
           "bytes_served": {
             "minimum": 0,
@@ -77,11 +81,23 @@
             "minimum": 0,
             "type": "integer"
           },
+          "refetched": {
+            "minimum": 0,
+            "type": "integer"
+          },
           "requests": {
             "minimum": 0,
             "type": "integer"
           },
           "revalidated": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "saved_bytes": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "saves": {
             "minimum": 0,
             "type": "integer"
           },
@@ -100,6 +116,14 @@
           "upstream_errors": {
             "minimum": 0,
             "type": "integer"
+          },
+          "upstream_not_found": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "upstream_requests": {
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
@@ -110,11 +134,16 @@
           "hits",
           "misses",
           "negative",
+          "refetched",
           "requests",
           "revalidated",
+          "saved_bytes",
+          "saves",
           "stale",
           "upstream_bytes",
-          "upstream_errors"
+          "upstream_errors",
+          "upstream_not_found",
+          "upstream_requests"
         ],
         "type": "object"
       },
@@ -129,6 +158,27 @@
         },
         "required": [
           "error"
+        ],
+        "type": "object"
+      },
+      "HistoryStart": {
+        "additionalProperties": false,
+        "description": "Where the history begins: the bucket it started in, or the oldest retention kept. A window reaching back before it counts only from it.",
+        "properties": {
+          "day": {
+            "description": "the earliest daily bucket kept (today if none is stored)",
+            "format": "date-time",
+            "type": "string"
+          },
+          "hour": {
+            "description": "the earliest hourly bucket kept (the current one if none is stored)",
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "hour",
+          "day"
         ],
         "type": "object"
       },
@@ -192,11 +242,23 @@
             "minimum": 0,
             "type": "integer"
           },
+          "refetched": {
+            "minimum": 0,
+            "type": "integer"
+          },
           "requests": {
             "minimum": 0,
             "type": "integer"
           },
           "revalidated": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "saved_bytes": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "saves": {
             "minimum": 0,
             "type": "integer"
           },
@@ -220,6 +282,14 @@
           "upstream_errors": {
             "minimum": 0,
             "type": "integer"
+          },
+          "upstream_not_found": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "upstream_requests": {
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
@@ -231,11 +301,16 @@
           "hits",
           "misses",
           "negative",
+          "refetched",
           "requests",
           "revalidated",
+          "saved_bytes",
+          "saves",
           "stale",
           "upstream_bytes",
-          "upstream_errors"
+          "upstream_errors",
+          "upstream_not_found",
+          "upstream_requests"
         ],
         "type": "object"
       },
@@ -331,6 +406,11 @@
               "null"
             ]
           },
+          "history_start": {
+            "description": "the earliest bucket of the period kept, of the cache asked for or of any (the current one if none is stored); points before it are zeros for want of history, not of traffic",
+            "format": "date-time",
+            "type": "string"
+          },
           "period": {
             "enum": [
               "hour",
@@ -348,6 +428,13 @@
             "description": "the last bucket's start",
             "format": "date-time",
             "type": "string"
+          },
+          "type": {
+            "description": "the type asked for, if any",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -358,6 +445,8 @@
           "cache",
           "group",
           "client",
+          "type",
+          "history_start",
           "points"
         ],
         "type": "object"
@@ -400,7 +489,8 @@
           "by": {
             "enum": [
               "group",
-              "client"
+              "client",
+              "type"
             ],
             "type": "string"
           },
@@ -441,7 +531,7 @@
       },
       "TopItem": {
         "additionalProperties": false,
-        "description": "One group or named client and its counts over the window; a group also with its storage and objects now.",
+        "description": "One group, named client or type and its counts over the window; a group also with its storage and objects now.",
         "properties": {
           "bytes_served": {
             "minimum": 0,
@@ -472,7 +562,7 @@
             "type": "integer"
           },
           "name": {
-            "description": "the group or the named client",
+            "description": "the group, the named client or the type",
             "type": "string"
           },
           "negative": {
@@ -483,11 +573,23 @@
             "minimum": 0,
             "type": "integer"
           },
+          "refetched": {
+            "minimum": 0,
+            "type": "integer"
+          },
           "requests": {
             "minimum": 0,
             "type": "integer"
           },
           "revalidated": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "saved_bytes": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "saves": {
             "minimum": 0,
             "type": "integer"
           },
@@ -506,6 +608,14 @@
           "upstream_errors": {
             "minimum": 0,
             "type": "integer"
+          },
+          "upstream_not_found": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "upstream_requests": {
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
@@ -518,17 +628,22 @@
           "hits",
           "misses",
           "negative",
+          "refetched",
           "requests",
           "revalidated",
+          "saved_bytes",
+          "saves",
           "stale",
           "upstream_bytes",
-          "upstream_errors"
+          "upstream_errors",
+          "upstream_not_found",
+          "upstream_requests"
         ],
         "type": "object"
       },
       "Total": {
         "additionalProperties": false,
-        "description": "Every cache together: `storage_bytes` counts every blob once, orphans included; `storage_bytes_cached` adds up the caches' sizes.",
+        "description": "Every cache together: `storage_bytes` counts every blob once, orphans included; `storage_bytes_cached` adds up the caches' sizes; `history_start`, where the earliest cache's history begins.",
         "properties": {
           "24h": {
             "$ref": "#/components/schemas/Counts"
@@ -538,6 +653,9 @@
           },
           "7d": {
             "$ref": "#/components/schemas/Counts"
+          },
+          "history_start": {
+            "$ref": "#/components/schemas/HistoryStart"
           },
           "objects": {
             "minimum": 0,
@@ -556,6 +674,7 @@
           "24h",
           "30d",
           "7d",
+          "history_start",
           "objects",
           "storage_bytes",
           "storage_bytes_cached"
@@ -1148,6 +1267,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "one type's rows (an OCI `manifest` or `blob`...) in place of the caches'",
+            "in": "query",
+            "name": "type",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -1248,14 +1376,15 @@
         "operationId": "stats-top",
         "parameters": [
           {
-            "description": "rank groups or named clients (default `group`)",
+            "description": "rank groups, named clients or types (default `group`)",
             "in": "query",
             "name": "by",
             "required": false,
             "schema": {
               "enum": [
                 "group",
-                "client"
+                "client",
+                "type"
               ],
               "type": "string"
             }
@@ -1288,11 +1417,16 @@
                 "hits",
                 "misses",
                 "negative",
+                "refetched",
                 "requests",
                 "revalidated",
+                "saved_bytes",
+                "saves",
                 "stale",
                 "upstream_bytes",
                 "upstream_errors",
+                "upstream_not_found",
+                "upstream_requests",
                 "storage_bytes",
                 "objects"
               ],
@@ -1400,7 +1534,7 @@
             "bearer": []
           }
         ],
-        "summary": "The groups or named clients with the most of one count over a window, or the groups holding the most now",
+        "summary": "The groups, named clients or types with the most of one count over a window, or the groups holding the most now",
         "tags": [
           "admin"
         ]

@@ -147,6 +147,7 @@ impl cachedaddy_api::Protocol for Cpan {
             rewrite: false,
             group,
             fresh_after: Vec::new(),
+            stats_type: None,
         })
     }
 

@@ -25,18 +25,23 @@ pub const OTHER_GROUP: &str = "~other";
 pub const MAX_GROUP_NAME: usize = 512;
 
 /// What one row of the accumulator can take, at most, in bytes: its name (at most
-/// [`MAX_GROUP_NAME`]), the map's slot (a `String` and twelve `AtomicU64`s, 120 bytes, at the
+/// [`MAX_GROUP_NAME`]), the map's slot (a `String` and seventeen `AtomicU64`s, 160 bytes, at the
 /// hash map's 7/8 load and its control byte), the allocator's rounding of the name, and the copy
 /// a flush takes (cache and row names, a [`Dimension`], the counts) and the API's live peek holds.
 const ROW_BOUND: u64 = 2048;
 
+/// The most types a cache counts under their own names in a bucket; past it, [`OTHER_GROUP`].
+/// A protocol names its types in its code (an OCI cache has four), so this is never reached by
+/// any protocol of this build; it bounds the rows if one ever named more.
+pub const MAX_TYPES: usize = 16;
+
 /// The most memory the stats accumulator holds (R28), counted against the memory cap: per cache,
-/// its totals, at most `max_groups` groups and one row per named client, each at most
-/// [`ROW_BOUND`] bytes. With the defaults (1000 groups) that is about 2 MiB a cache; a reload
-/// that adds caches is not counted again until a restart.
+/// its totals, at most `max_groups` groups, one row per named client and at most [`MAX_TYPES`]
+/// types, each at most [`ROW_BOUND`] bytes. With the defaults (1000 groups) that is about 2 MiB
+/// a cache; a reload that adds caches is not counted again until a restart.
 #[must_use]
 pub fn memory_bound(settings: &settings::Stats, caches: usize) -> u64 {
-    let rows = 1 + settings.max_groups as u64 + settings.clients.len() as u64;
+    let rows = 1 + settings.max_groups as u64 + settings.clients.len() as u64 + MAX_TYPES as u64;
     caches as u64 * rows * ROW_BOUND
 }
 
@@ -54,11 +59,16 @@ mod slot {
     pub(super) const UPSTREAM_BYTES: usize = 9;
     pub(super) const UPSTREAM_ERRORS: usize = 10;
     pub(super) const EVICTIONS: usize = 11;
+    pub(super) const UPSTREAM_REQUESTS: usize = 12;
+    pub(super) const UPSTREAM_NOT_FOUND: usize = 13;
+    pub(super) const SAVES: usize = 14;
+    pub(super) const SAVED_BYTES: usize = 15;
+    pub(super) const REFETCHED: usize = 16;
 }
 
 /// One row's counts in memory.
 #[derive(Debug, Default)]
-struct Counters([AtomicU64; 12]);
+struct Counters([AtomicU64; StatsCounts::LEN]);
 
 impl Counters {
     fn add(&self, slot: usize, n: u64) {
@@ -90,7 +100,8 @@ impl Counters {
     }
 }
 
-/// One cache's counters: its totals, its groups and its named clients seen this bucket.
+/// One cache's counters: its totals, its groups, its named clients and its types seen this
+/// bucket.
 #[derive(Debug, Default)]
 struct CacheCounters {
     total: Counters,
@@ -99,6 +110,9 @@ struct CacheCounters {
     groups: HashMap<String, Counters>,
     /// Fixed by the configuration (`[stats] clients`' names): foldhash.
     clients: ConfigMap<String, Counters>,
+    /// Fixed by the protocol's code (its `Plan::stats_type` names, up to [`MAX_TYPES`]):
+    /// foldhash.
+    types: ConfigMap<String, Counters>,
 }
 
 impl CacheCounters {
@@ -113,6 +127,17 @@ impl CacheCounters {
             OTHER_GROUP
         };
         self.groups.entry(name.to_owned()).or_default()
+    }
+
+    /// A type's counters, made if absent: past [`MAX_TYPES`] this bucket, those of
+    /// [`OTHER_GROUP`].
+    fn kind(&mut self, kind: &str) -> &Counters {
+        let name = if self.types.contains_key(kind) || self.types.len() < MAX_TYPES {
+            kind
+        } else {
+            OTHER_GROUP
+        };
+        self.types.entry(name.to_owned()).or_default()
     }
 }
 
@@ -162,9 +187,14 @@ pub(crate) struct Accumulator {
 pub(crate) struct Finished<'a> {
     pub(crate) cache: &'a str,
     pub(crate) group: Option<&'a str>,
+    /// The type the protocol named for it (`Plan::stats_type`).
+    pub(crate) kind: Option<&'a str>,
     pub(crate) client: IpAddr,
     /// The access line's `result`.
     pub(crate) result: &'a str,
+    /// Whether a stale copy was asked upstream again for it (the access line's
+    /// `stale_fetched_at_ms`).
+    pub(crate) stale: bool,
     pub(crate) status: Option<u16>,
     pub(crate) bytes: u64,
 }
@@ -175,7 +205,7 @@ impl Accumulator {
         self.stats.get().and_then(Weak::upgrade)
     }
 
-    /// Adds a finished request to its cache, its group and its named client.
+    /// Adds a finished request to its cache, its group, its named client and its type.
     pub(crate) fn request(&self, request: &Finished<'_>) {
         let outcome = match request.result {
             "hit" => Some(slot::HITS),
@@ -187,11 +217,18 @@ impl Accumulator {
             _ => None,
         };
         let error = request.status.is_some_and(|status| status >= 500);
+        // A miss that replaced a stale copy: upstream answered the revalidation with a new body.
+        let refetched = outcome == Some(slot::MISSES)
+            && request.stale
+            && request
+                .status
+                .is_some_and(|status| (200..300).contains(&status));
         let add = |counters: &Counters| {
             counters.add(slot::REQUESTS, 1);
             if let Some(outcome) = outcome {
                 counters.add(outcome, 1);
             }
+            counters.add(slot::REFETCHED, u64::from(refetched));
             counters.add(slot::ERRORS, u64::from(error));
             counters.add(slot::BYTES_SERVED, request.bytes);
         };
@@ -203,14 +240,21 @@ impl Accumulator {
             if let Some(cache) = caches.get(request.cache) {
                 let group = request.group.map(|g| cache.groups.get(g));
                 let named = client.map(|c| cache.clients.get(c));
+                let kind = request.kind.map(|k| cache.types.get(k));
                 // Every row this request adds to exists: the common case, under the read lock.
-                if !matches!(group, Some(None)) && !matches!(named, Some(None)) {
+                if !matches!(group, Some(None))
+                    && !matches!(named, Some(None))
+                    && !matches!(kind, Some(None))
+                {
                     add(&cache.total);
                     if let Some(Some(group)) = group {
                         add(group);
                     }
                     if let Some(Some(named)) = named {
                         add(named);
+                    }
+                    if let Some(Some(kind)) = kind {
+                        add(kind);
                     }
                     return;
                 }
@@ -225,16 +269,49 @@ impl Accumulator {
         if let Some(client) = client {
             add(cache.clients.entry(client.to_owned()).or_default());
         }
+        if let Some(kind) = request.kind {
+            add(cache.kind(kind));
+        }
     }
 
     /// Adds an upstream body's bytes, and whether its call failed, to a cache and to the group
     /// of the request whose fetch it is (a coalesced fetch's: the first request's, whose key the
     /// others share, and so its group).
     pub(crate) fn upstream(&self, cache: &str, group: Option<&str>, bytes: u64, failed: bool) {
-        let add = |counters: &Counters| {
+        self.grouped(cache, group, |counters: &Counters| {
             counters.add(slot::UPSTREAM_BYTES, bytes);
             counters.add(slot::UPSTREAM_ERRORS, u64::from(failed));
-        };
+        });
+    }
+
+    /// Adds one HTTP request sent upstream (or tried), with what came of it, to a cache and to
+    /// the group of the request whose fetch it is: `failed` (no connection, no answer, a 5xx)
+    /// and `not_found` (a 404 or 410).
+    pub(crate) fn upstream_call(
+        &self,
+        cache: &str,
+        group: Option<&str>,
+        failed: bool,
+        not_found: bool,
+    ) {
+        self.grouped(cache, group, |counters: &Counters| {
+            counters.add(slot::UPSTREAM_REQUESTS, 1);
+            counters.add(slot::UPSTREAM_ERRORS, u64::from(failed));
+            counters.add(slot::UPSTREAM_NOT_FOUND, u64::from(not_found));
+        });
+    }
+
+    /// Adds a committed client write of `bytes` (an Actions cache save) to a cache and to its
+    /// group (the repository's).
+    pub(crate) fn saved(&self, cache: &str, group: Option<&str>, bytes: u64) {
+        self.grouped(cache, group, |counters: &Counters| {
+            counters.add(slot::SAVES, 1);
+            counters.add(slot::SAVED_BYTES, bytes);
+        });
+    }
+
+    /// Adds to a cache's totals and, if one is named, to a group's.
+    fn grouped(&self, cache: &str, group: Option<&str>, add: impl Fn(&Counters)) {
         let Some(group) = group else {
             self.total(cache, add);
             return;
@@ -284,8 +361,8 @@ impl Accumulator {
         self.caches.write().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Every non-zero row, reset to zero. With `new_bucket`, the groups and clients seen are
-    /// forgotten too, so each bucket has its own `max_groups`.
+    /// Every non-zero row, reset to zero. With `new_bucket`, the groups, clients and types seen
+    /// are forgotten too, so each bucket has its own `max_groups`.
     pub(super) fn take(&self, new_bucket: bool) -> Vec<(String, Dimension, StatsCounts)> {
         let mut caches = self.write();
         let rows = rows(&caches, Counters::take);
@@ -293,6 +370,7 @@ impl Accumulator {
             for cache in caches.values_mut() {
                 cache.groups.clear();
                 cache.clients.clear();
+                cache.types.clear();
             }
         }
         rows
@@ -304,6 +382,15 @@ impl Accumulator {
         self.read()
             .get(cache)
             .map_or_else(StatsCounts::default, |c| c.total.peek())
+    }
+
+    /// A group's counts so far this bucket, for tests.
+    #[cfg(test)]
+    pub(crate) fn group_totals(&self, cache: &str, group: &str) -> StatsCounts {
+        self.read()
+            .get(cache)
+            .and_then(|c| c.groups.get(group))
+            .map_or_else(StatsCounts::default, Counters::peek)
     }
 
     /// Every non-zero row, left as it is.
@@ -320,6 +407,7 @@ impl Accumulator {
                 Dimension::Cache => &cache.total,
                 Dimension::Group(name) => cache.group(name, usize::MAX),
                 Dimension::Client(name) => cache.clients.entry(name.clone()).or_default(),
+                Dimension::Type(name) => cache.types.entry(name.clone()).or_default(),
             };
             counters.put_back(counts);
         }
@@ -344,6 +432,9 @@ fn rows(
         }
         for (client, counters) in &cache.clients {
             push(Dimension::Client(client.clone()), counters);
+        }
+        for (kind, counters) in &cache.types {
+            push(Dimension::Type(kind.clone()), counters);
         }
     }
     rows

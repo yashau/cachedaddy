@@ -755,6 +755,32 @@ impl MetadataStore for RedbMetadataStore {
         })
     }
 
+    fn stats_start(
+        &self,
+        period: Period,
+        cache: Option<CacheName>,
+    ) -> BoxFuture<'_, Result<Option<SystemTime>>> {
+        Box::pin(self.read(move |txn| {
+            let table = txn
+                .open_table(match period {
+                    Period::Hour => STATS_HOURLY,
+                    Period::Day => STATS_DAILY,
+                })
+                .map_err(backend)?;
+            // Keys start with the bucket's start, and every flush writes each cache's row: the
+            // first whole-cache row of the cache is near the table's start.
+            for row in table.iter().map_err(backend)? {
+                let (key, _) = row.map_err(backend)?;
+                let (start, named, kind, _) = key.value();
+                if kind == "cache" && cache.as_ref().is_none_or(|c| c.as_str() == named) {
+                    let since = std::time::Duration::from_secs(start);
+                    return Ok(Some(SystemTime::UNIX_EPOCH + since));
+                }
+            }
+            Ok(None)
+        }))
+    }
+
     fn cache_objects(&self, cache: CacheName) -> BoxFuture<'_, Result<u64>> {
         Box::pin(self.read(move |txn| {
             let objects = txn.open_table(CACHE_OBJECTS).map_err(backend)?;

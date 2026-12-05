@@ -32,7 +32,7 @@ use crate::settings;
 
 use accumulator::Shape;
 pub(crate) use accumulator::{Accumulator, Finished};
-pub use accumulator::{MAX_GROUP_NAME, OTHER_GROUP, memory_bound};
+pub use accumulator::{MAX_GROUP_NAME, MAX_TYPES, OTHER_GROUP, memory_bound};
 pub use query::{Params, parse_time, rfc3339};
 
 /// Where the time comes from: the system clock, or a test's.

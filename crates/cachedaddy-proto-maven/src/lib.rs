@@ -148,6 +148,7 @@ impl cachedaddy_api::Protocol for Maven {
             rewrite: false,
             group: path.group(kind),
             fresh_after: Vec::new(),
+            stats_type: None,
         })
     }
 

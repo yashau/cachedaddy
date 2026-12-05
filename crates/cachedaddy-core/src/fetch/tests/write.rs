@@ -33,6 +33,7 @@ use crate::{InProcessCoordinator, Metrics, Route, RouteTable, Server, Spec, Uplo
 mod cap;
 mod expiry;
 mod restore;
+mod stats;
 mod tokens;
 mod upload;
 
@@ -183,6 +184,7 @@ impl Protocol for WriteProto {
             rewrite: false,
             group: None,
             fresh_after: Vec::new(),
+            stats_type: None,
         })
     }
 

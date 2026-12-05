@@ -52,6 +52,7 @@ impl Protocol for Echo {
                 // The first segment, as a package name would be.
                 group: path.split('/').nth(1).map(str::to_owned),
                 fresh_after: Vec::new(),
+                stats_type: None,
             }),
         }
     }

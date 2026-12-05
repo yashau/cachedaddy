@@ -44,7 +44,7 @@ pub use groups::{concurrent_group_writers_keep_counts, group_usage_follows_the_e
 pub use state::{schema_version_checked_on_open, state_documents};
 pub use stats::{
     concurrent_stats_flushes_sum, stats_flushes_add_up, stats_pruned_by_period,
-    stats_queries_filter_and_order,
+    stats_queries_filter_and_order, stats_start_is_the_first_cache_row,
 };
 
 /// A fresh, empty metadata store for one case, which a case can close and open again.

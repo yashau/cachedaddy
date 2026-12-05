@@ -393,6 +393,12 @@ async fn a_stalled_part_is_asked_again_beside_it_long_before_its_read_timeout() 
             "part {i} asked again whole: {ranges:?}"
         );
     }
+    assert_eq!(
+        h.metrics.stats.totals("test").upstream_requests,
+        h.upstream.count(&path) as u64,
+        "each request asked beside a stalled part is an upstream request"
+    );
+    assert!(h.upstream.count(&path) >= 8);
     let entry = h
         .metadata
         .get_entry(Harness::key(&format!("/i{path}")))

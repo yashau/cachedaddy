@@ -225,6 +225,7 @@ impl cachedaddy_api::Protocol for Freebsd {
             rewrite: false,
             group,
             fresh_after,
+            stats_type: None,
         })
     }
 

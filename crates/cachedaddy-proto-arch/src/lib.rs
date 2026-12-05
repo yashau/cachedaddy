@@ -214,6 +214,7 @@ impl Arch {
             rewrite: false,
             group,
             fresh_after: Vec::new(),
+            stats_type: None,
         }
     }
 }

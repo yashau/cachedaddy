@@ -219,6 +219,7 @@ impl cachedaddy_api::Protocol for Helm {
                 rewrite: true,
                 group: None,
                 fresh_after: Vec::new(),
+                stats_type: None,
             });
         }
         let Some(rest) = request.path.strip_prefix(CHARTS) else {
@@ -256,6 +257,7 @@ impl cachedaddy_api::Protocol for Helm {
             rewrite: false,
             group: Some(chart.chart),
             fresh_after: Vec::new(),
+            stats_type: None,
         })
     }
 

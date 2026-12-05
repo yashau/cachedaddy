@@ -19,9 +19,11 @@ pub struct StatsCounts {
     pub requests: u64,
     /// Served from storage while fresh.
     pub hits: u64,
-    /// Fetched upstream with nothing usable stored.
+    /// Fetched upstream: nothing was stored, or the stored copy had gone stale and upstream
+    /// answered with a new one (also counted in `refetched`).
     pub misses: u64,
-    /// A stale entry revalidated upstream (renewed by a 304, or replaced).
+    /// A stale entry upstream confirmed unchanged (a 304, or a `HEAD` with the same digest),
+    /// renewed and served from storage.
     pub revalidated: u64,
     /// A stale copy served because upstream failed (R19).
     pub stale: u64,
@@ -33,14 +35,35 @@ pub struct StatsCounts {
     pub errors: u64,
     /// Response body bytes sent to clients.
     pub bytes_served: u64,
-    /// Body bytes received from upstreams. Counted per cache only: a fetch is made below the
-    /// request that names a group, so group and client rows have none.
+    /// Body bytes received from upstreams, counted for the cache and for the group of the
+    /// request a fetch is for (a coalesced fetch once, for the request that started it). Client
+    /// and type rows have none: a fetch belongs to no client, and a request's type is not carried
+    /// down to its upstream calls.
     pub upstream_bytes: u64,
     /// Upstream calls that failed: no connection, no answer in time, a 5xx, a broken body.
-    /// Per cache only, as `upstream_bytes`.
+    /// Counted as `upstream_bytes` is.
     pub upstream_errors: u64,
     /// Entries evicted. Per cache only.
     pub evictions: u64,
+    /// HTTP requests sent upstream (or tried: one that got no connection counts too), whatever
+    /// they were for: a miss's fetch, a revalidation (answered 304 or not), each redirect
+    /// followed, each ranged part (and each asked again beside a stalled one), a token request,
+    /// a call forwarded with the client's credential. One miss can make several, a revalidation makes one without being a miss,
+    /// and a coalesced request makes none. Counted as `upstream_bytes` is.
+    pub upstream_requests: u64,
+    /// Upstream answers of 404 or 410, whether or not the cache then remembers them (a negative
+    /// entry) or tries another upstream. Counted as `upstream_bytes` is.
+    pub upstream_not_found: u64,
+    /// Client writes committed: an Actions cache save that made its entry
+    /// (`FinalizeCacheEntryUpload` answered with an id), not one refused or already there.
+    /// Counted for the cache and the repository's group.
+    pub saves: u64,
+    /// The bytes of the entries `saves` committed.
+    pub saved_bytes: u64,
+    /// The `misses` that replaced a stale copy: a revalidation upstream answered with a new
+    /// body, served with a success status. With `revalidated`, every stale entry asked upstream
+    /// again and answered.
+    pub refetched: u64,
     /// The bytes the cache refers to, as of the bucket's last flush (a level, not a count: a
     /// flush replaces it, and one without it keeps the stored value). Per cache only.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -48,6 +71,31 @@ pub struct StatsCounts {
 }
 
 impl StatsCounts {
+    /// How many counts there are (the storage level aside).
+    pub const LEN: usize = 17;
+
+    /// The counts' names, in [`Self::counts`] order: the fields' names, as the API and the
+    /// stores name them.
+    pub const NAMES: [&'static str; Self::LEN] = [
+        "requests",
+        "hits",
+        "misses",
+        "revalidated",
+        "stale",
+        "coalesced",
+        "negative",
+        "errors",
+        "bytes_served",
+        "upstream_bytes",
+        "upstream_errors",
+        "evictions",
+        "upstream_requests",
+        "upstream_not_found",
+        "saves",
+        "saved_bytes",
+        "refetched",
+    ];
+
     /// Adds `other`'s counts to these; its storage level, if it has one, replaces this one.
     pub fn add(&mut self, other: &Self) {
         self.requests += other.requests;
@@ -62,6 +110,11 @@ impl StatsCounts {
         self.upstream_bytes += other.upstream_bytes;
         self.upstream_errors += other.upstream_errors;
         self.evictions += other.evictions;
+        self.upstream_requests += other.upstream_requests;
+        self.upstream_not_found += other.upstream_not_found;
+        self.saves += other.saves;
+        self.saved_bytes += other.saved_bytes;
+        self.refetched += other.refetched;
         if other.storage_bytes.is_some() {
             self.storage_bytes = other.storage_bytes;
         }
@@ -70,12 +123,12 @@ impl StatsCounts {
     /// Whether every count is zero (the storage level aside).
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.counts() == [0; 12]
+        self.counts() == [0; Self::LEN]
     }
 
-    /// The twelve counts, in field order (the storage level aside), as the stores keep them.
+    /// The counts, in field order (the storage level aside), as the stores keep them.
     #[must_use]
-    pub const fn counts(&self) -> [u64; 12] {
+    pub const fn counts(&self) -> [u64; Self::LEN] {
         [
             self.requests,
             self.hits,
@@ -89,12 +142,17 @@ impl StatsCounts {
             self.upstream_bytes,
             self.upstream_errors,
             self.evictions,
+            self.upstream_requests,
+            self.upstream_not_found,
+            self.saves,
+            self.saved_bytes,
+            self.refetched,
         ]
     }
 
     /// The counts from [`Self::counts`]' order, with a storage level.
     #[must_use]
-    pub const fn from_counts(counts: [u64; 12], storage_bytes: Option<u64>) -> Self {
+    pub const fn from_counts(counts: [u64; Self::LEN], storage_bytes: Option<u64>) -> Self {
         let [
             requests,
             hits,
@@ -108,6 +166,11 @@ impl StatsCounts {
             upstream_bytes,
             upstream_errors,
             evictions,
+            upstream_requests,
+            upstream_not_found,
+            saves,
+            saved_bytes,
+            refetched,
         ] = counts;
         Self {
             requests,
@@ -122,6 +185,11 @@ impl StatsCounts {
             upstream_bytes,
             upstream_errors,
             evictions,
+            upstream_requests,
+            upstream_not_found,
+            saves,
+            saved_bytes,
+            refetched,
             storage_bytes,
         }
     }
@@ -136,25 +204,29 @@ pub enum Dimension {
     Group(String),
     /// One named client address prefix (`[stats] clients`).
     Client(String),
+    /// One type of request, as the protocol names it (`Plan::stats_type`: an OCI `manifest`
+    /// or `blob`): a few per cache, fixed by the protocol's code.
+    Type(String),
 }
 
 impl Dimension {
-    /// The kind as stored and as the API names it: `cache`, `group` or `client`.
+    /// The kind as stored and as the API names it: `cache`, `group`, `client` or `type`.
     #[must_use]
     pub const fn kind(&self) -> DimensionKind {
         match self {
             Self::Cache => DimensionKind::Cache,
             Self::Group(_) => DimensionKind::Group,
             Self::Client(_) => DimensionKind::Client,
+            Self::Type(_) => DimensionKind::Type,
         }
     }
 
-    /// The group's or client's name; empty for the whole cache.
+    /// The group's, client's or type's name; empty for the whole cache.
     #[must_use]
     pub fn name(&self) -> &str {
         match self {
             Self::Cache => "",
-            Self::Group(name) | Self::Client(name) => name,
+            Self::Group(name) | Self::Client(name) | Self::Type(name) => name,
         }
     }
 
@@ -165,6 +237,7 @@ impl Dimension {
             DimensionKind::Cache => Self::Cache,
             DimensionKind::Group => Self::Group(name.to_owned()),
             DimensionKind::Client => Self::Client(name.to_owned()),
+            DimensionKind::Type => Self::Type(name.to_owned()),
         })
     }
 }
@@ -178,16 +251,19 @@ pub enum DimensionKind {
     Group,
     /// [`Dimension::Client`].
     Client,
+    /// [`Dimension::Type`].
+    Type,
 }
 
 impl DimensionKind {
-    /// `cache`, `group` or `client`.
+    /// `cache`, `group`, `client` or `type`.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Cache => "cache",
             Self::Group => "group",
             Self::Client => "client",
+            Self::Type => "type",
         }
     }
 
@@ -198,6 +274,7 @@ impl DimensionKind {
             "cache" => Some(Self::Cache),
             "group" => Some(Self::Group),
             "client" => Some(Self::Client),
+            "type" => Some(Self::Type),
             _ => None,
         }
     }
@@ -249,7 +326,7 @@ pub struct StatsQuery {
     pub cache: Option<CacheName>,
     /// Only rows of this kind, if given.
     pub kind: Option<DimensionKind>,
-    /// Only rows with this group or client name, if given.
+    /// Only rows with this group, client or type name, if given.
     pub name: Option<String>,
 }
 
@@ -304,6 +381,7 @@ mod tests {
             Dimension::Cache,
             Dimension::Group("lodash".to_owned()),
             Dimension::Client("apps".to_owned()),
+            Dimension::Type("manifest".to_owned()),
         ] {
             let kind = dimension.kind().as_str();
             assert_eq!(

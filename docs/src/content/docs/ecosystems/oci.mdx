@@ -123,6 +123,14 @@ switch, shown in brackets):
 | oras | `oras pull` / `oras cp cache.example.org/ghcr.io/<repository>:<tag>` (`--plain-http`, `--from-plain-http`) |
 | Homebrew (bottles) | `HOMEBREW_ARTIFACT_DOMAIN=https://cache.example.org/v2/ghcr.io` for this cache at the root of its name; `HOMEBREW_ARTIFACT_DOMAIN=<cache URL>` for a cache whose default registry is ghcr.io, at any prefix (see [*Homebrew*](/ecosystems/homebrew)) |
 
+**Stats.** Each request counts in its image's group and in one type row (see
+[*Stats history*](/operations/stats-history)): `manifest` (by tag or digest), `blob` (uploads
+too), `tags` or `referrers`, so `/stats?period=hour&cache=<oci>&type=blob` is the blob traffic
+alone and `/stats/top?by=type` compares them. The `manifest` row's `revalidated + refetched` counts
+syncs: a tag's manifest asked upstream again past its `ttl`, `revalidated` when the `HEAD` named
+the same digest, `refetched` when the digest had moved and the new manifest was fetched; the
+upstream requests they made are in the cache's and the image's rows.
+
 **Choices.** One cache for many registries, routed by the name's first component, `ns` or the
 default, rather than a cache per registry: the spellings clients use differ (containerd's `ns`,
 podman's location path, dockerd's bare names), and all three reach one store. Tags revalidate

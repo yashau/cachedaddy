@@ -167,6 +167,7 @@ impl Swift {
             rewrite,
             group: package_of(target).map(Package::id),
             fresh_after: Vec::new(),
+            stats_type: None,
         })
     }
 
@@ -198,6 +199,7 @@ fn synthesised(key: &str) -> Plan {
         rewrite: false,
         group: None,
         fresh_after: Vec::new(),
+        stats_type: None,
     }
 }
 

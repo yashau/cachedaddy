@@ -12,19 +12,50 @@ everything on that listener, behind `[admin] allow` (local only by default) and,
 `[admin] auth` (see [*Client authentication*](/security/client-authentication)).
 
 **What is counted.** One row per bucket, cache and dimension: the cache as a whole, one of its
-stats groups (the protocol's `Plan::group`: a package, image, module, crate, repository), or one
-named client (`[stats] clients`). Each row has `requests` (routed to the cache, whatever the
-result), `hits`, `misses`, `revalidated`, `stale`, `coalesced`, `negative` (the access line's
-`result` of each), `errors` (5xx answers), `bytes_served`, `upstream_bytes` and `upstream_errors`
-(calls that got no connection, no answer in time, a 5xx, a broken body); and, on the cache row
-only, `evictions` and `storage_bytes`. A fetch's upstream counts go to its cache and to the group
-of the request it fetches for, carried down to the upstream client with the plan (a token
-request's to the cache only, as the cache's own). A coalesced fetch counts once, against the
+stats groups (the protocol's `Plan::group`: a package, image, module, crate, repository), one
+named client (`[stats] clients`), or one type of request (the protocol's `Plan::stats_type`: an
+OCI `manifest` or `blob`, see *Types* below). Each row has:
+
+- `requests` (routed to the cache, whatever the result), and `hits`, `misses`, `revalidated`,
+  `stale`, `coalesced`, `negative`: the access line's `result` of each, one per client request.
+  `misses` and `revalidated` count requests, not upstream calls: a coalesced request counts as
+  `coalesced`, never as a miss. `revalidated` is a stale entry upstream confirmed unchanged (a
+  304, or a `HEAD` naming the same digest), renewed and served from storage; a stale entry
+  upstream answered with a new body is a `miss`.
+- `refetched`: the `misses` that replaced a stale copy (the access line's `stale_fetched_at_ms` is
+  set) and were answered with a success status. `revalidated + refetched` is every stale entry
+  asked upstream again and answered; `misses - refetched` the first fetches (and failed
+  refetches).
+- `errors` (requests answered with a 5xx) and `bytes_served` (response body bytes sent).
+- `upstream_requests`: HTTP requests the cache sent upstream, or tried to (one that got no
+  connection counts too), whatever they were for: a miss's fetch, a revalidation whether it was
+  answered 304 or with a new body, each redirect followed, each part of a ranged fetch (and each
+  asked again beside a part that stalled past `part_stall`, whichever answer wins), a token
+  request, a call forwarded with the client's credential. So it is not `misses`: one miss can make
+  several upstream requests, a revalidation makes one without being a miss, a coalesced request
+  makes none, and a request answered from storage, or redirected to HTTPS before any cache was
+  chosen, makes none. A resend on a fresh connection, after a reused one failed before any
+  answer, is the same request.
+- `upstream_not_found`: upstream answers of 404 or 410, whether or not the cache then remembers
+  them as a negative entry, tries the plan's next upstream, or (a revalidation's) keeps serving
+  the stale copy. `negative` counts the requests answered from what was remembered.
+- `upstream_bytes` (body bytes received) and `upstream_errors` (calls that got no connection, no
+  answer in time, a 5xx, a broken body).
+- `saves` and `saved_bytes`: client writes committed, and their bytes. Only the Actions cache
+  takes writes: a save counts once its `FinalizeCacheEntryUpload` made the entry, not when it was
+  refused, already there, or abandoned.
+- On the cache row only, `evictions` and `storage_bytes`.
+
+A fetch's upstream counts go to its cache and to the group of the request it fetches for,
+carried down to the upstream client with the plan (a token request's to the cache only, as the
+cache's own); a save's to its cache and its repository's group. A coalesced fetch counts once, against the
 group of the request that started it: requests coalesce only on the same key of the same cache,
 and a protocol derives the group from the key, so every request sharing the fetch names that
 group. Splitting the bytes among them would count each request's share of one transfer, which is
 not what came from upstream, and a group's upstream bytes would then depend on how many clients
-happened to ask at once. Client rows have no upstream counts: a fetch belongs to no client.
+happened to ask at once. Client and type rows have no upstream counts: a fetch belongs to no
+client, and the type is not carried down to the upstream client (a request's type and its
+`misses` and `revalidated` say what was fetched).
 `storage_bytes` is a level (each blob the cache refers to, once), recorded at every flush, and
 summed across caches in a series point. A client in several named prefixes counts under the
 longest; one in none counts in the totals only.
@@ -38,18 +69,44 @@ the evictor what each pass dropped. Groups are capped per cache and bucket (`max
 any name a protocol makes), so a client cannot fill memory or the store with made-up names, and
 the cache's totals still count every request.
 
-**Memory (R28).** The accumulator is bounded: per cache its totals, at most `max_groups` groups
-and one row per named client, each at most 2 KiB (a name of at most 512 bytes, the map's slot of
-a `String` and twelve atomics at its load factor, and the copies a flush and a live answer take).
-That bound, `caches × (1 + max_groups + clients) × 2 KiB`, is set aside from `[limits] memory`
-at startup like the connection buffers, so the hot index never counts on it: about 2 MiB a cache
-with the defaults, 40 MiB for 20 caches, against a 1 GiB cap. A reload that adds caches is not
+**Types.** A protocol may name, in its code, the type of each request, counted as a row of its
+own beside the request's group (a type never replaces the group). An OCI cache names `manifest`
+(by tag or by digest), `blob`, `tags` (a tag list) and `referrers`, so manifests and blobs are
+counted apart, and a manifest row's `revalidated + refetched` is the cache's *syncs*: a tag's
+manifest asked upstream again past its TTL, `revalidated` when the tag still named the same
+digest, `refetched` when it had moved and the new manifest was fetched (a manifest by digest never
+changes, so it is never asked again). The first fetch of a tag is a `miss` and not `refetched`. No other protocol
+names types yet. The names are fixed in the protocol's code, never taken from the request, so a
+cache has a handful; at most 16 a bucket count under their own names (`~other` past that), which
+bounds the rows even for a protocol that named more.
+
+**The Actions cache by repository.** Every Actions cache call counts in the group of its
+repository: the `repository_id` of the job's verified token (`CreateCacheEntry`,
+`FinalizeCacheEntryUpload`, `GetCacheEntryDownloadURL`), or of the signed URL the cache issued
+(uploads, downloads). The id is a number that survives renames; GitHub's
+`GET /repositories/<id>` names it. A request refused before its token was verified (a missing or
+forged one) counts in the cache's totals only, so a client cannot mint group names; and the
+committed entries of a repository are in its group, so `/stats/top?cache=<actions>&sort=storage_bytes`
+ranks repositories by what they hold (uploads in progress are in the cache's size only). The
+groups are capped like any other (`max_groups` a bucket, default 1000): an installation with more
+repositories active in one hour than that sees the rest as `~other` in that hour, and raises
+`max_groups` to keep them apart (each costs at most 2 KiB of memory and a row a bucket).
+
+**Memory (R28).** The accumulator is bounded: per cache its totals, at most `max_groups` groups,
+one row per named client and at most 16 types, each at most 2 KiB (a name of at most 512 bytes,
+the map's slot of a `String` and seventeen atomics at its load factor, and the copies a flush and a
+live answer take). That bound, `caches × (1 + max_groups + clients + 16) × 2 KiB`, is set aside
+from `[limits] memory` at startup like the connection buffers, so the hot index never counts on
+it: about 2 MiB a cache with the defaults, 40 MiB for 20 caches, against a 1 GiB cap. A reload that adds caches is not
 set aside again until a restart (the cap's other set-asides are restart-only too).
 
 **The same events as the metrics, never counted twice.** The accumulator is fed at the call sites
 of the OpenTelemetry instruments (`http.server.request.duration`, `cachedaddy.bytes_served`,
-`cachedaddy.upstream_bytes`, `http.client.request.duration`'s errors, `cachedaddy.evictions`),
-from the same values. `/metrics` and the OTLP exporters read the instruments; the stats rows are
+`cachedaddy.upstream_bytes`, `http.client.request.duration` for `upstream_requests`,
+`upstream_not_found` and `upstream_errors` (its count, by `http.response.status_code` and
+`error.type`), `cachedaddy.actions.saves` and `cachedaddy.actions.saved_bytes`,
+`cachedaddy.evictions`), from the same values. Groups and types are not metric attributes: a
+group per package would be unbounded, and the types are kept by the history alone. `/metrics` and the OTLP exporters read the instruments; the stats rows are
 never exported as metrics, so nothing reaches Prometheus twice. The two differ where they should:
 `/metrics` is cumulative since the process started and per process; the history survives restarts
 and is summed across replicas. Where the instruments count at decision time (`cachedaddy.hits`
@@ -71,8 +128,8 @@ excluded.x`, rows in key order), so no leaseholder is needed and nothing is doub
 (default `7d`) and daily rows older than `daily_retention` (default `90d`), each from the bucket
 boundary. Daily rows are written by the same flushes as hourly ones, so there is no compaction
 job: a day's row is complete when the day ends, and nothing is lost when the hourly rows go.
-Rows are small (twelve counters): with the defaults, a cache with 1000 groups a bucket has at most
-about 168,000 hourly and 90,000 daily group rows.
+Rows are small (seventeen counters): with the defaults, a cache with 1000 groups a bucket has at
+most about 168,000 hourly and 90,000 daily group rows.
 
 **What groups and caches hold.** Storage per group is not a history but a level: the metadata
 store keeps, per group, the bytes of the distinct blobs its entries refer to (each blob once, as
@@ -112,18 +169,29 @@ not flushed yet to the current bucket, so it is live. Times are RFC 3339 in UTC 
 Unix epoch, and are rounded down to their bucket. A bad parameter is 400 with
 `{"error": "..."}`; an unknown parameter too.
 
+**Where the history begins.** Each answer says so, so a dashboard need not guess it from the first
+bucket with traffic: `history_start` is the start of the earliest bucket kept that has a
+whole-cache row (of the cache asked for, or of any). Every flush writes each configured cache's
+row, traffic or not, so that is the bucket the history began in (when stats were first enabled,
+or the cache added), or, once retention has pruned the earlier ones, the oldest kept. Before the
+first flush it is the current bucket, whose counts are live. A window or a series reaching back
+before it counts only from it: its zeros there mean no history, not no traffic.
+
 - `GET /stats`: every configured cache (and any other with rows in range, `configured: false`)
-  with its `ecosystem`, `storage_bytes` and `objects` (entries) now, and its counts over `24h`
-  (the last 24 hourly buckets, the current one included), `7d` and `30d` (daily buckets, today
-  included); `total` sums them and adds `storage_bytes` (every blob once, orphans included),
-  `storage_bytes_cached` (the caches' sizes added up) and `objects`.
-- `GET /stats?period=hour|day[&from=][&to=][&cache=][&group=|&client=]`: a series, one point per
-  bucket from `from` to `to` inclusive, zeros included (default: the last 24 hours or 30 days; at
-  most 10,000 points). Without `cache`, every cache's rows are summed; with `group` or `client`,
-  that dimension's rows instead of the caches'.
-- `GET /stats/top?by=group|client[&cache=][&window=24h|7d|30d][&sort=<count>][&limit=]`: the
-  groups or named clients with the most of one count (default `requests`; any count above) over
-  the window, most first, ties by cache and name (default limit 20, at most 1000). Groups also
+  with its `ecosystem`, `storage_bytes` and `objects` (entries) now, its `history_start` (`hour`
+  and `day`: where its hourly and daily history begin), and its counts over `24h` (the last 24
+  hourly buckets, the current one included), `7d` and `30d` (daily buckets, today included);
+  `total` sums them and adds `storage_bytes` (every blob once, orphans included),
+  `storage_bytes_cached` (the caches' sizes added up), `objects` and `history_start` (the earliest
+  of any cache).
+- `GET /stats?period=hour|day[&from=][&to=][&cache=][&group=|&client=|&type=]`: a series, one
+  point per bucket from `from` to `to` inclusive, zeros included (default: the last 24 hours or 30
+  days; at most 10,000 points), with `history_start` for the period (of `cache` if given). Without
+  `cache`, every cache's rows are summed; with `group`, `client` or `type` (one of them), that
+  dimension's rows instead of the caches'.
+- `GET /stats/top?by=group|client|type[&cache=][&window=24h|7d|30d][&sort=<count>][&limit=]`: the
+  groups, named clients or types with the most of one count (default `requests`; any count above)
+  over the window, most first, ties by cache and name (default limit 20, at most 1000). Groups also
   carry `storage_bytes` and `objects` now, and `sort=storage_bytes` or `sort=objects` (groups
   only) ranks them by what they hold now, with their counts over the window beside (zero for a
   group nobody asked for in it).
@@ -136,16 +204,19 @@ Unix epoch, and are rounded down to their bucket. A bad parameter is 400 with
     {
       "cache": "npm", "ecosystem": "npm", "configured": true, "storage_bytes": 734003200,
       "objects": 5120,
+      "history_start": { "hour": "2026-11-22T11:00:00Z", "day": "2026-11-02T00:00:00Z" },
       "24h": { "requests": 18211, "hits": 16020, "misses": 1803, "revalidated": 310,
                "stale": 0, "coalesced": 41, "negative": 37, "errors": 0,
                "bytes_served": 9321000000, "upstream_bytes": 812000000,
-               "upstream_errors": 2, "evictions": 0 },
+               "upstream_errors": 2, "evictions": 0, "upstream_requests": 2190,
+               "upstream_not_found": 44, "saves": 0, "saved_bytes": 0, "refetched": 120 },
       "7d": { "...": "..." }, "30d": { "...": "..." }
     }
   ],
   "total": { "24h": { "...": "..." }, "7d": { "...": "..." }, "30d": { "...": "..." },
              "storage_bytes": 901000000, "storage_bytes_cached": 734003200,
-             "objects": 5120 }
+             "objects": 5120,
+             "history_start": { "hour": "2026-11-22T11:00:00Z", "day": "2026-11-02T00:00:00Z" } }
 }
 ```
 

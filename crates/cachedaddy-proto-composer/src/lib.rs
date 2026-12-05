@@ -129,6 +129,7 @@ impl Composer {
             rewrite: false,
             group: Some(mirror.package.to_owned()),
             fresh_after: Vec::new(),
+            stats_type: None,
         })
     }
 
@@ -179,6 +180,7 @@ impl Composer {
             rewrite,
             group,
             fresh_after: Vec::new(),
+            stats_type: None,
         }
     }
 
@@ -220,6 +222,7 @@ impl Composer {
             rewrite: false,
             group: None,
             fresh_after: Vec::new(),
+            stats_type: None,
         })
     }
 
@@ -347,6 +350,7 @@ impl cachedaddy_api::Protocol for Composer {
                 rewrite: false,
                 group: Some(package.to_owned()),
                 fresh_after: Vec::new(),
+                stats_type: None,
             },
         })
     }

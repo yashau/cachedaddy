@@ -98,8 +98,27 @@ pub(crate) fn schemas() -> Map<String, Value> {
         object(
             counts,
             &counts_required,
-            "What a cache, group or client did over a window or in a bucket. `upstream_bytes`, \
-             `upstream_errors`, `evictions` and `storage_bytes` are counted per cache only.",
+            "What a cache, group, client or type did over a window or in a bucket. \
+             `evictions` and `storage_bytes` are counted per cache only; client and type rows \
+             have no upstream counts, and only cache and group rows have saves.",
+        ),
+    );
+    schemas.insert(
+        "HistoryStart".to_owned(),
+        object(
+            Map::from_iter([
+                (
+                    "hour".to_owned(),
+                    time("the earliest hourly bucket kept (the current one if none is stored)"),
+                ),
+                (
+                    "day".to_owned(),
+                    time("the earliest daily bucket kept (today if none is stored)"),
+                ),
+            ]),
+            &["hour", "day"].map(str::to_owned),
+            "Where the history begins: the bucket it started in, or the oldest retention kept. \
+             A window reaching back before it counts only from it.",
         ),
     );
     let mut cache = Map::new();
@@ -114,6 +133,7 @@ pub(crate) fn schemas() -> Map<String, Value> {
     );
     cache.insert("storage_bytes".to_owned(), count());
     cache.insert("objects".to_owned(), count());
+    cache.insert("history_start".to_owned(), reference("HistoryStart"));
     for window in WINDOWS {
         cache.insert(window.to_owned(), reference("Counts"));
     }
@@ -121,9 +141,9 @@ pub(crate) fn schemas() -> Map<String, Value> {
         "CacheSummary".to_owned(),
         object(
             cache,
-            &["cache", "ecosystem", "configured"].map(str::to_owned),
-            "One cache: its storage and objects now (configured caches only) and its counts per \
-             window.",
+            &["cache", "ecosystem", "configured", "history_start"].map(str::to_owned),
+            "One cache: its storage and objects now (configured caches only), where its history \
+             begins, and its counts per window.",
         ),
     );
     let mut total = Map::new();
@@ -133,6 +153,7 @@ pub(crate) fn schemas() -> Map<String, Value> {
     for name in ["storage_bytes", "storage_bytes_cached", "objects"] {
         total.insert(name.to_owned(), count());
     }
+    total.insert("history_start".to_owned(), reference("HistoryStart"));
     let total_required: Vec<String> = total.keys().cloned().collect();
     schemas.insert(
         "Total".to_owned(),
@@ -140,7 +161,8 @@ pub(crate) fn schemas() -> Map<String, Value> {
             total,
             &total_required,
             "Every cache together: `storage_bytes` counts every blob once, orphans included; \
-             `storage_bytes_cached` adds up the caches' sizes.",
+             `storage_bytes_cached` adds up the caches' sizes; `history_start`, where the \
+             earliest cache's history begins.",
         ),
     );
     schemas.insert(
@@ -185,6 +207,15 @@ pub(crate) fn schemas() -> Map<String, Value> {
                     "client".to_owned(),
                     nullable("the named client asked for, if any"),
                 ),
+                ("type".to_owned(), nullable("the type asked for, if any")),
+                (
+                    "history_start".to_owned(),
+                    time(
+                        "the earliest bucket of the period kept, of the cache asked for or of \
+                         any (the current one if none is stored); points before it are zeros \
+                         for want of history, not of traffic",
+                    ),
+                ),
                 (
                     "points".to_owned(),
                     json!({ "type": "array", "items": reference("Point") }),
@@ -198,6 +229,8 @@ pub(crate) fn schemas() -> Map<String, Value> {
                 "cache",
                 "group",
                 "client",
+                "type",
+                "history_start",
                 "points",
             ]
             .map(str::to_owned),
@@ -209,12 +242,12 @@ pub(crate) fn schemas() -> Map<String, Value> {
         with_counts(
             &[
                 ("cache", string("the cache")),
-                ("name", string("the group or the named client")),
+                ("name", string("the group, the named client or the type")),
             ],
             &["cache", "name"],
             &[("objects", count())],
-            "One group or named client and its counts over the window; a group also with its \
-             storage and objects now.",
+            "One group, named client or type and its counts over the window; a group also with \
+             its storage and objects now.",
         ),
     );
     schemas.insert(
@@ -223,7 +256,7 @@ pub(crate) fn schemas() -> Map<String, Value> {
             Map::from_iter([
                 (
                     "by".to_owned(),
-                    json!({ "type": "string", "enum": ["group", "client"] }),
+                    json!({ "type": "string", "enum": ["group", "client", "type"] }),
                 ),
                 (
                     "window".to_owned(),
@@ -327,9 +360,13 @@ pub(crate) fn parameter(name: &str) -> Option<(&'static str, Value)> {
             "one named client's rows in place of the caches'",
             json!({ "type": "string" }),
         ),
+        "type" => (
+            "one type's rows (an OCI `manifest` or `blob`...) in place of the caches'",
+            json!({ "type": "string" }),
+        ),
         "by" => (
-            "rank groups or named clients (default `group`)",
-            json!({ "type": "string", "enum": ["group", "client"] }),
+            "rank groups, named clients or types (default `group`)",
+            json!({ "type": "string", "enum": ["group", "client", "type"] }),
         ),
         "window" => (
             "the window counted (default `24h`)",

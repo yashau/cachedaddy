@@ -228,6 +228,7 @@ fn plan(
         rewrite,
         group,
         fresh_after: Vec::new(),
+        stats_type: None,
     }
 }
 

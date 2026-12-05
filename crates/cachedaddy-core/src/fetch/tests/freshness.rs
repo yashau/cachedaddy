@@ -88,7 +88,31 @@ async fn a_304_renews_the_entry() {
     assert!(after.fetched_at > before.fetched_at, "renewed");
     assert_eq!(h.metric("cachedaddy_revalidations_total"), 1);
     assert_eq!(h.metric("cachedaddy_not_modified_total"), 1);
+    let stats = counted(&h, 2).await;
+    assert_eq!(
+        (
+            stats.misses,
+            stats.revalidated,
+            stats.refetched,
+            stats.upstream_requests
+        ),
+        (1, 1, 0, 2),
+        "the 304 is an upstream request and a revalidation, not a miss"
+    );
     h.stop().await;
+}
+
+/// The cache's stats totals once they count `requests` (a response is counted as its body
+/// ends, which the client may see first), or after a few seconds.
+async fn counted(h: &Harness, requests: u64) -> cachedaddy_api::StatsCounts {
+    for _ in 0..200 {
+        let stats = h.metrics.stats.totals("test");
+        if stats.requests >= requests {
+            return stats;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    h.metrics.stats.totals("test")
 }
 
 #[tokio::test]
@@ -121,6 +145,17 @@ async fn a_200_on_revalidation_replaces_the_entry() {
     let seen = h.upstream.seen("/changing");
     assert_eq!(seen[1].headers["if-none-match"], "\"v1\"");
     assert_eq!(h.get("/m/changing").await.text(), "version 3");
+    let stats = counted(&h, 3).await;
+    assert_eq!(
+        (
+            stats.misses,
+            stats.revalidated,
+            stats.refetched,
+            stats.upstream_requests
+        ),
+        (3, 0, 2, 3),
+        "two misses replaced their stale copy"
+    );
     h.stop().await;
 }
 

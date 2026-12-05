@@ -238,6 +238,7 @@ impl cachedaddy_api::Protocol for Galaxy {
             rewrite: document,
             group,
             fresh_after: Vec::new(),
+            stats_type: None,
         })
     }
 
