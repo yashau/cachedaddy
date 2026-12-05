@@ -15,8 +15,8 @@ use std::time::{Duration, SystemTime};
 
 use cachedaddy_api::{
     BlobSummary, BoxFuture, BoxStream, BudgetGrant, BudgetTake, Bytes, CacheKey, CacheName, Digest,
-    Entry, EntryKey, EntrySummary, Error, EvictionView, GroupUsage, MetadataStore, Orphan, Result,
-    StatsFlush, StatsQuery, StatsRow, Touch, UsageOrder, Victims,
+    Entry, EntryKey, EntrySummary, Error, EvictionView, GroupUsage, MetadataCondition,
+    MetadataStore, Orphan, Result, StatsFlush, StatsQuery, StatsRow, Touch, UsageOrder, Victims,
 };
 use futures_core::Stream;
 use tokio::sync::{mpsc, watch};
@@ -313,5 +313,11 @@ impl MetadataStore for Releasable {
 
     fn exclusive(&self) -> bool {
         self.exclusive
+    }
+
+    /// The store's own; released, the default (readiness is the draining's to drop).
+    fn condition(&self) -> MetadataCondition {
+        self.store()
+            .map_or_else(|_| MetadataCondition::default(), |store| store.condition())
     }
 }

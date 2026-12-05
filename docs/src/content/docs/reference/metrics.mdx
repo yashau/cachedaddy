@@ -61,8 +61,11 @@ See [upstreams that slow the cache down](/concepts/fetcher/slow-down).
 
 | Metric | Type | Unit | Attributes | Meaning |
 |---|---|---|---|---|
-| `cachedaddy.disk_full` | counter | | `cache`, `ecosystem`, `stage` (`spool`, `blob`) | Writes that found the disk full; each failed its commit and woke the evictor. |
+| `cachedaddy.disk_full` | counter | | `cache`, `ecosystem`, `stage` (`spool`, `blob`, `metadata`) | Writes that found the disk full; each failed its commit and woke the evictor. |
 | `cachedaddy.writes_refused` | counter | | `cache`, `ecosystem`, `stage` (`spool`, `blob`) | Writes refused before they started, for want of room above the evictor's free-space mark. |
+| `cachedaddy.metadata.in_service` | gauge | | none | 1 while the metadata store answers calls; 0 while it is out of service after a write failed, being opened again (`/readyz` is not ready then). |
+| `cachedaddy.metadata.writes_refused` | counter | | none | Metadata writes refused for want of room on the store's disk, each failing alone and changing nothing while the store stayed in service: a fetch then is served, not stored. |
+| `cachedaddy.metadata.outages` | counter | | none | Times the metadata store went out of service after a write failed, until it was opened again with no restart. |
 | `cachedaddy.variants` | counter | | `cache`, `ecosystem`, `coding` (`zstd`, `br`, `gzip`) | Coded variants of a compressible document derived and stored. |
 | `cachedaddy.min_age.withheld` | counter | | `cache`, `ecosystem`, `what` (`version`, `artefact`, `listing`), `mode` (`enforce`, `report`) | What a minimum release age held back, or in `report` mode would have. |
 | `cachedaddy.denied` | counter | | `cache`, `ecosystem`, `what` | What a denylist held back, counted as `cachedaddy.min_age.withheld` counts it. |
