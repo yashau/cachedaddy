@@ -12,7 +12,7 @@ A `[[cache]]` is one cache: a protocol plugin (its `type`) answering on some hos
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `name` | name | required | Unique among caches. Metrics, logs and overrides name the cache by it. |
-| `type` | string | required | The protocol plugin: `actions`, `apk`, `apt`, `arch`, `composer`, `conda`, `cpan`, `crates`, `cran`, `freebsd`, `git`, `go`, `helm`, `hex`, `http`, `huggingface`, `maven`, `npm`, `nuget`, `oci`, `pub`, `pypi`, `rpm`, `rubygems`, `swift`, `terraform` or `tuf` (in a default build). |
+| `type` | string | required | The protocol plugin: `actions`, `apk`, `apt`, `arch`, `composer`, `conan`, `conda`, `cpan`, `crates`, `cran`, `freebsd`, `git`, `go`, `helm`, `hex`, `http`, `huggingface`, `maven`, `npm`, `nuget`, `oci`, `pub`, `pypi`, `rpm`, `rubygems`, `swift`, `terraform` or `tuf` (in a default build). |
 | `hosts` | array of hosts | required | The hostnames it answers to; more than one are aliases. At least one. A host and `path_prefix` pair belongs to one cache only. |
 | `path_prefix` | path prefix | `"/"` | The path it answers under on those hosts. |
 | `listeners` | array of strings | every listener | The `[[listener]]`s it answers on, by name (an unnamed listener's name is its address). An empty list is refused. On any other listener the cache does not exist. See [caches per listener](/configuration/caches-per-listener). |

@@ -393,6 +393,7 @@ dependencies = [
  "cachedaddy-proto-apt",
  "cachedaddy-proto-arch",
  "cachedaddy-proto-composer",
+ "cachedaddy-proto-conan",
  "cachedaddy-proto-conda",
  "cachedaddy-proto-cpan",
  "cachedaddy-proto-cran",
@@ -791,6 +792,7 @@ dependencies = [
  "cachedaddy-proto-apt",
  "cachedaddy-proto-arch",
  "cachedaddy-proto-composer",
+ "cachedaddy-proto-conan",
  "cachedaddy-proto-conda",
  "cachedaddy-proto-cpan",
  "cachedaddy-proto-cran",
@@ -933,6 +935,18 @@ dependencies = [
  "httpdate",
  "serde",
  "serde_json",
+ "toml",
+]
+
+[[package]]
+name = "cachedaddy-proto-conan"
+version = "0.0.0-dev"
+dependencies = [
+ "base64 0.23.1",
+ "cachedaddy-api",
+ "http",
+ "md-5",
+ "serde",
  "toml",
 ]
 

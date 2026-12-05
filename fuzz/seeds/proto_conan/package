@@ -1,0 +1,7 @@
+GET /v2/conans/zlib/1.3.1/_/_/revisions/cac0f6daea041b0ccf42934163defb20/packages/c81087b06d1a5beef0ad711fc32d45f7a425a8f3/revisions/d3a7706ae25c74b78bafbb0b63cb5dcf/files/conan_package.tgz
+--
+
+--
+x-checksum-sha1: 9d40a533fb6a11c3d7caf2c0f26be4b744a57924
+x-checksum-sha256: 71c4743237cb93097e67460522be32485e71e75b947c8c2acfa3816bcbd79fff
+

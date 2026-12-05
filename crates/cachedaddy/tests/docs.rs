@@ -13,6 +13,7 @@
     feature = "proto-apt",
     feature = "proto-arch",
     feature = "proto-composer",
+    feature = "proto-conan",
     feature = "proto-conda",
     feature = "proto-cpan",
     feature = "proto-crates",
@@ -183,6 +184,12 @@ path_prefix = "/arch"
 [[cache.repository]]
 path = "/archlinux"
 upstream = "https://geo.mirror.pkgbuild.com"
+
+[[cache]]
+name = "conan"
+type = "conan"
+hosts = ["cache.example.org"]
+path_prefix = "/conan"
 
 [[cache]]
 name = "swift"
