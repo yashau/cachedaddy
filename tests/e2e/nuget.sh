@@ -24,6 +24,13 @@
 #             `dotnet package search` (search) and `dotnet nuget push` (refused with 405).
 #   parallel  on an empty store, E2E_NUGET_PARALLEL restores at once, each with its own
 #             packages folder and HTTP cache: each object fetched upstream once.
+#   minage    the unit restarted with a 3-day `min_age` and a denylist entry (E2E_NUGET_DENIED,
+#             an old version): the versions of E2E_NUGET_YOUNG (a package that releases often)
+#             published in the last 3 days, by nuget.org's registration, are left out of its
+#             version list and registration; a floating restore (`Version="*"`) resolves an
+#             older one, a pin of the newest fails, its .nupkg is 404; the denied version is left
+#             out of its version list, its .nupkg 403, a pin of it fails. Then the unit is
+#             configured as before.
 #   stop      stops the unit and uninstalls it: data, configuration, binary, user.
 # Needs sudo on the server; curl, jq and python3 on the client. Usage: nuget.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
@@ -45,6 +52,8 @@ SDK=${E2E_NUGET_SDK:-10.0.404}
 # The project's packages: `<id>=<version>` each.
 PACKAGES=${E2E_NUGET_PACKAGES:-Newtonsoft.Json=13.0.3 Serilog=4.3.1 Serilog.Sinks.Console=6.1.1 Polly=8.9.1 Microsoft.Extensions.Hosting=10.0.15}
 PARALLEL=${E2E_NUGET_PARALLEL:-16}
+YOUNG=${E2E_NUGET_YOUNG:-AWSSDK.Core}
+DENIED=${E2E_NUGET_DENIED:-Newtonsoft.Json@13.0.2}
 DATA=/var/lib/$E2E_UNIT
 
 upstream_fetches() { # upstream requests of every cache so far
@@ -62,6 +71,56 @@ done
 sudo systemctl start "$unit"
 EOF
   wait_ready
+}
+
+# Writes the unit's configuration, with the cache settings given (one per line) added to its
+# cache, and restarts it if it runs.
+configure() { # [<settings>]
+  on_server "$E2E_UNIT" "$PORT" "$E2E_ADMIN" "$HOST" "${1:-}" <<'EOF'
+set -eu
+unit=$1 port=$2 admin=$3 host=$4 extra=$5
+user=$unit
+config=$(mktemp -p "$HOME")
+cat >"$config" <<TOML
+[log]
+format = "json"
+
+[limits]
+memory = "512MiB"
+
+[admin]
+address = "$admin"
+
+[shutdown]
+grace = "10s"
+
+[spool]
+path = "/var/lib/$unit/spool"
+
+[[listener]]
+address = "0.0.0.0:$port"
+max_connections = 1024
+
+[[cache]]
+name = "nuget"
+type = "nuget"
+hosts = ["$host"]
+path_prefix = "/nuget"
+$extra
+
+[blob]
+type = "fs"
+path = "/var/lib/$unit/blobs"
+
+[metadata]
+type = "redb"
+path = "/var/lib/$unit/metadata.redb"
+TOML
+sudo install -m 0640 -o root -g "$user" "$config" "/etc/$unit/config.toml"
+rm -- "$config"
+sudo -u "$user" "/usr/local/lib/$unit/cachedaddy" check-config --config "/etc/$unit/config.toml" >/dev/null
+if systemctl is-active -q "$unit"; then sudo systemctl restart "$unit"; fi
+EOF
 }
 
 # The access lines since a time, summarised: requests by kind of link and result.
@@ -123,44 +182,6 @@ id "$user" >/dev/null 2>&1 ||
 sudo install -d -m 0755 "/usr/local/lib/$unit"
 sudo install -m 0755 "$binary" "/usr/local/lib/$unit/cachedaddy"
 sudo install -d -m 0750 -o root -g "$user" "/etc/$unit"
-config=$(mktemp -p "$HOME")
-cat >"$config" <<TOML
-[log]
-format = "json"
-
-[limits]
-memory = "512MiB"
-
-[admin]
-address = "$admin"
-
-[shutdown]
-grace = "10s"
-
-[spool]
-path = "/var/lib/$unit/spool"
-
-[[listener]]
-address = "0.0.0.0:$port"
-max_connections = 1024
-
-[[cache]]
-name = "nuget"
-type = "nuget"
-hosts = ["$host"]
-path_prefix = "/nuget"
-
-[blob]
-type = "fs"
-path = "/var/lib/$unit/blobs"
-
-[metadata]
-type = "redb"
-path = "/var/lib/$unit/metadata.redb"
-TOML
-sudo install -m 0640 -o root -g "$user" "$config" "/etc/$unit/config.toml"
-rm -- "$config"
-sudo -u "$user" "/usr/local/lib/$unit/cachedaddy" check-config --config "/etc/$unit/config.toml" >/dev/null
 sudo tee "/etc/systemd/system/$unit.service" >/dev/null <<UNIT
 [Unit]
 Description=cachedaddy NuGet end-to-end cache
@@ -189,6 +210,7 @@ UNIT
 sudo systemctl daemon-reload
 sudo systemctl enable -q "$unit"
 EOF
+    configure
     fresh_store
     check $? "nuget: $E2E_UNIT serves on $BASE"
     ;;
@@ -384,6 +406,76 @@ EOF
     echo "  objects $distinct, fetched upstream $fetched, upstream requests $((after - before))"
     [ "$distinct" -gt 0 ] && [ "$misses" = 0 ] && [ "$fetched" = "$distinct" ]
     check $? "nuget: $PARALLEL parallel cold restores fetched each object upstream once ($distinct)"
+    ;;
+
+  minage)
+    configure "min_age = { age = \"3d\" }
+deny = [\"$DENIED\"]"
+    wait_ready
+    on_client "$DIR" "$BASE" "$YOUNG" "$DENIED" <<'EOF'
+set -uo pipefail
+base=$HOME/$1 cache=$2 young=$3 denied=$4
+export DOTNET_ROOT=$base/sdk PATH=$base/sdk:$PATH DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 \
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1
+id=$(tr '[:upper:]' '[:lower:]' <<<"$young")
+flat=$cache/nuget/flat/https/api.nuget.org/v3-flatcontainer
+hive=https://api.nuget.org/v3/registration5-gz-semver2
+cutoff=$(date -u -d '3 days ago' +%Y-%m-%dT%H:%M:%S)
+fail=0
+# The versions nuget.org's registration dates within the last 3 days: on the last page, inlined or
+# linked.
+index=$(curl -fsS --compressed "$hive/$id/index.json")
+page=$(jq -c '.items[-1]' <<<"$index")
+if ! jq -e '.items' <<<"$page" >/dev/null; then
+  page=$(curl -fsS --compressed "$(jq -r '."@id"' <<<"$page")")
+fi
+young_versions=$(jq -r --arg c "$cutoff" '.items[].catalogEntry | select(.listed != false and .published > $c) |
+  .version | ascii_downcase | sub("\\+.*"; "")' <<<"$page")
+newest_direct=$(curl -fsS "https://api.nuget.org/v3-flatcontainer/$id/index.json" | jq -r '.versions[-1]')
+listed=$(curl -fsS "$flat/$id/index.json")
+echo "  $young: newest $newest_direct directly, $(jq -r '.versions[-1]' <<<"$listed") through the cache; published since $cutoff: $(echo $young_versions)"
+[ -n "$young_versions" ] || { echo "  no release of $young in the last 3 days: pick another E2E_NUGET_YOUNG"; exit 1; }
+for version in $young_versions; do
+  jq -e --arg v "$version" '.versions | index($v)' <<<"$listed" >/dev/null && { echo "  $version is still listed"; fail=1; }
+done
+registered=$(curl -fsS --compressed "$cache/nuget/registration/https/api.nuget.org/v3/registration5-gz-semver2/$id/index.json")
+echo "  its registration through the cache: $(jq '[.items[].count] | add' <<<"$registered") versions in $(jq '.items | length' <<<"$registered") pages"
+# A restore of `*` resolves an older one, a pin of the newest fails.
+restore() { # <run> <id> <version>
+  local work=$base/runs/minage-$1
+  if [ -d "$work" ]; then rm -r -- "$work"; fi
+  mkdir -p "$work" && cd "$work" || return 1
+  printf '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>%s</TargetFramework></PropertyGroup><ItemGroup><PackageReference Include="%s" Version="%s" /></ItemGroup></Project>\n' \
+    "$(sed -n 's:.*<TargetFramework>\(.*\)</TargetFramework>.*:\1:p' "$base/project/app.csproj")" "$2" "$3" >app.csproj
+  printf '<configuration><packageSources><clear /><add key="feed" value="%s" allowInsecureConnections="true" /></packageSources></configuration>\n' "$cache/nuget/v3/index.json" >nuget.config
+  DOTNET_CLI_HOME=$work/home NUGET_PACKAGES=$work/packages NUGET_HTTP_CACHE_PATH=$work/http-cache \
+    HTTPS_PROXY=http://127.0.0.1:9 https_proxy=http://127.0.0.1:9 \
+    flock /tmp/cachedaddy-client.lock dotnet restore >restore.log 2>&1
+}
+if restore float "$young" '*'; then
+  resolved=$(ls "$base/runs/minage-float/packages/$id")
+  echo "  a restore of $young * through the cache: $resolved"
+  for version in $young_versions; do [ "$resolved" != "$version" ] || fail=1; done
+else echo "  a restore of $young * failed: $(grep -m1 -E 'error' "$base/runs/minage-float/restore.log")"; fail=1; fi
+pin=$(head -1 <<<"$(sort -V -r <<<"$young_versions")")
+if restore pin "$young" "[$pin]"; then echo "  a pin of $pin resolved"; fail=1
+else echo "  a pin of $pin: $(grep -m1 -o 'NU1[0-9]*: .*' "$base/runs/minage-pin/restore.log")"; fi
+code=$(curl -sS -o /dev/null -w '%{http_code}' "$flat/$id/$pin/$id.$pin.nupkg")
+echo "  $id.$pin.nupkg: $code"; [ "$code" = 404 ] || fail=1
+# The denied version: out of its list, its package 403, a pin of it fails.
+did=$(tr '[:upper:]' '[:lower:]' <<<"${denied%@*}") dversion=${denied##*@}
+curl -fsS "$flat/$did/index.json" | jq -e --arg v "$dversion" '.versions | index($v)' >/dev/null &&
+  { echo "  $denied is still listed"; fail=1; }
+code=$(curl -sS -o /dev/null -w '%{http_code}' "$flat/$did/$dversion/$did.$dversion.nupkg")
+echo "  $did.$dversion.nupkg (denied): $code"; [ "$code" = 403 ] || fail=1
+if restore deny "${denied%@*}" "[$dversion]"; then echo "  a pin of $denied resolved"; fail=1
+else echo "  a pin of $denied: $(grep -m1 -o 'NU1[0-9]*: .*' "$base/runs/minage-deny/restore.log")"; fi
+cd "$base" && for run in float pin deny; do rm -r -- "$base/runs/minage-$run"; done
+exit "$fail"
+EOF
+    check $? "nuget: with min_age and deny, young and denied versions left out, resolved around, refused"
+    configure
+    wait_ready
     ;;
 
   stop)
