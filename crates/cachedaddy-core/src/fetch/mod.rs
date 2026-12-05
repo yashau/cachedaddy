@@ -70,7 +70,8 @@ use self::answers::{held_response, missing, plain, remembered, with_outcome, wit
 use self::cache_control::set_cache_control;
 use self::fields::{
     entry_headers, header_map, kept_headers, length, none_match, renewed_headers, served_etag,
-    served_headers, stored_headers, streaming_head, unmodified_since, validators, with_kept,
+    served_headers, stored_headers, streamed_not_modified, streaming_head, unmodified_since,
+    validators, with_kept,
 };
 use self::flight::Flight;
 use self::hot::Hot;

@@ -3,12 +3,13 @@
 
 use std::time::SystemTime;
 
-use cachedaddy_api::{Checksum, Entry, Headers, Plan, Validators};
-use http::{HeaderMap, HeaderName, HeaderValue, header};
+use cachedaddy_api::{Checksum, Entry, Headers, Method, Plan, Request, Validators};
+use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 
 use super::Inner;
 use super::cache_control::set_cache_control;
 use super::flight::Head;
+use crate::body::Body;
 use crate::route::Route;
 
 /// Upstream fields stored with an entry and replayed to clients. Validators are kept apart, and
@@ -207,6 +208,41 @@ pub(super) fn unmodified_since(last_modified: Option<&str>, since: &str) -> bool
         return false;
     };
     since <= SystemTime::now() && modified <= since
+}
+
+/// A `304` for `request` if its conditionals hold against `headers`, the fields a body still
+/// arriving is served with: `If-None-Match` against their `ETag`, or, without it, a GET's or
+/// HEAD's `If-Modified-Since` against their `Last-Modified`, as for a stored entry. The head is
+/// known before the body, so the client waits for neither the rest of it nor its commit.
+pub(super) fn streamed_not_modified(
+    request: &Request,
+    headers: &HeaderMap,
+) -> Option<http::Response<Body>> {
+    let field = |name| {
+        headers
+            .get(name)
+            .and_then(|v: &HeaderValue| v.to_str().ok())
+    };
+    let holds = match request.headers.get("if-none-match") {
+        Some(value) => field(header::ETAG).is_some_and(|etag| none_match(value, etag)),
+        None => {
+            matches!(request.method, Method::Get | Method::Head)
+                && request
+                    .headers
+                    .get("if-modified-since")
+                    .is_some_and(|since| unmodified_since(field(header::LAST_MODIFIED), since))
+        }
+    };
+    if !holds {
+        return None;
+    }
+    let mut headers = headers.clone();
+    headers.remove(header::CONTENT_LENGTH);
+    headers.remove(header::ACCEPT_RANGES);
+    let mut response = http::Response::new(Body::empty());
+    *response.status_mut() = StatusCode::NOT_MODIFIED;
+    *response.headers_mut() = headers;
+    Some(response)
 }
 
 /// The fields an entry is served with: its stored ones but those the core keeps for itself

@@ -21,11 +21,12 @@ use super::hot::{Hot, ServedHead, hit_headers};
 use super::length;
 use super::memory::Cached;
 use super::range::Wanted;
+use super::unmodified_since;
 use super::upstream::Failure;
 use super::{Counted, Held, Inner, Job, Lookup, aged, attributes};
 use super::{header_map, heavy, held_response};
 use super::{missing, none_match, plain, range};
-use super::{remembered, room, stale_allowed, stored_headers, unmodified_since};
+use super::{remembered, room, stale_allowed, stored_headers, streamed_not_modified};
 use super::{with_outcome, with_served};
 use crate::body::Body;
 use crate::handler::Response;
@@ -648,6 +649,9 @@ impl Inner {
         streaming: Streaming,
     ) -> Response {
         let head = Arc::clone(&streaming.head);
+        if let Some(response) = streamed_not_modified(request, &head.headers) {
+            return response;
+        }
         let mut headers = head.headers.clone();
         let if_range_holds = request.headers.get("if-range").is_none_or(|value| {
             [header::ETAG, header::LAST_MODIFIED]

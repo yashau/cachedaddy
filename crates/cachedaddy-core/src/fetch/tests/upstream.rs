@@ -272,6 +272,20 @@ pub(super) async fn upstream_answer(
                 data_body(len, Some(Arc::clone(&state))),
             )
         }
+        // `/gated` with validators, for a conditional request that joins it mid-body.
+        ["gated-tagged", len] => {
+            let len: u64 = len.parse().unwrap();
+            let length = len.to_string();
+            reply(
+                200,
+                &[
+                    ("content-length", &length),
+                    ("etag", "\"g1\""),
+                    ("last-modified", "Sat, 01 Jan 2022 00:00:00 GMT"),
+                ],
+                data_body(len, Some(Arc::clone(&state))),
+            )
+        }
         // `/gated` without a length: only the stream's end says whether the body is whole.
         ["gated-chunked", len] => {
             let len: u64 = len.parse().unwrap();

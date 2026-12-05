@@ -34,7 +34,7 @@ use super::spool::Spool;
 use super::stream::next;
 use super::{
     Held, Inner, attributes, length, none_match, once, plain, served_etag, served_headers,
-    set_cache_control, spool_body, unmodified_since,
+    set_cache_control, spool_body, streamed_not_modified, unmodified_since,
 };
 use crate::body::Body;
 use crate::handler::Response;
@@ -443,7 +443,7 @@ impl Inner {
             _ => None,
         };
         let mut body = None;
-        if let Some(coding) = decoder {
+        if decoder.is_some() {
             headers.remove(header::CONTENT_ENCODING);
             if let Some(etag) = headers
                 .get(header::ETAG)
@@ -453,6 +453,11 @@ impl Inner {
             {
                 headers.insert(header::ETAG, etag);
             }
+        }
+        if let Some(response) = streamed_not_modified(request, &headers) {
+            return response;
+        }
+        if let Some(coding) = decoder {
             if request.method != Method::Head {
                 let Some(decoding) = self.memory.reserve(coding.decoder_memory()).await else {
                     return plain(
