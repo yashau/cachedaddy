@@ -105,6 +105,8 @@ impl Registry {
         registry.protocol.add(cachedaddy_proto_chef::Factory);
         #[cfg(feature = "proto-composer")]
         registry.protocol.add(cachedaddy_proto_composer::Factory);
+        #[cfg(feature = "proto-conan")]
+        registry.protocol.add(cachedaddy_proto_conan::Factory);
         #[cfg(feature = "proto-conda")]
         registry.protocol.add(cachedaddy_proto_conda::Factory);
         #[cfg(feature = "proto-cpan")]

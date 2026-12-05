@@ -1,0 +1,6 @@
+GET /v2/users/authenticate
+authorization: Basic Y2k6dG9rZW4=
+--
+
+--
+
