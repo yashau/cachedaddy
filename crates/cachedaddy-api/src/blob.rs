@@ -3,6 +3,7 @@
 use std::fmt::Debug;
 use std::fs::File;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::{BoxFuture, BoxStream, ByteStream, Digest, Result};
 
@@ -124,6 +125,25 @@ pub trait BlobStore: Send + Sync + Debug {
     /// default is no.
     fn open_reads_outlive_delete(&self) -> bool {
         false
+    }
+
+    /// Whether a delete now could not cut a read in any process: this one, or another sharing
+    /// the store (a replica, or the old process of a handover), whatever the metadata store.
+    /// Yes means every process reading it keeps the bytes of a read already open when any of
+    /// them deletes the object, and a read not yet open finds the object gone (the core then
+    /// fetches it again). The evictor, short of room, then deletes orphans of any age that
+    /// nothing in this process uses, instead of keeping those younger than
+    /// `[eviction] orphan_grace_min`. A process sharing the store that has given no sign of
+    /// itself for `silent` is taken to be gone. The sweep asks after it lists the orphans it
+    /// would delete early, so a process that started reading before the listing counts. The
+    /// default is no.
+    ///
+    /// # Errors
+    ///
+    /// The backend's error; the sweep then keeps the orphans younger than the floor.
+    fn every_read_outlives_delete(&self, silent: Duration) -> BoxFuture<'_, Result<bool>> {
+        let _ = silent;
+        Box::pin(std::future::ready(Ok(false)))
     }
 }
 

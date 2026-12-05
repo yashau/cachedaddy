@@ -144,7 +144,7 @@ async fn eventually(mut done: impl AsyncFnMut() -> bool) {
 // The store fixture: redb and filesystem blobs, and a fetcher for the pins and the hot index.
 
 struct Store {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     blob: Arc<dyn BlobStore>,
     metadata: Arc<dyn MetadataStore>,
     fetcher: Fetcher,
@@ -183,7 +183,7 @@ impl Store {
         )
         .unwrap();
         Self {
-            _dir: dir,
+            dir,
             blob,
             metadata,
             fetcher,
