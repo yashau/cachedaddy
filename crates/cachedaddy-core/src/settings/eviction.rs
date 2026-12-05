@@ -50,7 +50,9 @@ pub struct Eviction {
     /// How much the blob store may hold, orphans included, for a store that cannot report its
     /// room (an S3 bucket with a quota), or to keep a filesystem store from filling its disk: its
     /// room is then this less every stored blob's bytes (the lesser of that and the disk's own,
-    /// on a filesystem). Unset: the store's own report only.
+    /// on a filesystem). Admission closes for it as for a disk (the docs, *Never full*): short of
+    /// `free_space_low` of it with nothing the sweep may free, or within `free_space_min` of it.
+    /// Unset: the store's own report only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capacity: Option<ByteSize>,
 }

@@ -60,6 +60,9 @@ pub(crate) struct Reservations {
     closed: AtomicBool,
     /// Misses passed through uncached since admission last closed.
     passed_through: AtomicU64,
+    /// The blob store holds more than `[eviction] capacity` less its mark, as the evictor's
+    /// watch last measured.
+    capacity_short: AtomicBool,
 }
 
 /// Why a write under way was abandoned: the disk holding it fell below the free-space floor
@@ -159,6 +162,17 @@ impl Reservations {
     /// Whether admission is closed: no new write starts.
     pub(crate) fn closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
+    }
+
+    /// Whether the blob store is short of room within `[eviction] capacity`: while admission is
+    /// closed too, no new blob is stored, whatever room the disk has (`fetch/room.rs`).
+    pub(crate) fn capacity_short(&self) -> bool {
+        self.capacity_short.load(Ordering::Acquire)
+    }
+
+    /// The evictor's watch measured the room within `[eviction] capacity`.
+    pub(crate) fn set_capacity_short(&self, short: bool) {
+        self.capacity_short.store(short, Ordering::Release);
     }
 
     /// A miss was passed through uncached while admission was closed.

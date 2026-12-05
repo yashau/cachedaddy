@@ -629,6 +629,24 @@ fn the_token_goes_to_the_api_alone() {
 }
 
 #[test]
+fn release_downloads_follow_github_to_its_asset_storage() {
+    let upstream = UpstreamRequest {
+        method: Method::Get,
+        url: "https://github.com/o/r/releases/download/v1/x.tar.gz".to_owned(),
+        headers: Headers::new(),
+    };
+    // Without `fetch.redirect_hosts`: the preset names the host its downloads redirect to.
+    assert_eq!(
+        cache("preset = 'github-releases'").redirect_hosts(&upstream),
+        ["release-assets.githubusercontent.com"]
+    );
+    assert_eq!(
+        cache("preset = 'github-api'").redirect_hosts(&upstream),
+        [] as [&str; 0]
+    );
+}
+
+#[test]
 fn a_refused_release_json_is_remembered_and_nothing_else_is() {
     let http = cache("preset = 'github-releases'");
     let json = plan(&http, "/-/api/repos/o/r/releases/tags/v1").unwrap();

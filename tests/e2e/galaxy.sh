@@ -16,6 +16,11 @@
 #             (nothing fetched upstream); the installed files equal to the direct run's.
 #   parallel  on an empty store, E2E_GALAXY_PARALLEL installs at once, each into its own
 #             directory: every object the cache keys fetched once.
+#   min-age   a second cache below /held (min_age E2E_GALAXY_HELD_DAYS days, denying
+#             E2E_GALAXY_DENY): ansible-galaxy installs E2E_GALAXY_HELD through it and gets the
+#             newest release created before the cutoff (worked out from upstream's own pages);
+#             upstream's newest, when younger, is left out of the pages and its document and
+#             artefact are 404; the denied version's artefact is 403 and out of the pages.
 #   extras    the API root offers v3 alone and `role install` says so; a version's
 #             download_url names the cache; `collection download` through the cache gives
 #             artefacts byte for byte equal to upstream's; an artefact the cache has not seen is
@@ -49,6 +54,11 @@ COLLECTIONS=${E2E_GALAXY_COLLECTIONS:-community.docker ansible.posix community.c
 # A version `extras` asks for by its artefact before any client read its document.
 LONE=${E2E_GALAXY_LONE:-community.general:10.0.0}
 PARALLEL=${E2E_GALAXY_PARALLEL:-16}
+# The minimum release age (in days) of the cache below /held, the collection `min-age` installs
+# through it (one with no dependencies, released often), and the version that cache denies.
+HELD_DAYS=${E2E_GALAXY_HELD_DAYS:-10}
+HELD=${E2E_GALAXY_HELD:-community.general}
+DENY=${E2E_GALAXY_DENY:-community.general:10.0.0}
 # A lock on the client that memory-heavy steps (client, install, parallel) hold, when shared.
 CLIENT_LOCK=${E2E_GALAXY_CLIENT_LOCK:-/tmp/cachedaddy-client.lock}
 DATA=/var/lib/$E2E_UNIT
@@ -59,9 +69,9 @@ misses() { metrics | metric_sum cachedaddy_misses_total 'cache="galaxy"'; }
 
 # Writes the unit's configuration and (re)starts it on its store.
 configure() {
-  on_server "$E2E_UNIT" "$PORT" "$E2E_ADMIN" "$HOST" "$UPSTREAM" <<'EOF'
+  on_server "$E2E_UNIT" "$PORT" "$E2E_ADMIN" "$HOST" "$UPSTREAM" "$HELD_DAYS" "${DENY/:/@}" <<'EOF'
 set -eu
-unit=$1 port=$2 admin=$3 host=$4 upstream=$5
+unit=$1 port=$2 admin=$3 host=$4 upstream=$5 days=$6 deny=$7
 user=$unit
 config=$(mktemp -p "$HOME")
 cat >"$config" <<TOML
@@ -88,6 +98,18 @@ max_connections = 1024
 name = "galaxy"
 type = "galaxy"
 hosts = ["$host"]
+
+[[cache.repository]]
+path = "/galaxy"
+upstream = "$upstream"
+
+[[cache]]
+name = "galaxy-held"
+type = "galaxy"
+hosts = ["$host"]
+path_prefix = "/held"
+min_age = { age = "${days}d" }
+deny = ["$deny"]
 
 [[cache.repository]]
 path = "/galaxy"
@@ -333,6 +355,74 @@ EOF
     # Every object (documents, pages, artefacts) fetched once, however many clients asked.
     [ "$keys" -gt 0 ] && [ "$twice" = 0 ] && [ "$missed" = "$keys" ]
     check $? "galaxy: one upstream fetch per object under $PARALLEL parallel installs"
+    ;;
+
+  min-age)
+    on_client "$DIR" "http://$HOST:$PORT/held/galaxy/" "$UPSTREAM/" "$HELD" "$HELD_DAYS" "$DENY" "$CLIENT_LOCK" <<'EOF'
+set -euo pipefail
+base=$HOME/$1 server=$2 upstream=$3 held=$4 days=$5 deny=$6 lock=$7
+host=${server#*://} && host=${host%%[:/]*}
+ns=${held%%.*} name=${held#*.}
+cd "$base"
+# From upstream's own pages: its newest release, and the newest created before the cutoff.
+read -r newest expected newest_at < <("$base/venv/bin/python" - "$upstream" "$ns" "$name" "$days" <<'PY'
+import datetime, json, sys, urllib.parse, urllib.request
+from packaging.version import InvalidVersion, Version
+def version(text):
+    try:
+        return Version(text)
+    except InvalidVersion:  # semver pre-releases packaging cannot read: never picked anyway
+        return None
+upstream, ns, name, days = sys.argv[1:]
+url = urllib.parse.urljoin(upstream, f"api/v3/collections/{ns}/{name}/versions/?limit=100")
+found = []
+while url:
+    page = json.load(urllib.request.urlopen(url))
+    found += [(version(v["version"]), v["created_at"]) for v in page["data"]]
+    url = page["links"]["next"] and urllib.parse.urljoin(upstream, page["links"]["next"])
+cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=int(days))
+releases = [(v, at) for v, at in found if v is not None and not v.is_prerelease]
+newest = max(releases)
+old = max(v for v, at in releases if datetime.datetime.fromisoformat(at.replace("Z", "+00:00")) < cutoff)
+print(newest[0], old, newest[1])
+PY
+)
+work=$base/work-held
+if [ -d "$work" ]; then rm -r -- "$work"; fi
+env http_proxy=http://127.0.0.1:9 https_proxy=http://127.0.0.1:9 no_proxy="$host"   ANSIBLE_HOME="$work/home" ANSIBLE_GALAXY_CACHE_DIR="$work/home/galaxy_cache"   flock "$lock" "$base/venv/bin/ansible-galaxy" collection install --no-cache --server "$server"   -p "$work/collections" "$held" >held.log 2>&1 || { tail -20 held.log; exit 1; }
+got=$(jq -r .collection_info.version "$work/collections/ansible_collections/$ns/$name/MANIFEST.json")
+rm -r -- "$work"
+echo "  $held: upstream's newest $newest (created $newest_at); expected with ${days}d $expected; installed $got"
+fail=0
+[ "$got" = "$expected" ] || fail=1
+# Every version the cache's pages list, following its links.
+listed=$(url="${server}api/v3/collections/$ns/$name/versions/?limit=100"
+  while [ -n "$url" ] && [ "$url" != null ]; do
+    page=$(curl -fsS "$url") && jq -r '.data[].version' <<<"$page"
+    url=$(jq -r '.links.next' <<<"$page")
+    case $url in /*) url="${server%%/held/*}$url" ;; esac
+  done)
+count=$(grep -c . <<<"$listed")
+echo "  the cache's pages list $count versions"
+artefact() { # <ns> <name> <version>
+  curl -s -o /dev/null -w '%{http_code}'     "${server}api/v3/plugin/ansible/content/published/collections/artifacts/$1-$2-$3.tar.gz"
+}
+if [ "$newest" != "$expected" ]; then
+  doc=$(curl -s -o /dev/null -w '%{http_code}' "${server}api/v3/collections/$ns/$name/versions/$newest/")
+  file=$(artefact "$ns" "$name" "$newest")
+  echo "  the held $newest: document $doc, artefact $file; listed: $(grep -cx "$newest" <<<"$listed" || true)"
+  [ "$doc" = 404 ] && [ "$file" = 404 ] && ! grep -qx "$newest" <<<"$listed" || fail=1
+else
+  echo "  upstream's newest is older than ${days}d: nothing of $held to hold today"
+fi
+d_fqcn=${deny%%:*} d_version=${deny#*:}
+file=$(artefact "${d_fqcn%%.*}" "${d_fqcn#*.}" "$d_version")
+echo "  the denied $deny: artefact $file"
+[ "$file" = 403 ] || fail=1
+if [ "$d_fqcn" = "$held" ] && grep -qx "$d_version" <<<"$listed"; then echo "  $d_version is listed"; fail=1; fi
+exit "$fail"
+EOF
+    check $? "galaxy: min_age and deny: the newest release old enough installed, the held and denied versions refused and unlisted"
     ;;
 
   extras)

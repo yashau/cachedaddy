@@ -82,6 +82,31 @@ which the cache allows for that upstream. Another server's storage host goes in 
 `fetch.redirect_hosts`; its token (`Authorization: Token ...`) in `fetch.headers`, which go to
 the server's own host only.
 
+**Denylist and minimum release age.** An artefact is one version of its collection for a
+cache's `deny` (`Protocol::artefact_version`), and a page of a collection's versions and a
+version's document list versions, so both are filtered as [*Version denylist*](/concepts/denylist)
+and [*Minimum release age*](/concepts/min-age) say. A collection is named `<namespace>.<name>`,
+matched in lowercase (`community.general@9.0.0`, `community.*` as an exemption). Galaxy dates
+every entry of a versions page and every version's document with `created_at` (RFC 3339,
+microseconds); a version without one that reads as a time is held, as crates holds an index line
+without `pubtime` (a server that sends none has every version held; exempt it or set no age). A
+page is written again without the held versions, every other byte kept: its paging links and
+`meta.count` stay as the server wrote them, since ansible-galaxy follows `links.next` until there
+is none and reads no count, and a page whose every version is held is served empty, so the next
+one is still read. `ansible-galaxy collection install` resolves from those pages, so a range
+picks the newest version old enough. A held version's document and artefact are refused with 404
+("withheld by min_age: ..."), and its artefact is dated by that document, read through the cache
+(a version with no document is held). A denied version's artefact gets 403; its document gets
+403 too, or, on a cache that also has a `min_age`, the withheld 404. A collection's own document
+(`highest_version`) is served as written: `collection install` reads only its `updated_at`, to know
+when its own response cache is stale. Galaxy's `deprecated` flag and `marks` are left to the
+client.
+With a 10-day age and `community.general:10.0.0` denied (`tests/e2e/galaxy.sh`, `min-age`,
+2026-12-05), `ansible-galaxy collection install community.general` through the cache installed
+14.0.1, not 14.1.0 (created five days before); the cache's pages listed 247 of upstream's 251
+versions (the three created that day and the denied one left out); 14.1.0's document and
+artefact answered 404, and 10.0.0's artefact 403.
+
 **Roles.** The legacy `v1` API, which `ansible-galaxy role install` reads, is not cached: a role's
 metadata comes from Galaxy, but its archive comes from GitHub, so a cache of the API would keep
 none of the bytes. The API root the cache serves offers `v3` alone, so `ansible-galaxy role

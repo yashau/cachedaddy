@@ -597,7 +597,6 @@ fn check_config_accepts_the_example() {
         r#"upstream = ["https://vuln.go.dev"]"#,
         r#"upstream = ["https://pkg.julialang.org"]"#,
         "rewrite_links = true",
-        r#"redirect_hosts = ["release-assets.githubusercontent.com", "objects.githubusercontent.com"]"#,
     ] {
         assert!(stdout.contains(expanded), "{expanded} not in:\n{stdout}");
     }
