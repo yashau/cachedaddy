@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Unit tests of the Python helper servers the e2e scripts start (auth-logger.py, ipv6-origin.py),
-in process on 127.0.0.1 with nothing else needed: `python3 tests/e2e/helpers_test.py`.
+"""Unit tests of the Python helper servers the e2e scripts start (auth-logger.py, ipv6-origin.py,
+throttle-proxy.py), in process on 127.0.0.1 with nothing else needed: `mise run test:e2e-helpers`
+(part of the gate), or `uv run --no-project python -B helpers_test.py` in this directory.
 
 They check that a CR or LF that reaches a field the helper sends (from the target's answer, or a
-redirect target taken from the request) cannot start a field of its own, and that valid fields
-pass unchanged.
+redirect target or a control parameter taken from the request) cannot start a field of its own,
+and that valid fields pass unchanged.
 """
 
 import http.client
@@ -26,7 +27,8 @@ def load(file, name):
 
 
 def serve(server):
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    # A short poll, so each test's shutdown() returns at once rather than after half a second.
+    threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
     return server.server_address[1]
 
 
@@ -85,6 +87,44 @@ class AuthLogger(unittest.TestCase):
         self.assertEqual(answer.status, 200)
         self.assertIsNone(answer.getheader("set-cookie"))
         self.assertEqual(answer.getheader("x-folded"), "a\tSet-Cookie: x=1")
+
+
+class ThrottleProxy(unittest.TestCase):
+    def proxy(self, answer):
+        proxy = load("throttle-proxy.py", "throttle_proxy")
+        proxy.Handler.log_message = lambda *args: None
+        target = RawTarget(answer)
+        proxy.Handler.routes = [("/", "http://127.0.0.1:%d" % target.port)]
+        server = proxy.http.server.ThreadingHTTPServer(("127.0.0.1", 0), proxy.Handler)
+        server.daemon_threads = True
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return serve(server)
+
+    def test_valid_fields_pass_unchanged(self):
+        port = self.proxy(b'HTTP/1.1 200 OK\r\nETag: "a b"\r\nCache-Control: max-age=1, public\r\n'
+                          b"Content-Length: 2\r\n\r\nok")
+        answer = get(port, "/x")
+        self.assertEqual(answer.status, 200)
+        self.assertEqual(answer.getheader("etag"), '"a b"')
+        self.assertEqual(answer.getheader("cache-control"), "max-age=1, public")
+
+    def test_folded_field_does_not_split_the_answer(self):
+        # An obsolete folded field: the upstream's line break is in the value the proxy reads.
+        port = self.proxy(b"HTTP/1.1 200 OK\r\nETag: a\r\n\tSet-Cookie: x=1\r\n"
+                          b"Content-Length: 2\r\n\r\nok")
+        answer = get(port, "/x")
+        self.assertEqual(answer.status, 200)
+        self.assertIsNone(answer.getheader("set-cookie"))
+        self.assertEqual(answer.getheader("etag"), "a\tSet-Cookie: x=1")
+
+    def test_throttle_parameter_cannot_add_fields(self):
+        port = self.proxy(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        get(port, "/_throttle?status=429&retry_after=1%0d%0aSet-Cookie:%20x=1&seconds=60")
+        answer = get(port, "/x")
+        self.assertEqual(answer.status, 429)
+        self.assertIsNone(answer.getheader("set-cookie"))
+        self.assertEqual(answer.getheader("retry-after"), "1Set-Cookie: x=1")
 
 
 class Ipv6Origin(unittest.TestCase):

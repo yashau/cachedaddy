@@ -31,10 +31,11 @@ hosts need passwordless sudo, curl, jq, bc and nftables; the server also openssl
 sysstat (`pidstat`) and iperf3; the client sysstat (`mpstat`), iperf3, mise and node (for `npx`).
 On Ubuntu: `apt-get install -y curl jq bc nftables sysstat iperf3 openssl python3`.
 
-The Python helper servers some scripts start (`auth-logger.py`, `ipv6-origin.py`) have unit
-tests of their own, in process on loopback with nothing else needed:
-`python3 -B tests/e2e/helpers_test.py`. They are not in the gate (it has no Python); run them
-after changing a helper.
+The Python helper servers some scripts start (`auth-logger.py`, `ipv6-origin.py`,
+`throttle-proxy.py`) have unit tests of their own, in process on loopback with nothing else
+needed, in the gate as `mise run test:e2e-helpers`: uv (pinned in `mise.toml`) runs
+[helpers_test.py](helpers_test.py) on the Python [.python-version](.python-version) pins,
+standard library only. By hand, in this directory: `uv run --no-project python -B helpers_test.py`.
 
 ## Configuration
 

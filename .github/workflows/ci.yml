@@ -115,12 +115,13 @@ jobs:
       - uses: jdx/mise-action@d5574b52816a478f9d4e6529a3f6ff17a8a36785 # v5.2.8
         with:
           version: ${{ env.PINNED_MISE_VERSION }}
-          # Only what ci:lint runs: Rust (rustfmt), the linters, and node and pnpm for the docs
-          # site (docs:lint; docs:install would install them itself, outside this cache).
+          # Only what ci:lint runs: Rust (rustfmt), the linters, node and pnpm for the docs
+          # site (docs:lint; docs:install would install them itself, outside this cache), and uv
+          # for test:e2e-helpers (which fetches its pinned Python, about 36 MB, itself).
           install_args: >-
             rust aqua:rhysd/actionlint aqua:zizmorcore/zizmor aqua:suzuki-shunsuke/pinact
             aqua:koalaman/shellcheck aqua:yannh/kubeconform aqua:helm/helm
-            aqua:hadolint/hadolint aqua:daveshanley/vacuum node pnpm
+            aqua:hadolint/hadolint aqua:daveshanley/vacuum node pnpm aqua:astral-sh/uv
           # The tools' cache is keyed on mise.lock (every tool's version and options) instead of
           # the action's default, a hash of all of mise.toml: mise.toml holds the tasks too, which
           # change in most pull requests, so the default key missed on nearly every run and every

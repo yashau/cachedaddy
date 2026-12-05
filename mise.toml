@@ -78,6 +78,12 @@ rust = [
 # line; Nimbus needs 22.23.4 or later. pnpm moves with `packageManager` in docs/package.json.
 node = "26.14.0"
 pnpm = "12.26.0"
+# uv, which provides the Python for the unit tests of the Python helper servers the end-to-end
+# scripts start (test:e2e-helpers; standard library only, nothing installed). mise owns uv and uv
+# owns Python: the exact version is in tests/e2e/.python-version, and uv checks the build it
+# downloads against the checksum it carries for that version. The test hosts get their Python
+# from tests/lab, not from here.
+"aqua:astral-sh/uv" = "0.13.13"
 
 [tasks."fmt"]
 description = "Format all Rust code"
@@ -629,6 +635,20 @@ run = "scripts/fuzz-check.test.sh"
 description = "Tests of assign-alerts: open code scanning alerts with no assignee listed, each assigned, failures reported"
 run = "scripts/assign-alerts.test.sh"
 
+[tasks."test:e2e-helpers"]
+description = "Unit tests of the e2e scripts' Python helper servers, in process on loopback (tests/e2e/helpers_test.py)"
+# uv (pinned above) runs them with the Python tests/e2e/.python-version names, the uv way of pinning
+# an exact Python where there is no project: `uv python install` reads that file and downloads that
+# build once (python-build-standalone's, about 36 MB from releases.astral.sh, checked against the
+# checksum this uv release carries for it; a no-op when it is installed; --no-bin: no python3.x put
+# in ~/.local/bin), then the run is offline. --managed-python: uv's own build, never the machine's.
+# --no-project: no pyproject.toml, nothing to install. -B: no __pycache__ beside the helpers.
+dir = "tests/e2e"
+run = [
+  "uv python install --managed-python --no-bin --quiet",
+  "uv run --managed-python --no-project --offline -- python -B helpers_test.py",
+]
+
 [tasks."release:next"]
 description = "Print the next release tag for this month (CalVer vYYYY.M.N) and the commands that would push it; pushes nothing"
 # From the tags on origin (RELEASING.md). Only the owner tags; this only prints.
@@ -648,8 +668,8 @@ echo "  git push origin $tag"
 # job runs exactly the tasks `mise run ci` runs locally and nothing is written out twice. A task
 # added to the gate goes into one of these groups (or stands beside them in `ci`), and CI runs it.
 [tasks."ci:lint"]
-description = "The gate's checks that build no Rust: formatting, workflows, the lock, manifests, the Dockerfile, OpenAPI, file size, e2e ports, the release script, fuzz-check's crash report, alert assignment, the docs site (CI's lint job)"
-depends = ["fmt:check", "lint:actions", "lint:zizmor", "lint:pinact", "lint:lock", "lint:k8s", "lint:docker", "lint:openapi", "lint:loc", "lint:e2e-ports", "test:release", "test:fuzz-check", "test:assign-alerts", "docs:lint"]
+description = "The gate's checks that build no Rust: formatting, workflows, the lock, manifests, the Dockerfile, OpenAPI, file size, e2e ports, the release script, fuzz-check's crash report, alert assignment, the e2e helpers, the docs site (CI's lint job)"
+depends = ["fmt:check", "lint:actions", "lint:zizmor", "lint:pinact", "lint:lock", "lint:k8s", "lint:docker", "lint:openapi", "lint:loc", "lint:e2e-ports", "test:release", "test:fuzz-check", "test:assign-alerts", "test:e2e-helpers", "docs:lint"]
 
 [tasks."ci:clippy"]
 description = "Clippy over the workspace and over each feature set (CI's clippy job)"
