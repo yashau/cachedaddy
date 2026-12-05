@@ -45,6 +45,7 @@ A client then names `https://cache.example.org/pytorch/cu128/simple` as its inde
 | `/files/<scheme>/<host>/<sha256>/<metadata sha256>/<path>` | a file a page links | immutable, verified against the first digest |
 | the same with `.metadata` appended | its core metadata (PEP 658, 714) | immutable, verified against the second |
 | the same with `.asc` appended | its signature (`data-gpg-sig`) | immutable |
+| `/simple/<project>/<filename>` or `/simple/<filename>`, with `.metadata` or `.asc` or not | with `legacy_files`, a file at another proxy's URL (see *Moving from another proxy*) | as its `/files/` URL, found on the project page |
 
 Anything else is 404, a method other than GET or HEAD 405 (twine reports it as an HTTP error, as it does pypi.org's own 405 for a wrong upload URL). A digest the page did not publish
 (no `#sha256=`, `data-core-metadata="true"`) is `-`, and that object is stored unverified.
@@ -61,6 +62,72 @@ used (`<base><path>/<project>/`), so it is one entry per path (`/simple/#html#pa
 default path's key has no suffix). A release-time lookup asks for a JSON page through the first
 path. Each path is absolute, of plain segments (letters, digits, `-._~+`), kept without a trailing
 `/`; one repeated, inside another, or inside `/files` is refused, naming `index_paths`.
+
+**Moving from another proxy.** A lockfile records every file's full URL: `uv.lock` its wheels'
+and sdists' `url`, a requirements file its `name @ <url>` lines, `poetry.lock` sometimes. A proxy
+that served files below its index path left URLs the cache's `/files/` layout does not have, and
+moving to the cache would mean locking every project again. `legacy_files` answers them too, as a
+migration aid, below each of `index_paths`, in one or both of two shapes:
+
+| Shape | Old file URL | The project from |
+|---|---|---|
+| `project` | `<index path>/<project>/<filename>` (`/index/annotated-doc/annotated_doc-0.0.7-py3-none-any.whl`) | the path, normalised |
+| `flat` | `<index path>/<filename>` (`/whl/cpu/torch-2.15.0%2Bcpu-cp314-cp314-manylinux_2_28_x86_64.whl`) | the filename: a wheel's or egg's name before its first `-`, an sdist's before its last, normalised |
+
+Either with `.metadata` (PEP 658, which uv asks for) or `.asc` appended. The cache reads the
+project's page (`<index path>/<project>/`, HTML, through the cache itself: cached, revalidated
+after `ttl`, stale on upstream failure, the same entry clients get), finds the link whose
+filename, percent-decoded, is exactly the one asked for (so `%2B`, `%2b` and `+` are one
+filename), and serves the `/files/` URL that link is rewritten to, as a request for that URL
+would be: the same entry (nothing is stored twice, and an old URL and a new one share one fetch),
+verified against the page's digest, `.metadata` against the metadata's. The answer is the file
+itself, `200`, not a redirect: clients and tools differ in how they follow one, a hash-checking
+install compares bytes and not URLs, and it saves a round trip. A filename the page does not link,
+or links on a host the cache does not fetch from, is 404, as is a project upstream does not have.
+`min_age` and `deny` judge the file as they judge its `/files/` URL, by its project and filename.
+Each request reads the project page from the cache (a hit while it is fresh) and scans its links,
+so the cache's own URLs stay the faster path: lock again through the cache when convenient.
+
+The shapes never take a path a page answers. A project page is `<index path>/<name>/`, or
+`<name>` without its `/`: one segment. `project` takes only two segments, which no page has.
+`flat` takes one segment without a trailing `/` that is a distribution's filename (a wheel,
+egg or sdist suffix after `-<version>`); any other segment, and any with a trailing `/`, is still
+a project page, so `/whl/cpu/torch` is the page and `/whl/cpu/torch-2.15.0%2Bcpu-...whl` the
+file. Without `flat`, a filename there is read as a project name, as it always was.
+
+Serve the old index path at the old host, so the recorded URLs reach the cache unchanged: the
+old host in `hosts`, the old index path in `index_paths`. A proxy that served its index at
+`https://pypi.example.org/index/` and files at `/index/<project>/<filename>`:
+
+```toml
+[[cache]]
+name = "pypi"
+type = "pypi"
+hosts = ["pypi.example.org"]
+index_paths = ["/simple", "/index"]
+legacy_files = ["project"]
+```
+
+One that served the PyTorch CPU index at `https://pytorch.example.org/whl/cpu` with files beside
+its pages, at `/whl/cpu/<filename>`. That index links its own wheels on
+`download-r2.pytorch.org` but the pure-Python projects it carries (`filelock`,
+`typing-extensions`, ...) on `files.pythonhosted.org`; a file is found only through a link the
+cache rewrites, so both hosts are named:
+
+```toml
+[[cache]]
+name = "pytorch-cpu"
+type = "pypi"
+hosts = ["pytorch.example.org"]
+upstream = "https://download.pytorch.org/whl/cpu/"
+file_hosts = ["download-r2.pytorch.org", "files.pythonhosted.org"]
+index_paths = ["/simple", "/whl/cpu"]
+legacy_files = ["flat"]
+```
+
+A host and path prefix belong to one cache, and an index path is never empty, so two old indexes
+that shared one host and differed only below it (`/whl/cpu`, `/whl/cu128`) cannot each be a
+cache at its old path: give each its own host name.
 
 **Project pages.** The name is put in normal form (PEP 503: lowercase, runs of `-`, `_` and `.`
 one `-`; an invalid name is 404), so `/simple/Foo_Bar` and `/simple/foo-bar/` are one object,
@@ -103,6 +170,7 @@ filename.
 | `upstream` | `https://pypi.org/simple` | the index root (`http` or `https`; credentials go in `fetch.headers`, sent only to its origin) |
 | `file_hosts` | `["files.pythonhosted.org"]` for pypi.org, else `[]` | hosts files are fetched from besides the index's own origin, HTTPS, exact names with an optional port |
 | `index_paths` | `["/simple"]` | the paths below the prefix that each serve the simple API (see *Index paths*) |
+| `legacy_files` | `[]` | old proxies' file URL shapes also answered below each index path: `project`, `flat` (see *Moving from another proxy*) |
 | `ttl` | `10m` | project pages |
 | `project_list` | `cache` | `cache` or `refuse` |
 | `project_list_ttl` | `1d` | the project list |

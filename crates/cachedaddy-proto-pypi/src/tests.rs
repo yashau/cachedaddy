@@ -9,6 +9,8 @@ use cachedaddy_api::{
 
 use crate::{Pypi, PypiConfig};
 
+mod legacy;
+
 const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const BASE: &str = "https://cache.example.org/pypi";
