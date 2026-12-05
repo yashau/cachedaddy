@@ -5,8 +5,10 @@ name: Image
 # attestations (SLSA build provenance and an SBOM of the crates, pushed to GHCR beside it). Before
 # anything is pushed, each architecture's binary is taken out of the image and checked
 # (scripts/verify-auditable.sh): it must carry its embedded dependency list (cargo auditable) and
-# no crate in it may have a known vulnerability. The arm64 image is cross-compiled on the amd64
-# runner (no emulation).
+# no crate in it may have a known vulnerability; and, run inside that architecture's image
+# filesystem (arm64 under QEMU user-mode emulation), `cachedaddy --version` must say exactly the
+# version the image is built for (`cachedaddy <version>` for a release, `cachedaddy 0.0.0-dev`
+# otherwise). The arm64 image is cross-compiled on the amd64 runner (the build is not emulated).
 #
 # Run in two ways, never on pull requests (the gate already builds the code):
 #
@@ -85,7 +87,7 @@ jobs:
           cache-binary: false
           driver-opts: image=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
       # Builds both platforms and writes each one's filesystem to the runner, without pushing, for
-      # the audit below. The push step after it runs the same build and takes every layer from
+      # the audit and the version check below. The push step after it runs the same build and takes every layer from
       # this one's cache in the builder (and the build is reproducible besides), so the binaries
       # checked are the ones pushed.
       - name: Build for the audit
@@ -111,6 +113,38 @@ jobs:
         run: |
           scripts/verify-auditable.sh \
             "$ROOTFS/linux_amd64/usr/local/bin/cachedaddy" "$ROOTFS/linux_arm64/usr/local/bin/cachedaddy"
+      # QEMU's user-mode arm64 emulator, registered with binfmt_misc so that the arm64 binary below
+      # runs on this amd64 runner. Only to run that one binary: the build is never emulated. The
+      # binfmt image pinned by digest; no cache, like the image build.
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          image: docker.io/tonistiigi/binfmt:qemu-v10.2.3-68@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+          platforms: arm64
+          cache-image: false
+      # HARD GATE: each platform's binary, run inside that platform's image filesystem (chroot, as
+      # the image's user, against the image's own glibc), says the version this build is for:
+      # `cachedaddy <version>` for a release, `cachedaddy 0.0.0-dev` for any other build. Before
+      # the push, and before the tags are worked out, so a wrong version moves no tag.
+      - name: The version it reports
+        env:
+          ROOTFS: ${{ runner.temp }}/rootfs
+          EXPECTED: cachedaddy ${{ inputs.version || '0.0.0-dev' }}
+        run: |
+          set -euo pipefail
+          status=0
+          for platform in linux_amd64 linux_arm64; do
+            if ! got=$(sudo chroot --userspec=65532:65532 "$ROOTFS/$platform" /usr/local/bin/cachedaddy --version); then
+              echo "::error::The $platform image's binary did not run (cachedaddy --version failed)."
+              status=1
+              continue
+            fi
+            echo "$platform: $got"
+            if [ "$got" != "$EXPECTED" ]; then
+              echo "::error::The $platform image's binary says '$got', not '$EXPECTED'."
+              status=1
+            fi
+          done
+          exit "$status"
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         if: inputs.push
         with:
