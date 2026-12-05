@@ -934,7 +934,8 @@ it from throwaway branches, so every token is a real runtime token. It needs `E2
 `E2E_CLIENT`, the binary, `gh` authenticated as an admin of the repository (to mint the runner's
 registration and removal tokens, push the branches and read the runs) and a clone of it on the
 orchestrating machine (`E2E_ACTIONS_REPO_DIR`, by default the one the script is in), and Docker on
-the client, which the runner's user may use (the container jobs). About 300 MB
+the client for the container jobs (the lab's client role installs it; `runner` fails at once
+without it, and adds the runner's user to the `docker` group). About 300 MB
 of cache traffic on the local network and the runner release (about 200 MB) from GitHub:
 
 ```sh
