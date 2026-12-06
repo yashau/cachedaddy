@@ -39,21 +39,35 @@ pub use openapi::{admin_openapi, client_openapi};
 /// The project's home, linked from the documents.
 pub const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 
-/// Where the documentation's pages are, and what follows a page's path: the page at `path`
-/// (`ecosystems/npm`) is at `{DOCS_BASE.0}{path}{DOCS_BASE.1}`. For now the pages' sources on
-/// GitHub; once the docs site is served, its URL and `""` (the one line to change).
-pub const DOCS_BASE: (&str, &str) = (
-    concat!(
-        env!("CARGO_PKG_REPOSITORY"),
-        "/blob/main/docs/src/content/docs/"
-    ),
-    ".mdx",
-);
+/// The published documentation site, ending in `/`: a page's source
+/// `docs/src/content/docs/<path>.mdx` is served at `{DOCS_SITE}<path>/` (the docs, *Self-description*).
+pub const DOCS_SITE: &str = "https://docs.cachedaddy.dev/";
 
-/// The URL of the documentation's page at `path`, as [`DOCS_BASE`] places it.
+/// The URL of the documentation's page at `path`: the path of its source below
+/// `docs/src/content/docs` without `.mdx` (`ecosystems/npm`), optionally followed by an anchor
+/// (`ecosystems/npm#clients`). Every page is at a directory URL, with the trailing `/` the site
+/// would otherwise redirect to; `index` (or a `<dir>/index`) is its directory's URL.
 #[must_use]
 pub fn docs_page(path: &str) -> String {
-    format!("{}{path}{}", DOCS_BASE.0, DOCS_BASE.1)
+    let (page, anchor) = path
+        .split_once('#')
+        .map_or((path, None), |(p, a)| (p, Some(a)));
+    let page = page.trim_matches('/');
+    let page = if page == "index" {
+        ""
+    } else {
+        page.strip_suffix("/index").unwrap_or(page)
+    };
+    let mut url = String::from(DOCS_SITE);
+    if !page.is_empty() {
+        url.push_str(page);
+        url.push('/');
+    }
+    if let Some(anchor) = anchor {
+        url.push('#');
+        url.push_str(anchor);
+    }
+    url
 }
 
 /// One of the documents.
@@ -428,4 +442,29 @@ fn unauthorized(message: &'static str) -> Response {
             .insert(header::WWW_AUTHENTICATE, value);
     }
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::docs_page;
+
+    #[test]
+    fn a_page_is_at_its_directory_url_on_the_site() {
+        for (path, url) in [
+            (
+                "ecosystems/npm",
+                "https://docs.cachedaddy.dev/ecosystems/npm/",
+            ),
+            (
+                "security/client-authentication#tokens",
+                "https://docs.cachedaddy.dev/security/client-authentication/#tokens",
+            ),
+            ("index", "https://docs.cachedaddy.dev/"),
+            ("", "https://docs.cachedaddy.dev/"),
+            ("concepts/index", "https://docs.cachedaddy.dev/concepts/"),
+            ("index#install", "https://docs.cachedaddy.dev/#install"),
+        ] {
+            assert_eq!(docs_page(path), url, "{path}");
+        }
+    }
 }

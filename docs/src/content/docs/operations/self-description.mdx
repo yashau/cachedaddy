@@ -12,7 +12,7 @@ once), never written by hand:
 
 | Path | What | Where |
 |---|---|---|
-| `/llms.txt` | the host's caches in the [llmstxt.org](https://llmstxt.org/) format: an H1 title, a blockquote summary, free text without headings (each cache: its name, what it is, its URL on this host and its other names, the credentials it needs, and each client's setting with the URL filled in), then H2 sections that only list links (the `OpenAPI` documents, each ecosystem's section of this design, client authentication) | client listeners, `text/markdown` |
+| `/llms.txt` | the host's caches in the [llmstxt.org](https://llmstxt.org/) format: an H1 title, a blockquote summary, free text without headings (each cache: its name, what it is, its URL on this host and its other names, the credentials it needs, and each client's setting with the URL filled in), then H2 sections that only list links (the `OpenAPI` documents, each ecosystem's page of this documentation, the project, this documentation and client authentication) | client listeners, `text/markdown` |
 | `/openapi.json` | `OpenAPI` 3.1: on a client listener the host's caches in summary (each cache a tag, with the paths its ecosystem's clients ask for below its prefix, path parameters declared, credentials as `basic` or `bearer` security where needed), and the documents themselves; on the admin listener the admin API (every endpoint, its parameters, its answers and their schemas) | both |
 | `/openapi` | the same document as one HTML page, rendered here from the document: no script, no stylesheet, font or anything else from elsewhere, so it works on an internal network; `Content-Security-Policy: default-src 'none'` says so to the browser | both |
 
@@ -23,14 +23,14 @@ openapi = true     # /openapi.json and /openapi, on the client listeners and the
 ```
 
 **From the protocols.** Each protocol describes itself (`Protocol::describe(base)`: a title, the
-anchor of its section here, its clients' settings, its clients' credential settings, its paths),
+path of its page here, its clients' settings, its clients' credential settings, its paths),
 and the core assembles the documents, so a new ecosystem documents itself with the rest of its
 crate. A protocol may read its configuration (the OCI cache names its registries, apt, RPM, Arch
 and apk their trees, a generic HTTP cache its preset and its paths), and names an upstream only where
 a client's setting rewrites the upstream's own URL (git's `insteadOf`, a generic HTTP cache's
 `<cache>/<path>` in place of `<upstream>/<path>`): an upstream the client already uses, never a
 credential (no upstream URL may hold one). README.md's client table and this design's settings
-sections stay the source of truth for the wording: `every_setting_reads_as_the_readme_and_the_design_word_it`
+sections stay the source of truth for the wording: `every_setting_reads_as_the_readme_and_the_docs_word_it`
 (`crates/cachedaddy/tests/it/docs.rs`) builds every protocol from a sample configuration placed
 where the examples here put it, and fails if any part of a setting other than the cache's URL and
 a `<placeholder>` is in neither file, or if a protocol describes no client, no path or a section
@@ -71,6 +71,16 @@ no software version (the documents' `info.version` is the document format's, `1`
 `Cache-Control: private, no-cache` and `Vary: Authorization`, since they depend on who asks. The
 URLs are the request's own scheme and authority (as `base_url`, behind a trusted proxy the
 forwarded ones), and a cache's other `hosts` are shown on the same port.
+
+**Links to this documentation.** The documents link to the pages of this site as it is published,
+`https://docs.cachedaddy.dev/<path>/` (with the trailing `/` the site would otherwise redirect
+to; this page is `https://docs.cachedaddy.dev/operations/self-description/`), and to the project
+itself on GitHub. The base is `docs::DOCS_SITE`, and `docs::docs_page` places a page's source
+path on it (`ecosystems/npm` for `docs/src/content/docs/ecosystems/npm.mdx`; an `index` is its
+directory's URL). `every_docs_link_the_documents_carry_is_a_page_on_the_site`
+(`crates/cachedaddy/tests/it/docs.rs`) renders every document of the sample configuration and fails
+if a link on the site names no page in `docs/src/content/docs`, or if one points at a page's
+source instead.
 
 On the admin listener, `/openapi.json` and `/openapi` sit with `/metrics` behind `[admin] allow`
 and, when set, `[admin] auth` (the probes stay open); the admin document says whether `auth`
