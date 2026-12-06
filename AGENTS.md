@@ -60,7 +60,9 @@ covers `fmt:check`
 each plugin feature alone and the default set), `test` (cargo test), the
 workflow linters `lint:actions` (actionlint, with shellcheck), `lint:zizmor` and `lint:pinact`
 (every action pinned to a commit SHA), `lint:lock` (`mise lock --check`, offline: `mise.lock` holds
-every tool's version in `mise.toml` with a URL and checksum for each platform), `lint:k8s` (kubeconform and `helm lint` over the
+every tool's version in `mise.toml` with a URL and checksum for each platform), `lint:lock-hosts` (`scripts/lock-hosts.sh`,
+tested by `test:lock-hosts`: every URL in `mise.lock` is on an allowlist of official download hosts
+and no tool carries a mirror option; a lock written with a mirror variable set fails), `lint:k8s` (kubeconform and `helm lint` over the
 Kubernetes manifests in `docs/examples` and the Helm chart), `lint:docker` (hadolint over the
 `Dockerfile`), `lint:openapi` (vacuum over the generated OpenAPI golden files), `lint:e2e-ports` (no two `tests/e2e` scripts default to one port,
 `scripts/e2e-ports.sh`), `test:e2e-helpers` (the unit tests of the e2e scripts' Python helper

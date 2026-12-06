@@ -24,7 +24,8 @@ endings are LF.
 `mise run ci` runs on every pull request, and every commit passes it. Warnings fail it. It runs
 rustfmt (`fmt:check`), clippy over the workspace and over each feature set (`lint`,
 `lint:features`), `cargo test`, the workflow linters (`lint:actions`, `lint:zizmor`, `lint:pinact`:
-every action pinned to a commit SHA), `lint:lock` (`mise.lock` matches `mise.toml`), the Kubernetes,
+every action pinned to a commit SHA), `lint:lock` (`mise.lock` matches `mise.toml`), `lint:lock-hosts` (every
+download URL in `mise.lock` is on an allowlist of official hosts, no mirror), the Kubernetes,
 Dockerfile and OpenAPI linters (`lint:k8s`, `lint:docker`, `lint:openapi`), the file-size rule
 (`lint:loc`) and `cargo audit` (an advisory that cannot be fixed yet is ignored in
 `.cargo/audit.toml` with its reason and a date to revisit).

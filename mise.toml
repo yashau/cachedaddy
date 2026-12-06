@@ -565,6 +565,12 @@ description = "Fail if mise.lock does not match mise.toml or lacks a URL or chec
 # missing, or an entry missing for another platform, passed the gate.
 run = "mise lock --check > /dev/null"
 
+[tasks."lint:lock-hosts"]
+description = "Fail if mise.lock names a download host off the allowlist of official sources, or a mirror option"
+# lint:lock passes a lock whose URLs a mirror variable (MISE_NODE_MIRROR_URL, ...) rewrote to a
+# mirror, so this reads every URL and option in it against scripts/lock-hosts.sh's allowlist.
+run = "scripts/lock-hosts.sh"
+
 [tasks."lint:k8s"]
 description = "Check the Kubernetes manifests in docs/examples and the Helm chart against the Kubernetes schemas"
 # The chart is linted, then rendered with its defaults and with each values file in its ci/
@@ -681,6 +687,10 @@ run = "scripts/release-version.test.sh"
 description = "Tests of fuzz-check's crash report: the panic and the crashing input before the log's end"
 run = "scripts/fuzz-check.test.sh"
 
+[tasks."test:lock-hosts"]
+description = "Tests of lock-hosts: a clean lock passes; a host off the allowlist, a mirror option or an option naming a host fails"
+run = "scripts/lock-hosts.test.sh"
+
 [tasks."test:assign-alerts"]
 description = "Tests of assign-alerts: open code scanning alerts with no assignee listed, each assigned, failures reported"
 run = "scripts/assign-alerts.test.sh"
@@ -791,8 +801,8 @@ run = 'scripts/workflow-dispatch.sh release-dry-run ${usage_version:+--version "
 # job runs exactly the tasks `mise run ci` runs locally and nothing is written out twice. A task
 # added to the gate goes into one of these groups (or stands beside them in `ci`), and CI runs it.
 [tasks."ci:lint"]
-description = "The gate's checks that build no Rust: formatting, workflows, the lock, manifests, the Dockerfile, OpenAPI, file size, e2e ports, the release script, fuzz-check's crash report, alert assignment, the e2e helpers, the docs site (CI's lint job)"
-depends = ["fmt:check", "lint:actions", "lint:zizmor", "lint:pinact", "lint:lock", "lint:k8s", "lint:docker", "lint:openapi", "lint:loc", "lint:e2e-ports", "test:release", "test:fuzz-check", "test:assign-alerts", "test:e2e-helpers", "docs:lint"]
+description = "The gate's checks that build no Rust: formatting, workflows, the lock and its download hosts, manifests, the Dockerfile, OpenAPI, file size, e2e ports, the release script, fuzz-check's crash report, alert assignment, the e2e helpers, the docs site (CI's lint job)"
+depends = ["fmt:check", "lint:actions", "lint:zizmor", "lint:pinact", "lint:lock", "lint:lock-hosts", "lint:k8s", "lint:docker", "lint:openapi", "lint:loc", "lint:e2e-ports", "test:release", "test:fuzz-check", "test:assign-alerts", "test:lock-hosts", "test:e2e-helpers", "docs:lint"]
 
 [tasks."ci:clippy"]
 description = "Clippy over the workspace and over each feature set (CI's clippy job)"
