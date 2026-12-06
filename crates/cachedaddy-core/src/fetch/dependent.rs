@@ -23,6 +23,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, PoisonError};
+use std::time::SystemTime;
 
 use bytes::{Bytes, BytesMut};
 use cachedaddy_api::{
@@ -44,9 +45,10 @@ use crate::route::Route;
 /// A plan, or the answer a client gets instead of one.
 type Resolved<T> = Result<std::result::Result<T, Response>>;
 
-/// A dependency read whole, with the reservations that hold its room: shared by the requests
-/// that waited on it at once, its room held until the last of them is done with it.
-type Read = Arc<(Document, Vec<Reservation>)>;
+/// A dependency read whole, with the reservations that hold its room and when the entry it was
+/// read from was fetched (`None` when it was read from a fetch): shared by the requests that
+/// waited on it at once, its room held until the last of them is done with it.
+type Read = Arc<(Document, Vec<Reservation>, Option<SystemTime>)>;
 
 /// The reads of dependencies going on, by the dependency's entry: a request for a document
 /// being read joins its read.
@@ -267,47 +269,10 @@ impl Inner {
                 .resolve_digest(request, &digest)
                 .map(Resolution::Plan),
             Source::Kept(resolution) => Ok(resolution),
-            Source::Read(read) => {
-                let protocol = Arc::clone(protocol);
-                let original = request.clone();
-                let document = read.0.clone();
-                let size = document.body.len() as u64;
-                let resolved = self
-                    .heavy
-                    .run(size, move || {
-                        // Hashed here, off the runtime, so the resolution is kept against the
-                        // bytes it was made from.
-                        let digest = Digest::from_bytes(Sha256::digest(&document.body).into());
-                        let resolved = if to_path {
-                            protocol
-                                .resolve_path(&original, document)
-                                .map(Resolution::Path)
-                        } else {
-                            protocol.resolve(&original, document).map(Resolution::Plan)
-                        };
-                        (digest, resolved)
-                    })
-                    .await;
-                drop(read);
-                match resolved {
-                    Ok((digest, resolved)) => {
-                        if let (Some(kept), Ok(resolution)) = (kept, &resolved) {
-                            // A document just fetched is read as it streams to its commit.
-                            self.landed(&key).await;
-                            let entry = match self.lookup(&key).await {
-                                Ok(Some(Cached::Entry(entry))) => Some(entry),
-                                _ => None,
-                            };
-                            let entry = entry.as_deref().map(|hot| &**hot);
-                            self.resolved.keep(kept, digest, entry, resolution);
-                        }
-                        resolved
-                    }
-                    Err(error) => {
-                        return Err(broken(format!("resolving from {path} failed: {error}")));
-                    }
-                }
-            }
+            Source::Read(read) => self
+                .resolve_read(route, request, read, to_path, &key, kept)
+                .await
+                .map_err(|error| broken(format!("resolving from {path} failed: {error}")))?,
         };
         match resolved {
             Ok(Resolution::Plan(plan)) if plan.class == Class::Dependent => Err(broken(format!(
@@ -323,6 +288,54 @@ impl Inner {
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// What the protocol resolves `request` to from the dependency `read` (under `key`), on the
+    /// blocking pool; kept under `kept` when it is resolved and the bytes are its entry's
+    /// ([`super::resolved`]). Fails when the work on it panicked.
+    async fn resolve_read(
+        &self,
+        route: &Route,
+        request: &Request,
+        read: Read,
+        to_path: bool,
+        key: &HashedKey,
+        kept: Option<ResolvedKey>,
+    ) -> std::result::Result<Result<Resolution>, tokio::task::JoinError> {
+        let protocol = Arc::clone(&route.protocol);
+        let original = request.clone();
+        let document = read.0.clone();
+        let served_at = read.2;
+        let size = document.body.len() as u64;
+        let (digest, resolved) = self
+            .heavy
+            .run(size, move || {
+                // Hashed here, off the runtime, so the resolution is kept against the bytes it
+                // was made from.
+                let digest = Digest::from_bytes(Sha256::digest(&document.body).into());
+                let resolved = if to_path {
+                    protocol
+                        .resolve_path(&original, document)
+                        .map(Resolution::Path)
+                } else {
+                    protocol.resolve(&original, document).map(Resolution::Plan)
+                };
+                (digest, resolved)
+            })
+            .await?;
+        drop(read);
+        if let (Some(kept), Ok(resolution)) = (kept, &resolved) {
+            // A document just fetched is read as it streams to its commit.
+            self.landed(key).await;
+            let entry = match self.lookup(key).await {
+                Ok(Some(Cached::Entry(entry))) => Some(entry),
+                _ => None,
+            };
+            let entry = entry.as_deref().map(|hot| &**hot);
+            self.resolved
+                .keep(kept, entry, digest, served_at, resolution);
+        }
+        Ok(resolved)
     }
 
     /// What a plan is made from: the digest of the dependency's entry when the protocol plans
@@ -376,21 +389,20 @@ impl Inner {
             .map_err(|error| Unread::Failed(Arc::new(error)))?;
         answered(&path, &response)?;
         // Served from its entry, not from a fetch (whose bytes are new).
-        let from_entry = response
-            .body()
-            .note()
-            .served
-            .as_ref()
-            .is_some_and(|served| served.fetched_at.is_some());
-        if from_entry
+        if served_at(&response).is_some()
             && let Ok(Some(Cached::Entry(entry))) = self.lookup(key).await
             && let Some(resolution) = self.resolved.get(kept, &entry)
         {
             return Ok(Source::Kept(resolution));
         }
-        self.read_whole(&path, response)
-            .await
-            .map(|read| Source::Read(Arc::new(read)))
+        self.read_served(&path, response).await.map(Source::Read)
+    }
+
+    /// [`Inner::read_whole`], with when the entry it was served from was fetched.
+    async fn read_served(&self, path: &str, response: Response) -> Got<Read> {
+        let at = served_at(&response);
+        let (document, held) = self.read_whole(path, response).await?;
+        Ok(Arc::new((document, held, at)))
     }
 
     /// The dependency's entry, once it is served (fresh, revalidated, or stale on upstream
@@ -416,12 +428,7 @@ impl Inner {
             .map_err(|error| Unread::Failed(Arc::new(error)))?;
         answered(&path, &response)?;
         // Served from its entry; otherwise from a fetch, which leaves once it has committed.
-        let stored = response
-            .body()
-            .note()
-            .served
-            .as_ref()
-            .is_some_and(|served| served.fetched_at.is_some());
+        let stored = served_at(&response).is_some();
         drop(response);
         if !stored {
             self.landed(key).await;
@@ -472,7 +479,7 @@ impl Inner {
                     )
                     .await
                     .map_err(|error| Unread::Failed(Arc::new(error)))?;
-                self.read_whole(&path, response).await.map(Arc::new)
+                self.read_served(&path, response).await
             })
             .await
             .clone();
@@ -557,6 +564,11 @@ impl Inner {
         };
         Ok((document, held))
     }
+}
+
+/// When the entry `response` was served from was fetched; `None` for an answer from a fetch.
+fn served_at(response: &Response) -> Option<SystemTime> {
+    response.body().note().served.as_ref()?.fetched_at
 }
 
 /// Whether `response` served the dependency at `path` whole and uncoded; else why it is out of

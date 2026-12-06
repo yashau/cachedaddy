@@ -2,20 +2,22 @@
 //! remembered while that document is the same (the docs, *Client writes and uploads*,
 //! *Dependent*): a warm request then costs a lookup of the document's entry and of this map,
 //! and never reads the document or asks the protocol again. Without it each request read the
-//! document whole and the protocol scanned it: a `PyPI` file at an old proxy's URL read its
-//! project's page, several MB for a project with many releases, on every hit.
+//! document whole (decoding it, when it is stored in a coding) and the protocol scanned it: a
+//! `PyPI` file at an old proxy's URL read its project's page, several MB for a project with many
+//! releases, on every hit.
 //!
 //! A resolution is the protocol's answer to one request (its method, path, query and base URL)
-//! given the document's bytes and stored fields; it is kept with the digest of the bytes it was
-//! made from (hashed as they were read; kept only when the document's entry, looked up then, has
-//! that digest) and the entry's stored fields and validators, and used only while the entry
-//! served for the document still has all three. A request with nothing kept reads the document
-//! as before, without looking its entry up first. A document stored in a
-//! coding is served decoded, so its entry's digest is not that of the bytes read: its
-//! resolutions are never kept. At most [`MAX_RESOLVED`] are kept; one is dropped to make room.
+//! given the document's bytes and stored fields. It is kept with the entry it was made from (its
+//! digest, stored fields and validators), and used only while the entry served for the document
+//! still has all three. It is kept only when the bytes read are known to be that entry's: for an
+//! entry stored as served, their SHA-256 (hashed as they were resolved) is its digest; for one
+//! stored in a coding (served decoded), they were served from it, the entry fetched when it was.
+//! A request with nothing kept reads the document as before, without looking its entry up
+//! first. At most [`MAX_RESOLVED`] are kept; one is dropped to make room.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
+use std::time::SystemTime;
 
 use cachedaddy_api::{Digest, Entry, EntryKey, Headers, Method, Request, Validators};
 
@@ -48,7 +50,7 @@ impl ResolvedKey {
     }
 }
 
-/// A resolution and what it was made from.
+/// A resolution and the entry it was made from.
 #[derive(Debug)]
 struct Kept {
     digest: Digest,
@@ -90,20 +92,26 @@ impl Resolved {
             .contains_key(key)
     }
 
-    /// Keeps `resolution` of `key`, made from bytes of digest `read`, when `entry` (the
-    /// document's entry, looked up once they were read) is the entry of those bytes as served:
-    /// not stored in a coding.
+    /// Keeps `resolution` of `key`, made from bytes of SHA-256 `read`, served from the entry
+    /// fetched at `served_at` (`None`: from a fetch), when `entry` (the document's entry, looked
+    /// up once they were read) is the one they came from.
     pub(super) fn keep(
         &self,
         key: ResolvedKey,
-        read: Digest,
         entry: Option<&Entry>,
+        read: Digest,
+        served_at: Option<SystemTime>,
         resolution: &Resolution,
     ) {
         let Some(entry) = entry else {
             return;
         };
-        if entry.digest != read || entry.headers.get("content-encoding").is_some() {
+        let theirs = if entry.headers.get("content-encoding").is_some() {
+            served_at == Some(entry.fetched_at)
+        } else {
+            read == entry.digest
+        };
+        if !theirs {
             return;
         }
         let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
@@ -116,7 +124,7 @@ impl Resolved {
         kept.insert(
             key,
             Kept {
-                digest: read,
+                digest: entry.digest,
                 headers: entry.headers.clone(),
                 validators: entry.validators.clone(),
                 resolution: resolution.clone(),
@@ -127,13 +135,16 @@ impl Resolved {
     /// How many are kept.
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
-        self.kept.lock().unwrap_or_else(PoisonError::into_inner).len()
+        self.kept
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::SystemTime;
+    use std::time::{Duration, SystemTime};
 
     use cachedaddy_api::{
         CacheKey, CacheName, Digest, Entry, EntryKey, Headers, Method, Request, Validators,
@@ -177,7 +188,7 @@ mod tests {
         let resolved = Resolved::default();
         let (a, b) = (entry(1, "a"), entry(2, "a"));
         let path = Resolution::Path("/x".to_owned());
-        resolved.keep(key("/f"), a.digest, Some(&a), &path);
+        resolved.keep(key("/f"), Some(&a), a.digest, None, &path);
         assert!(resolved.has(&key("/f")));
         assert!(matches!(resolved.get(&key("/f"), &a), Some(Resolution::Path(p)) if p == "/x"));
         // Other bytes, other stored fields, another request: none.
@@ -191,14 +202,27 @@ mod tests {
         let resolved = Resolved::default();
         let (a, b) = (entry(1, "a"), entry(2, "a"));
         let path = Resolution::Path("/x".to_owned());
-        // The bytes read are not the entry's (it changed meanwhile), it is unknown, or coded.
-        resolved.keep(key("/f"), b.digest, Some(&a), &path);
-        resolved.keep(key("/f"), a.digest, None, &path);
+        // The bytes read are not the entry's (it changed meanwhile), or it is unknown.
+        resolved.keep(key("/f"), Some(&a), b.digest, Some(a.fetched_at), &path);
+        resolved.keep(key("/f"), None, a.digest, None, &path);
+        // Stored in a coding: read decoded from another fetch of it, or from a fetch.
         let mut coded = a.clone();
         coded.headers.append("content-encoding", "gzip");
-        resolved.keep(key("/f"), a.digest, Some(&coded), &path);
+        let later = coded.fetched_at + Duration::from_secs(1);
+        resolved.keep(key("/f"), Some(&coded), b.digest, Some(later), &path);
+        resolved.keep(key("/f"), Some(&coded), b.digest, None, &path);
         assert_eq!(resolved.len(), 0);
         assert!(!resolved.has(&key("/f")));
+        // Read decoded from that very entry.
+        resolved.keep(
+            key("/f"),
+            Some(&coded),
+            b.digest,
+            Some(coded.fetched_at),
+            &path,
+        );
+        assert!(resolved.get(&key("/f"), &coded).is_some());
+        assert!(resolved.get(&key("/f"), &a).is_none());
     }
 
     #[test]
@@ -207,7 +231,7 @@ mod tests {
         let a = entry(1, "a");
         let path = Resolution::Path("/x".to_owned());
         for i in 0..=MAX_RESOLVED {
-            resolved.keep(key(&format!("/f{i}")), a.digest, Some(&a), &path);
+            resolved.keep(key(&format!("/f{i}")), Some(&a), a.digest, None, &path);
         }
         assert_eq!(resolved.len(), MAX_RESOLVED);
     }

@@ -277,7 +277,10 @@ async fn a_warm_request_is_planned_without_reading_its_unchanged_document_again(
     }
     assert_eq!(h.resolved.load(Ordering::SeqCst), 1);
     // Another request on the same document is planned on its own.
-    assert_eq!(h.get("/x/h/pointer/i/hello?q=1").await.text(), "hello world");
+    assert_eq!(
+        h.get("/x/h/pointer/i/hello?q=1").await.text(),
+        "hello world"
+    );
     assert_eq!(h.resolved.load(Ordering::SeqCst), 2);
     // `m`: revalidated on every request. Unchanged: still planned as before.
     assert_eq!(h.get("/x/m/turningpointer").await.text(), "hello world");
@@ -287,6 +290,12 @@ async fn a_warm_request_is_planned_without_reading_its_unchanged_document_again(
     assert_eq!(h.get("/x/m/turningpointer").await.status, 404);
     assert_eq!(h.resolved.load(Ordering::SeqCst), 4);
     assert_eq!(h.upstream.count("/turningpointer"), 3);
+    // Stored gzipped, read decoded: kept once read from its entry (the fetch's decoded bytes
+    // are not known to be the entry's), then the same.
+    for _ in 0..4 {
+        assert_eq!(h.get("/x/g/gzpointer/i/hello").await.text(), "hello world");
+    }
+    assert_eq!(h.resolved.load(Ordering::SeqCst), 6);
     h.stop().await;
 }
 

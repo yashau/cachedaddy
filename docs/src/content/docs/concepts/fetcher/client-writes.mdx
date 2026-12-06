@@ -113,16 +113,17 @@ does the lookup in two pure steps around it (`crates/cachedaddy-core/src/fetch/d
    document at once share one read of it, and one reservation of three times its size, held
    until the last of them has its plan.
    What a request was resolved to (its method, path, query and base URL) is then kept, with
-   the SHA-256 of the bytes it was made from (hashed on the blocking pool as they are
-   resolved, and kept only when the document's entry has that digest) and the entry's stored
-   fields and validators (`crates/cachedaddy-core/src/fetch/resolved.rs`). The next request for
-   it serves the document to itself as before (so it is still revalidated past its TTL) but
-   reads none of it: while the entry served has the same digest, fields and validators, the
-   kept plan or path is used, at the cost of two lookups. A changed document is read once, from
-   that same answer, and resolved again. At most 4,096 are kept, one dropped to make room; a
-   document held in a coding is read each time. Without this a `PyPI` file at an old proxy's
-   URL read and scanned its project's page, several MB for a project with many releases, on
-   every hit ([*PyPI*](/ecosystems/pypi)).
+   the entry it was made from: its digest, stored fields and validators
+   (`crates/cachedaddy-core/src/fetch/resolved.rs`). It is kept only when the bytes read are
+   known to be that entry's: for an entry stored as served, their SHA-256 (hashed on the
+   blocking pool as they are resolved) is its digest; for one held in a coding (read decoded),
+   they were served from that entry, fetched when it was. The next request for it serves the
+   document to itself as before (so it is still revalidated past its TTL) but reads none of it:
+   while the entry served has the same digest, fields and validators, the kept plan or path is
+   used, at the cost of two lookups. A changed document is read once, from that same answer, and
+   resolved again. At most 4,096 are kept, one dropped to make room. Without this a `PyPI` file
+   at an old proxy's URL read and scanned its project's page, several MB for a project with many
+   releases, on every hit ([*PyPI*](/ecosystems/pypi)).
    The plan returned is served as if `classify` had returned it; a dependent one is refused
    (500): one level, never a chain.
 

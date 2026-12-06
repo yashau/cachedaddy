@@ -87,8 +87,9 @@ or links on a host the cache does not fetch from, is 404, as is a project upstre
 `min_age` and `deny` judge the file as they judge its `/files/` URL, by its project and filename.
 The first request for an old URL reads the project page from the cache and scans its links; the
 `/files/` URL found is kept while the page's entry is the same (the docs, *Client writes and
-uploads*, *Dependent*), so a warm request reads none of the page and is served as fast as the
-`/files/` URL itself. A page that changed (a new release, after `ttl`) is scanned once again.
+uploads*, *Dependent*), so a warm request reads none of the page: it costs two lookups more than
+its `/files/` URL, whatever the page's size. A page that changed (a new release, after `ttl`)
+is scanned once again.
 
 The shapes never take a path a page answers. A project page is `<index path>/<name>/`, or
 `<name>` without its `/`: one segment. `project` takes only two segments, which no page has.
