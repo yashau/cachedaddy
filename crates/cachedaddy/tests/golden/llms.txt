@@ -235,32 +235,33 @@ Artefacts are verified against the digests their ecosystem publishes and never a
 
 - [OpenAPI document](https://cache.example.org/openapi.json): this host's caches and the paths each answers, OpenAPI 3.1 JSON
 - [API reference](https://cache.example.org/openapi): the same document as a page
-- [OCI registry mirror](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/oci.mdx): its layout, freshness and every client's settings
-- [conda channels](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/conda.mdx): its layout, freshness and every client's settings
-- [Arch Linux pacman repository mirror](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/arch.mdx): its layout, freshness and every client's settings
-- [Chef Supermarket (cookbooks)](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/chef.mdx): its layout, freshness and every client's settings
-- [Conan remote (C and C++ packages)](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/conan.mdx): its layout, freshness and every client's settings
-- [CPAN mirror](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/cpan.mdx): its layout, freshness and every client's settings
-- [CRAN repository mirror (R packages)](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/cran.mdx): its layout, freshness and every client's settings
-- [Ansible Galaxy](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/galaxy.mdx): its layout, freshness and every client's settings
-- [git server mirror (read-only, with Git LFS)](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/git.mdx): its layout, freshness and every client's settings
-- [GitHub release downloads](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/http.mdx): its layout, freshness and every client's settings
-- [Go module proxy](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/go.mdx): its layout, freshness and every client's settings
-- [Go vulnerability database](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/govulndb.mdx): its layout, freshness and every client's settings
-- [Helm chart repository](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/helm.mdx): its layout, freshness and every client's settings
-- [Hex repository (Elixir and Erlang packages)](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/hex.mdx): its layout, freshness and every client's settings
-- [Hugging Face Hub](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/huggingface.mdx): its layout, freshness and every client's settings
-- [Julia package server](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/julia.mdx): its layout, freshness and every client's settings
-- [Maven repository](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/maven.mdx): its layout, freshness and every client's settings
-- [NuGet v3 feed](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/nuget.mdx): its layout, freshness and every client's settings
-- [Dart and Flutter package repository (pub)](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/pub.mdx): its layout, freshness and every client's settings
-- [PyPI index](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/pypi.mdx): its layout, freshness and every client's settings
-- [RubyGems gem server (compact index)](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/rubygems.mdx): its layout, freshness and every client's settings
-- [Swift package registry](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/swift.mdx): its layout, freshness and every client's settings
-- [Terraform and OpenTofu provider mirror and module registry](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/terraform.mdx): its layout, freshness and every client's settings
-- [TUF repository (Sigstore)](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/tuf.mdx): its layout, freshness and every client's settings
+- [OCI registry mirror](https://docs.cachedaddy.dev/ecosystems/oci/): its layout, freshness and every client's settings
+- [conda channels](https://docs.cachedaddy.dev/ecosystems/conda/): its layout, freshness and every client's settings
+- [Arch Linux pacman repository mirror](https://docs.cachedaddy.dev/ecosystems/arch/): its layout, freshness and every client's settings
+- [Chef Supermarket (cookbooks)](https://docs.cachedaddy.dev/ecosystems/chef/): its layout, freshness and every client's settings
+- [Conan remote (C and C++ packages)](https://docs.cachedaddy.dev/ecosystems/conan/): its layout, freshness and every client's settings
+- [CPAN mirror](https://docs.cachedaddy.dev/ecosystems/cpan/): its layout, freshness and every client's settings
+- [CRAN repository mirror (R packages)](https://docs.cachedaddy.dev/ecosystems/cran/): its layout, freshness and every client's settings
+- [Ansible Galaxy](https://docs.cachedaddy.dev/ecosystems/galaxy/): its layout, freshness and every client's settings
+- [git server mirror (read-only, with Git LFS)](https://docs.cachedaddy.dev/ecosystems/git/): its layout, freshness and every client's settings
+- [GitHub release downloads](https://docs.cachedaddy.dev/ecosystems/http/): its layout, freshness and every client's settings
+- [Go module proxy](https://docs.cachedaddy.dev/ecosystems/go/): its layout, freshness and every client's settings
+- [Go vulnerability database](https://docs.cachedaddy.dev/ecosystems/govulndb/): its layout, freshness and every client's settings
+- [Helm chart repository](https://docs.cachedaddy.dev/ecosystems/helm/): its layout, freshness and every client's settings
+- [Hex repository (Elixir and Erlang packages)](https://docs.cachedaddy.dev/ecosystems/hex/): its layout, freshness and every client's settings
+- [Hugging Face Hub](https://docs.cachedaddy.dev/ecosystems/huggingface/): its layout, freshness and every client's settings
+- [Julia package server](https://docs.cachedaddy.dev/ecosystems/julia/): its layout, freshness and every client's settings
+- [Maven repository](https://docs.cachedaddy.dev/ecosystems/maven/): its layout, freshness and every client's settings
+- [NuGet v3 feed](https://docs.cachedaddy.dev/ecosystems/nuget/): its layout, freshness and every client's settings
+- [Dart and Flutter package repository (pub)](https://docs.cachedaddy.dev/ecosystems/pub/): its layout, freshness and every client's settings
+- [PyPI index](https://docs.cachedaddy.dev/ecosystems/pypi/): its layout, freshness and every client's settings
+- [RubyGems gem server (compact index)](https://docs.cachedaddy.dev/ecosystems/rubygems/): its layout, freshness and every client's settings
+- [Swift package registry](https://docs.cachedaddy.dev/ecosystems/swift/): its layout, freshness and every client's settings
+- [Terraform and OpenTofu provider mirror and module registry](https://docs.cachedaddy.dev/ecosystems/terraform/): its layout, freshness and every client's settings
+- [TUF repository (Sigstore)](https://docs.cachedaddy.dev/ecosystems/tuf/): its layout, freshness and every client's settings
 
 ## Optional
 
-- [cachedaddy](https://github.com/yashau/cachedaddy): the project, its README and its documentation
-- [Client authentication](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/security/client-authentication.mdx): how each client sends a credential
+- [cachedaddy](https://github.com/yashau/cachedaddy): the project, its source and its README
+- [Documentation](https://docs.cachedaddy.dev/): every ecosystem, setting and operation
+- [Client authentication](https://docs.cachedaddy.dev/security/client-authentication/): how each client sends a credential

@@ -70,7 +70,12 @@ pub fn llms_txt(view: &View) -> String {
     out.push_str("\n## Optional\n\n");
     let _ = writeln!(
         out,
-        "- [cachedaddy]({REPOSITORY}): the project, its README and its documentation"
+        "- [cachedaddy]({REPOSITORY}): the project, its source and its README"
+    );
+    let _ = writeln!(
+        out,
+        "- [Documentation]({}): every ecosystem, setting and operation",
+        docs_page("index"),
     );
     let _ = writeln!(
         out,

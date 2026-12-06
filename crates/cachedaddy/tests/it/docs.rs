@@ -4,7 +4,8 @@
 //! `mise run lint:openapi` also validates against the `OpenAPI` 3.1 schema; every protocol
 //! describing itself; and every client setting agreeing with the README and the documentation's
 //! pages (docs/src/content/docs), which stay the source of truth for their wording; and the quick
-//! start's `/llms.txt` excerpt being what its own configuration serves.
+//! start's `/llms.txt` excerpt being what its own configuration serves; and every documentation
+//! link the documents carry being a page on the documentation site.
 //!
 //! `CACHEDADDY_BLESS=1 cargo test -p cachedaddy --test it docs::` rewrites the golden files.
 #![cfg(all(
@@ -49,7 +50,7 @@ use std::path::{Path, PathBuf};
 use cachedaddy::config;
 use cachedaddy::registry::Registry;
 use cachedaddy_api::ClientBase;
-use cachedaddy_core::docs::{View, admin_openapi, client_openapi, llms_txt, page};
+use cachedaddy_core::docs::{DOCS_SITE, View, admin_openapi, client_openapi, llms_txt, page};
 use cachedaddy_core::{Authority, RouteTable};
 
 /// One cache of every protocol, each where the README and the documentation's examples put it.
@@ -417,6 +418,89 @@ async fn the_documents_of_a_sample_configuration_match_their_golden_files() {
     );
     for secret in ["9f86d081", "10.20.", "local"] {
         assert!(!crates.contains(secret), "{secret}: {crates}");
+    }
+}
+
+/// The page source in `pages` that the documentation site serves at `url`, as Astro maps them:
+/// `<path>.mdx` at `<path>/`, `<dir>/index.mdx` at `<dir>/`, any `#anchor` dropped. `None` for
+/// a URL that is not a page's directory URL on the site (no trailing `/`, or off the site).
+fn page_source(pages: &Path, url: &str) -> Option<PathBuf> {
+    let path = url.strip_prefix(DOCS_SITE)?;
+    let path = path.split_once('#').map_or(path, |(path, _)| path);
+    if path.is_empty() {
+        return Some(pages.join("index.mdx"));
+    }
+    let path = path.strip_suffix('/')?;
+    let page = pages.join(format!("{path}.mdx"));
+    Some(if page.is_file() {
+        page
+    } else {
+        pages.join(path).join("index.mdx")
+    })
+}
+
+/// Every `http(s)://` URL in `text`, as far as the markup around it allows.
+fn urls(text: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("https://").or_else(|| rest.find("http://")) {
+        let tail = &rest[start..];
+        let end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | '"' | '<' | '>' | '\'' | '`'))
+            .unwrap_or(tail.len());
+        found.push(&tail[..end]);
+        rest = &tail[end..];
+    }
+    found
+}
+
+#[tokio::test]
+async fn every_docs_link_the_documents_carry_is_a_page_on_the_site() {
+    let scratch = tempfile::tempdir().unwrap();
+    let routes = routes(scratch.path()).await;
+    let pages = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(PAGES);
+    let mut documents = Vec::new();
+    for host in HOSTS {
+        let view = view(&routes, "https", host);
+        documents.push(llms_txt(&view));
+        documents.push(client_openapi(&view).to_string());
+        documents.push(page(&client_openapi(&view)));
+    }
+    for auth in [true, false] {
+        documents.push(admin_openapi(auth).to_string());
+        documents.push(page(&admin_openapi(auth)));
+    }
+    let mut linked = Vec::new();
+    for document in &documents {
+        for url in urls(document) {
+            assert!(
+                !url.contains("/blob/main/docs/"),
+                "{url}: a page's source, not the site"
+            );
+            if !url.starts_with(DOCS_SITE) {
+                continue;
+            }
+            let source = page_source(&pages, url)
+                .unwrap_or_else(|| panic!("{url}: not a page's URL on the site (a trailing /)"));
+            assert!(
+                source.is_file(),
+                "{url}: no page {} for it",
+                source.display()
+            );
+            linked.push(url.to_owned());
+        }
+    }
+    linked.sort();
+    linked.dedup();
+    for page in [
+        "https://docs.cachedaddy.dev/",
+        "https://docs.cachedaddy.dev/security/client-authentication/",
+        "https://docs.cachedaddy.dev/operations/observability/",
+        "https://docs.cachedaddy.dev/ecosystems/npm/",
+    ] {
+        assert!(linked.iter().any(|url| url == page), "{page}: {linked:#?}");
     }
 }
 
