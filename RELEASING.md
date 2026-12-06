@@ -44,10 +44,11 @@ The workflow refuses a tag before building anything unless all of these hold:
      says `cachedaddy <version>`; arm64 under QEMU), then pushes it, tagged `2026.12.0`,
      `2026.12`, `latest` and `sha-<commit>`, with its attestations;
    - `package` writes `SHA256SUMS` and an SPDX SBOM (`cachedaddy-<version>.spdx.json`);
-   - `docs` builds the documentation site from the tag, with the version in its header, and
-     deploys it to <https://docs.cachedaddy.dev> once the binaries, the image and the files are
-     built (`docs-deploy.yml`; [Documentation site](#documentation-site)). It does not wait for
-     the release to be published;
+   - `docs` builds the documentation site from the tag, with the version in its header, once
+     the binaries, the image and the files are built (`docs-deploy.yml`, called), and
+     `docs-deploy` deploys that build to <https://docs.cachedaddy.dev>
+     ([Documentation site](#documentation-site)). It does not wait for the release to be
+     published;
    - `publish` attests the archives (SLSA build provenance and the SBOM) and creates a **draft**
      release `cachedaddy <version>` holding the archives, `SHA256SUMS` and the SBOM. Its notes
      start with install and verify instructions, followed by GitHub's list of the pull requests
@@ -87,9 +88,9 @@ as the run's `docs-site` artifact. `mise run docs:deploy:check` does the same lo
 The site in `docs/` is served at <https://docs.cachedaddy.dev> by Cloudflare: a Worker with
 static assets and no code of its own, serving the build in `docs/dist`, with the site's own 404
 page, at the Workers custom domain `docs.cachedaddy.dev` (`docs/wrangler.jsonc`). Cloudflare
-creates the hostname's DNS record and certificate. A release tag deploys it, from release.yml's
-`docs` job (`docs-deploy.yml`, `mise run docs:deploy`, by the `wrangler` that
-`docs/package.json` pins); nothing else does. A failed deploy is re-run from that run's page, or
+creates the hostname's DNS record and certificate. A release tag deploys it: release.yml's
+`docs` job builds it (`docs-deploy.yml`, called) and its `docs-deploy` job deploys that build
+(`mise run docs:deploy`, by the `wrangler` that `docs/package.json` pins); nothing else does. A failed deploy is re-run from that run's page, or
 fixed on `main` and shipped with the next release.
 
 **Once, in the repository's settings:** an environment named `docs`, under *Deployment
@@ -102,6 +103,14 @@ It holds:
 | `CLOUDFLARE_ACCOUNT_ID` | environment variable | the ID of the Cloudflare account that holds the `cachedaddy.dev` zone |
 
 Nothing else holds them: not the repository's secrets, and no other workflow or environment.
+Only release.yml's `docs-deploy` job names the environment, and only its *Deploy* step reads them.
+That job is in release.yml itself, not in the reusable `docs-deploy.yml`: a reusable workflow
+receives no secret its caller does not pass, even in a job that sets `environment`, and an
+environment secret it is not passed resolves to an empty string without an error
+([Reuse workflows, *Using inputs and secrets in a reusable
+workflow*](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows#using-inputs-and-secrets-in-a-reusable-workflow)).
+A job of the triggered workflow that names the environment reads its secrets directly, so nothing
+passes the token anywhere, and the build, which a branch can run, never sees it.
 Wrangler reads both from the environment
 ([Wrangler authorization](https://developers.cloudflare.com/workers/authorization/),
 [GitHub Actions](https://developers.cloudflare.com/workers/ci-cd/external-cicd/github-actions/)).
