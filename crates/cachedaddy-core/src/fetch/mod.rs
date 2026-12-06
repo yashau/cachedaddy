@@ -35,6 +35,7 @@ pub(crate) mod memory;
 mod parts;
 pub(crate) mod range;
 mod remote;
+mod resolved;
 mod rewritten;
 mod room;
 mod run;
@@ -268,6 +269,8 @@ struct Inner {
     left: watch::Sender<()>,
     /// The documents being read whole for requests planned from them ([`dependent`]).
     dependencies: dependent::Reads,
+    /// What requests planned from another document were resolved to ([`resolved`]).
+    resolved: resolved::Resolved,
     /// The documents each fetch's own work waits on ([`waits`]).
     waits: waits::Waits,
     pins: Arc<Pins>,
@@ -332,6 +335,7 @@ impl Fetcher {
             flying: AtomicUsize::new(0),
             left: watch::Sender::new(()),
             dependencies: dependent::Reads::default(),
+            resolved: resolved::Resolved::default(),
             waits: waits::Waits::default(),
             pins: Pins::new(),
             spool: options.spool,

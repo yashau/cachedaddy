@@ -269,6 +269,28 @@ async fn a_document_held_in_a_coding_is_read_for_its_digest() {
 }
 
 #[tokio::test]
+async fn a_warm_request_is_planned_without_reading_its_unchanged_document_again() {
+    let h = Harness::new().await;
+    // Fresh for an hour: planned from the document's bytes once, then from what that gave.
+    for _ in 0..3 {
+        assert_eq!(h.get("/x/h/pointer/i/hello").await.text(), "hello world");
+    }
+    assert_eq!(h.resolved.load(Ordering::SeqCst), 1);
+    // Another request on the same document is planned on its own.
+    assert_eq!(h.get("/x/h/pointer/i/hello?q=1").await.text(), "hello world");
+    assert_eq!(h.resolved.load(Ordering::SeqCst), 2);
+    // `m`: revalidated on every request. Unchanged: still planned as before.
+    assert_eq!(h.get("/x/m/turningpointer").await.text(), "hello world");
+    assert_eq!(h.get("/x/m/turningpointer").await.text(), "hello world");
+    assert_eq!(h.resolved.load(Ordering::SeqCst), 3);
+    // New bytes: planned from them.
+    assert_eq!(h.get("/x/m/turningpointer").await.status, 404);
+    assert_eq!(h.resolved.load(Ordering::SeqCst), 4);
+    assert_eq!(h.upstream.count("/turningpointer"), 3);
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn a_request_served_as_another_path_shares_that_paths_entry() {
     let h = Harness::new().await;
     // `xp/<path>`: the document at `/<path>` names the path served in the request's place.

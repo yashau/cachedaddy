@@ -17,7 +17,9 @@
 //!   written. No byte of it is read and nothing is hashed, however often it is asked for.
 //! - **Its bytes**, read whole within the memory cap and handed to
 //!   [`cachedaddy_api::Protocol::resolve`] on a blocking-task pool. The requests waiting on one
-//!   document at once share one read of it, and one reservation of its room.
+//!   document at once share one read of it, and one reservation of its room. What each request
+//!   was resolved to is kept while the document's entry is the same ([`super::resolved`]), so
+//!   a warm request reads nothing.
 
 use std::collections::HashMap;
 use std::sync::{Arc, PoisonError};
@@ -28,10 +30,12 @@ use cachedaddy_api::{
 };
 use http::{HeaderValue, StatusCode, header};
 use http_body_util::BodyExt as _;
+use sha2::{Digest as _, Sha256};
 use tokio::sync::OnceCell;
 
 use super::hot::Hot;
 use super::memory::{Cached, Reservation};
+use super::resolved::ResolvedKey;
 use super::{Inner, Lookup, REWRITE_FACTOR, plain, with_outcome};
 use crate::handler::Response;
 use crate::hashing::HashedKey;
@@ -118,7 +122,7 @@ fn broken(message: String) -> Error {
 }
 
 /// What a request classified [`Class::Dependent`] is served as.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) enum Resolution {
     /// The plan made from its dependency.
     Plan(Plan),
@@ -132,6 +136,8 @@ enum Source {
     Digest(Digest),
     /// The document, read whole.
     Read(Read),
+    /// What the request was resolved to before, from the same document.
+    Kept(Resolution),
 }
 
 impl Inner {
@@ -234,8 +240,9 @@ impl Inner {
         // A rewritten document is stored as upstream sent it, not as it is served: its bytes
         // are read.
         let by_digest = !plan.rewrite && !to_path && protocol.resolves_by_digest(request);
+        let kept = (!by_digest).then(|| ResolvedKey::new(&key, request));
         let source = match self
-            .dependency_source(route, dependency, plan, &key, by_digest)
+            .dependency_source(route, dependency, plan, &key, by_digest, kept.as_ref())
             .await
         {
             Ok(source) => source,
@@ -259,6 +266,7 @@ impl Inner {
             Source::Digest(digest) => protocol
                 .resolve_digest(request, &digest)
                 .map(Resolution::Plan),
+            Source::Kept(resolution) => Ok(resolution),
             Source::Read(read) => {
                 let protocol = Arc::clone(protocol);
                 let original = request.clone();
@@ -267,18 +275,34 @@ impl Inner {
                 let resolved = self
                     .heavy
                     .run(size, move || {
-                        if to_path {
+                        // Hashed here, off the runtime, so the resolution is kept against the
+                        // bytes it was made from.
+                        let digest = Digest::from_bytes(Sha256::digest(&document.body).into());
+                        let resolved = if to_path {
                             protocol
                                 .resolve_path(&original, document)
                                 .map(Resolution::Path)
                         } else {
                             protocol.resolve(&original, document).map(Resolution::Plan)
-                        }
+                        };
+                        (digest, resolved)
                     })
                     .await;
                 drop(read);
                 match resolved {
-                    Ok(resolved) => resolved,
+                    Ok((digest, resolved)) => {
+                        if let (Some(kept), Ok(resolution)) = (kept, &resolved) {
+                            // A document just fetched is read as it streams to its commit.
+                            self.landed(&key).await;
+                            let entry = match self.lookup(&key).await {
+                                Ok(Some(Cached::Entry(entry))) => Some(entry),
+                                _ => None,
+                            };
+                            let entry = entry.as_deref().map(|hot| &**hot);
+                            self.resolved.keep(kept, digest, entry, resolution);
+                        }
+                        resolved
+                    }
                     Err(error) => {
                         return Err(broken(format!("resolving from {path} failed: {error}")));
                     }
@@ -302,7 +326,9 @@ impl Inner {
     }
 
     /// What a plan is made from: the digest of the dependency's entry when the protocol plans
-    /// `by_digest` and the entry gives it, otherwise the document read whole.
+    /// `by_digest` and the entry gives it; what the request was resolved to before, `kept`
+    /// under that key, while the dependency's entry is the one it was made from; otherwise the
+    /// document read whole (shared with the requests reading it at once, when none is kept).
     async fn dependency_source(
         self: &Arc<Self>,
         route: &Arc<Route>,
@@ -310,33 +336,74 @@ impl Inner {
         plan: Plan,
         key: &HashedKey,
         by_digest: bool,
+        kept: Option<&ResolvedKey>,
     ) -> Got<Source> {
-        if by_digest {
-            match self
-                .dependency_digest(route, dependency.clone(), plan.clone(), key)
-                .await
-            {
-                Ok(Some(digest)) => return Ok(Source::Digest(digest)),
-                Ok(None) => {}
-                Err(unread) => return Err(unread),
-            }
+        if by_digest
+            && let Some(entry) = self
+                .dependency_entry(route, dependency.clone(), plan.clone(), key)
+                .await?
+        {
+            return Ok(Source::Digest(entry.digest));
+        }
+        if let Some(kept) = kept.filter(|kept| self.resolved.has(kept)) {
+            return self.kept_or_read(route, dependency, plan, key, kept).await;
         }
         self.shared_read(route, dependency, plan, key)
             .await
             .map(Source::Read)
     }
 
-    /// The SHA-256 the dependency's entry was stored under, once it is served (fresh,
-    /// revalidated, or stale on upstream failure); `None` when there is no entry to take it from
-    /// (its fetch stored nothing) or the entry is held in a coding, whose digest is not that of
-    /// the bytes a client is served: then the document is read.
-    async fn dependency_digest(
+    /// What `kept` was resolved to, if the dependency, once served, is still the entry it was
+    /// resolved from; else the document as it was served, read whole (one serving of it either
+    /// way: a document revalidated on every request is asked for once).
+    async fn kept_or_read(
         self: &Arc<Self>,
         route: &Arc<Route>,
         dependency: Request,
         plan: Plan,
         key: &HashedKey,
-    ) -> Got<Option<Digest>> {
+        kept: &ResolvedKey,
+    ) -> Got<Source> {
+        let path = dependency.path.clone();
+        let response = Arc::clone(self)
+            .cached(
+                Arc::clone(route),
+                dependency,
+                plan,
+                Lookup::For("dependency"),
+            )
+            .await
+            .map_err(|error| Unread::Failed(Arc::new(error)))?;
+        answered(&path, &response)?;
+        // Served from its entry, not from a fetch (whose bytes are new).
+        let from_entry = response
+            .body()
+            .note()
+            .served
+            .as_ref()
+            .is_some_and(|served| served.fetched_at.is_some());
+        if from_entry
+            && let Ok(Some(Cached::Entry(entry))) = self.lookup(key).await
+            && let Some(resolution) = self.resolved.get(kept, &entry)
+        {
+            return Ok(Source::Kept(resolution));
+        }
+        self.read_whole(&path, response)
+            .await
+            .map(|read| Source::Read(Arc::new(read)))
+    }
+
+    /// The dependency's entry, once it is served (fresh, revalidated, or stale on upstream
+    /// failure); `None` when there is no entry to take it from (its fetch stored nothing) or the
+    /// entry is held in a coding, whose digest is not that of the bytes a client is served: then
+    /// the document is read.
+    async fn dependency_entry(
+        self: &Arc<Self>,
+        route: &Arc<Route>,
+        dependency: Request,
+        plan: Plan,
+        key: &HashedKey,
+    ) -> Got<Option<Arc<Hot>>> {
         let path = dependency.path.clone();
         let response = Arc::clone(self)
             .cached(
@@ -361,7 +428,7 @@ impl Inner {
         }
         match self.lookup(key).await {
             Ok(Some(Cached::Entry(entry))) if entry.headers.get("content-encoding").is_none() => {
-                Ok(Some(Hot::into_entry(entry).digest))
+                Ok(Some(entry))
             }
             Ok(_) => Ok(None),
             Err(error) => Err(Unread::Failed(Arc::new(error))),
