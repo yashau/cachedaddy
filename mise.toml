@@ -240,7 +240,7 @@ if want proto-b; then
 fi
 if want core; then
   cargo miri test --locked --lib -p cachedaddy-core -- \\
-    forwarded:: docs::html::tests:: docs::schema::tests:: evict::policy:: fetch::range:: fetch::coding:: fetch::hygiene:: fetch::memory:: fetch::hold::tests:: fetch::upstream::ratelimit:: fetch::upstream::budget::tests:: fetch::upstream::budget::reading:: \\
+    forwarded:: docs::html::tests:: docs::schema::tests:: evict::policy:: fetch::range:: fetch::coding:: fetch::hygiene:: fetch::memory:: fetch::hold::tests:: fetch::resolved::tests:: fetch::upstream::ratelimit:: fetch::upstream::budget::tests:: fetch::upstream::budget::reading:: \\
     fetch::upstream::tests:: route:: router:: cache_status:: pins:: net:: linger:: stats:: auth::tests:: replica::tests:: min_age::tests:: deny::tests::
   done_at core
 fi
