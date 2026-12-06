@@ -1,19 +1,24 @@
 ---
-/* The header's lockup, the same as the project site's: the mark (public/favicon.svg, the box)
-   in an ink frame, then the wordmark "cache" + "daddy" in Bricolage Grotesque. Its text is the
+/* The header's lockup, the same as the project site's: the mark (public/favicon.svg's drawing,
+   inlined so dark mode can recolour it) in an ink frame, then the wordmark "cache" + "daddy" in Bricolage Grotesque. Its text is the
    link's accessible name ("cachedaddy"); the mark is decoration. The illustrated logo
    (docs/assets/logo.png and logo-dark.png) stays on the home page, and the social cards
    (src/pages/og/_card.ts) draw logo.png. */
 // The display face, loaded here so only the pages that show the lockup ask for it.
 import "@fontsource-variable/bricolage-grotesque";
-import { withBase } from "@cloudflare/nimbus-docs/runtime";
 
 interface Props { class?: string }
 const { class: cls } = Astro.props;
-const mark = withBase("/favicon.svg", import.meta.env.BASE_URL);
 ---
 <span class:list={["lockup", cls]}>
-  <img src={mark} alt="" width="34" height="34" class="mark" />
+  <svg class="mark" viewBox="0 0 64 64" width="34" height="34" aria-hidden="true" focusable="false">
+    <rect width="64" height="64" rx="12" fill="#dd5801" />
+    <g class="stacks" transform="translate(10 14) scale(0.6875)">
+      <path d="M32 0L62 13L32 26L2 13Z" />
+      <path d="M2 21L32 34L62 21V27L32 40L2 27Z" />
+      <path d="M2 33L32 46L62 33V39L32 52L2 39Z" />
+    </g>
+  </svg>
   <span class="word">cache<span class="daddy">daddy</span></span>
 </span>
 
@@ -23,12 +28,21 @@ const mark = withBase("/favicon.svg", import.meta.env.BASE_URL);
     align-items: center;
     gap: 0.625rem;
   }
+  /* The ink (the stacks and the frame) is one colour: #2b2420, and in dark mode the wordmark's
+     "cache" colour, so the mark stays visible on the dark header. The box stays orange. */
   .mark {
+    --mark-ink: #2b2420;
     display: block;
     width: 34px;
     height: 34px;
-    border: 2.5px solid #2b2420;
+    border: 2.5px solid var(--mark-ink);
     border-radius: 0.5rem;
+  }
+  .stacks {
+    fill: var(--mark-ink);
+  }
+  :global([data-mode="dark"]) .mark {
+    --mark-ink: #f6efe3;
   }
   .word {
     font-family: "Bricolage Grotesque Variable", "Inter Variable", ui-sans-serif, system-ui, sans-serif;
