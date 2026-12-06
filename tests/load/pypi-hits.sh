@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
-# Warm PyPI hits by kind of path, against npm hits of the same sizes: where a hit's time goes
+# Warm PyPI hits by kind of path, against npm hits of the same sizes and Composer's dist mirror
+# (planned from a package's metadata, as PyPI's legacy URLs are from a project page): where a hit's time goes
 # (time to first byte against the whole transfer, which an access line's `duration_ms` measures), and how many
-# hits a CPU-second serves. Real upstreams (pypi.org, registry.npmjs.org), so the client and the
-# server need the internet for `prime`; every measured request is a hit.
+# hits a CPU-second serves. Real upstreams (pypi.org, registry.npmjs.org, Packagist and GitHub's
+# codeload), so the client and the server need the internet for `prime`; every measured request is
+# a hit.
 #
 # Its own instance: unit E2E_UNIT (default cachedaddy-pypihits), configuration /etc/<unit>, data
 # /var/lib/<unit>, plain HTTP on LOAD_PYPIHITS_PORT, limited to the CPUs in LOAD_PYPIHITS_CPUS
 # (four by default, the size of machine the targets are set for). Two caches: `pypi` (pypi.org,
 # `index_paths = ["/simple", "/index"]`, `legacy_files = ["project"]`, as a site moving from
-# another proxy runs it) at pypi.<LOAD_PYPIHITS_DOMAIN>, and `npm` at npm.<domain>; the client's
-# /etc/hosts names both. Steps, each runnable alone:
+# another proxy runs it) at pypi.<LOAD_PYPIHITS_DOMAIN>, `npm` at npm.<domain> and `composer`
+# (Packagist) at composer.<domain>; the client's /etc/hosts names all three. Steps, each runnable
+# alone:
 #   server    writes the configuration and starts the unit on an empty store
 #   prime     finds each case's URL (the files from the project's JSON page, as the cache
 #             rewrote it) and fetches every case twice, so each is a hit with its codings derived
@@ -29,7 +32,8 @@
 # (LOAD_PYPIHITS_BIG) and a small one (LOAD_PYPIHITS_SMALL), HTML and JSON, plain, gzip and
 # zstd; a wheel's `.metadata`; the small project's wheel and a big wheel (LOAD_PYPIHITS_WHEEL's);
 # the same wheel and `.metadata` at their legacy URLs below `/index`; and npm's packuments of a
-# big package and a small one, and a tarball. results.txt has the table; results.jsonl one object
+# big package and a small one, and a tarball; Composer's metadata of LOAD_PYPIHITS_COMPOSER
+# (gzip) and the dist archive of its newest version through the mirror. results.txt has the table; results.jsonl one object
 # per case: {"case", "phase": "hits", "bytes", "ttfb_p50_ms", "ttfb_p90_ms", "total_p50_ms",
 # "total_p90_ms", "results"} and {"case", "phase": "throughput", "requests",
 # "seconds", "req_per_s", "cpu_seconds", "req_per_cpu_s", "not_200"}; and per client run
@@ -52,6 +56,7 @@ SMALL=${LOAD_PYPIHITS_SMALL:-six}
 WHEEL=${LOAD_PYPIHITS_WHEEL:-numpy} # its newest manylinux x86-64 wheel for CPython 3.13
 NPM_BIG=${LOAD_PYPIHITS_NPM_BIG:-aws-sdk}
 NPM_SMALL=${LOAD_PYPIHITS_NPM_SMALL:-left-pad}
+COMPOSER_PACKAGE=${LOAD_PYPIHITS_COMPOSER:-symfony/console}
 PROJECTS=${LOAD_PYPIHITS_PROJECTS:-boto3 numpy six requests}
 N=${LOAD_PYPIHITS_N:-50}
 STREAMS=${LOAD_PYPIHITS_STREAMS:-8}
@@ -59,14 +64,15 @@ SECONDS_EACH=${LOAD_PYPIHITS_SECONDS:-10}
 PROFILE_CASE=${LOAD_PYPIHITS_PROFILE_CASE:-legacy-big-whl}
 PYPI=pypi.$DOMAIN
 NPM=npm.$DOMAIN
+COMPOSER=composer.$DOMAIN
 BASE=http://$PYPI:$PORT
 JSON_ACCEPT=application/vnd.pypi.simple.v1+json
 CASES=$LOAD_RUN/cases.txt
 
 server() {
-  on_server "$E2E_UNIT" "$PORT" "$LOAD_PYPIHITS_ADMIN" "$BINARY" "$CPUS" "$PYPI" "$NPM" <<'EOF'
+  on_server "$E2E_UNIT" "$PORT" "$LOAD_PYPIHITS_ADMIN" "$BINARY" "$CPUS" "$PYPI" "$NPM" "$COMPOSER" <<'EOF'
 set -eu
-unit=$1 port=$2 admin=$3 binary=$4 cpus=$5 pypi=$6 npm=$7
+unit=$1 port=$2 admin=$3 binary=$4 cpus=$5 pypi=$6 npm=$7 composer=$8
 data=/var/lib/$unit conf=/etc/$unit
 sudo systemctl stop "$unit" 2>/dev/null || true
 sudo systemctl reset-failed "$unit" 2>/dev/null || true
@@ -97,6 +103,11 @@ name = "npm"
 type = "npm"
 hosts = ["$npm"]
 
+[[cache]]
+name = "composer"
+type = "composer"
+hosts = ["$composer"]
+
 [blob]
 type = "fs"
 path = "$data/blobs"
@@ -111,13 +122,13 @@ for _ in $(seq 1 100); do curl -fsS "http://$admin/readyz" >/dev/null 2>&1 && ex
 echo "$unit is not ready" >&2; journalctl -u "$unit" -n 30 --no-pager >&2; exit 1
 EOF
   on_server "$E2E_UNIT" <<<'cat "/etc/$1/config.toml"' >"$LOAD_RUN/config.toml"
-  on_client "$E2E_SERVER_ADDR" "$PYPI" "$NPM" "$CLIENT_DIR" <<'EOF'
+  on_client "$E2E_SERVER_ADDR" "$PYPI" "$NPM" "$COMPOSER" "$CLIENT_DIR" <<'EOF'
 set -eu
 sudo sed -i "/# cachedaddy-pypihits$/d" /etc/hosts
-echo "$1 $2 $3 # cachedaddy-pypihits" | sudo tee -a /etc/hosts >/dev/null
-mkdir -p "$HOME/$4"
+echo "$1 $2 $3 $4 # cachedaddy-pypihits" | sudo tee -a /etc/hosts >/dev/null
+mkdir -p "$HOME/$5"
 EOF
-  log "server: $E2E_UNIT on :$PORT, CPUs $CPUS; $PYPI and $NPM"
+  log "server: $E2E_UNIT on :$PORT, CPUs $CPUS; $PYPI, $NPM and $COMPOSER"
 }
 
 # The JSON page of a project as the cache serves it.
@@ -136,6 +147,12 @@ discover() {
     [ -n "$url" ] && [ "$url" != null ] || { echo "no wheel found on a page" >&2; return 1; }
   done
   local p=${big_whl#"$BASE"} s=${small_whl#"$BASE"} w=${wheel_whl#"$BASE"}
+  # The Composer package's newest version (the metadata's first): its dist mirror URL, as
+  # Composer forms it.
+  local dist
+  dist=$(on_client "http://$COMPOSER:$PORT/p2/$COMPOSER_PACKAGE.json" <<<'curl -fsS --compressed "$1"' |
+    jq -r --arg p "$COMPOSER_PACKAGE" '.packages[$p][0] | "/dists/\($p)/\(.version_normalized)/\(.dist.reference).\(.dist.type)"')
+  [ -n "$dist" ] && [ "$dist" != null ] || { echo "no dist found for $COMPOSER_PACKAGE" >&2; return 1; }
   {
     for enc in - gzip zstd; do
       echo "page-big-html-$enc $PYPI /simple/$BIG/ text/html $enc"
@@ -153,6 +170,8 @@ discover() {
     echo "npm-big-gzip $NPM /$NPM_BIG application/json gzip"
     echo "npm-small-gzip $NPM /$NPM_SMALL application/json gzip"
     echo "npm-tgz $NPM /$NPM_SMALL/-/$NPM_SMALL-1.3.0.tgz - -"
+    echo "composer-p2-gzip $COMPOSER /p2/$COMPOSER_PACKAGE.json application/json gzip"
+    echo "composer-dist $COMPOSER $dist - -"
   } >"$CASES"
 }
 
