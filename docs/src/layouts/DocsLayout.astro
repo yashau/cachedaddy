@@ -13,7 +13,6 @@ import Icon from "@cloudflare/nimbus-docs/components/Icon.astro";
 import BaseLayout from "./BaseLayout.astro";
 import Header from "@/components/Header.astro";
 import Logo from "@/components/Logo.astro";
-import { config } from "virtual:nimbus/config";
 import { Banner } from "@/components/ui/banner";
 import { Sidebar, SidebarFilter } from "@/components/ui/sidebar";
 import { TOC, MobileTOC } from "@/components/ui/toc";
@@ -303,10 +302,9 @@ const showToc = headings !== false && (hasToc || headings.length > 0);
     >
       <div data-mobile-sidebar-panel class="flex h-full w-(--nb-sidebar-width) max-w-[85vw] -translate-x-full flex-col border-e border-border bg-card transition-transform duration-250 ease-out group-data-[state=open]:translate-x-0 rtl:translate-x-full rtl:group-data-[state=open]:translate-x-0 motion-reduce:transition-none">
         <div class="sticky top-0 z-[1] flex items-center justify-between border-b border-border bg-card px-4 py-3">
-          {/* The mark and the site title, as in the header. */}
+          {/* The lockup, as in the header. */}
           <a href={homeHref} class="flex items-center text-foreground transition-opacity hover:opacity-70">
-            <Logo class="h-10 w-auto shrink-0" />
-            <span class="ms-2 font-semibold tracking-tight">{config.title}</span>
+            <Logo class="shrink-0" />
           </a>
           <button data-close-sidebar class="flex items-center justify-center w-8 h-8 rounded-md text-muted-foreground hover:bg-accent hover:text-foreground transition-colors" aria-label="Close sidebar">
             <Icon name="ph:x" class="w-5 h-5" />

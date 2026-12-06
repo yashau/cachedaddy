@@ -1,14 +1,52 @@
 ---
-/* The site's logo: the project's own (docs/assets/logo.png, and logo-dark.png with its wordmark
-   light for dark mode), one shown per mode. The social cards (src/pages/og/_card.ts) draw the
-   light one too, and the favicon (public/favicon.svg) is the mark on its box. */
-import { Image } from "astro:assets";
-import light from "../../assets/logo.png";
-import dark from "../../assets/logo-dark.png";
+/* The header's lockup, the same as the project site's: the mark (public/favicon.svg, the box)
+   in an ink frame, then the wordmark "cache" + "daddy" in Bricolage Grotesque. Its text is the
+   link's accessible name ("cachedaddy"); the mark is decoration. The illustrated logo
+   (docs/assets/logo.png and logo-dark.png) stays on the home page, and the social cards
+   (src/pages/og/_card.ts) draw logo.png. */
+// The display face, loaded here so only the pages that show the lockup ask for it.
+import "@fontsource-variable/bricolage-grotesque";
+import { withBase } from "@cloudflare/nimbus-docs/runtime";
 
 interface Props { class?: string }
-// Callers size it by height (`h-10 w-auto`); the image keeps its ratio.
-const { class: cls = "h-10 w-auto" } = Astro.props;
+const { class: cls } = Astro.props;
+const mark = withBase("/favicon.svg", import.meta.env.BASE_URL);
 ---
-<Image src={light} alt="" width={180} class:list={[cls, "dark:hidden"]} />
-<Image src={dark} alt="" width={180} class:list={[cls, "hidden dark:block"]} />
+<span class:list={["lockup", cls]}>
+  <img src={mark} alt="" width="34" height="34" class="mark" />
+  <span class="word">cache<span class="daddy">daddy</span></span>
+</span>
+
+<style>
+  .lockup {
+    display: flex;
+    align-items: center;
+    gap: 0.625rem;
+  }
+  .mark {
+    display: block;
+    width: 34px;
+    height: 34px;
+    border: 2.5px solid #2b2420;
+    border-radius: 0.5rem;
+  }
+  .word {
+    font-family: "Bricolage Grotesque Variable", "Inter Variable", ui-sans-serif, system-ui, sans-serif;
+    font-weight: 800;
+    font-variation-settings: "opsz" 96;
+    font-size: 1.35rem;
+    line-height: 1;
+    letter-spacing: -0.03em;
+    white-space: nowrap;
+    color: #2b2420;
+  }
+  .daddy {
+    color: #e8620a;
+  }
+  :global([data-mode="dark"]) .word {
+    color: #f6efe3;
+  }
+  :global([data-mode="dark"]) .word .daddy {
+    color: #e8620a;
+  }
+</style>
