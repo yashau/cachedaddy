@@ -9,14 +9,18 @@ name: Release
 #             the version stamped from the tag, each checked by `cargo audit bin`
 #   image     the container image (image.yml, called): 2026.12.0, 2026.12 and latest
 #   package   SHA256SUMS and an SBOM beside the archives
+#   docs      the documentation site built from the tag (docs-deploy.yml, called) and deployed
+#             to https://docs.cachedaddy.dev, once the release's files are built; it does not
+#             wait for the release to be published
 #   publish   build-provenance and SBOM attestations, and a DRAFT GitHub Release with the files
 #             and notes generated from the merged pull requests. A human publishes the draft.
 #
 # By hand, `gh workflow run release.yml --ref <branch> -f dry_run=true [-f version=2026.12.0]`
 # runs everything but the pushes: the version (the next one if none is given) is checked as if
 # it were a new tag, the gate runs, the binaries and both images are built and checked, the files
-# are packaged and kept as the run's `release-files` artifact, and nothing is published: no tag,
-# no image, no attestation, no release. A dispatch is always a dry run; only a tag publishes.
+# are packaged and kept as the run's `release-files` artifact, the docs site is built and its
+# deploy checked (`wrangler deploy --dry-run`), and nothing is published: no tag, no image, no
+# attestation, no release, no docs. A dispatch is always a dry run; only a tag publishes.
 on:
   push:
     tags: ["v*"]
@@ -248,6 +252,23 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # The documentation site of this commit, with the version in its header. Deployed only for a
+  # tag, and only once the release's binaries, image and files are built, so the site never
+  # describes a release whose build failed; it does not wait for the draft to be published.
+  # The Cloudflare credentials are the `docs` environment's, used inside docs-deploy.yml, which
+  # admits only tags `v*`; nothing is passed from here.
+  docs:
+    name: docs
+    needs: [version, gate, image, package]
+    permissions:
+      contents: read
+    # `./`, not `$/` (zizmor self-repository): actionlint 1.7.12 rejects `$/`. A local reusable
+    # workflow is taken from the commit this run is on either way.
+    uses: ./.github/workflows/docs-deploy.yml # zizmor: ignore[self-repository]
+    with:
+      version: ${{ needs.version.outputs.version }}
+      deploy: ${{ needs.version.outputs.dry_run == 'false' }}
+
   # Only for a tag: attestations of the archives (SLSA build provenance, and the SBOM), then a
   # DRAFT release with every file. The notes start with how to install and verify, then GitHub's
   # list of the pull requests merged since the previous release. A human reads and publishes the
@@ -301,6 +322,8 @@ jobs:
 
           The container image: \`ghcr.io/$REPOSITORY:$VERSION\` (verify with
           \`gh attestation verify oci://ghcr.io/$REPOSITORY:$VERSION --repo $REPOSITORY\`).
+
+          The documentation: https://docs.cachedaddy.dev
 
           EOF
           gh release create "$TAG" --repo "$REPOSITORY" --draft --verify-tag \

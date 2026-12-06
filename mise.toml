@@ -169,6 +169,23 @@ depends = ["docs:build"]
 dir = "docs"
 run = ["mise exec node pnpm -- pnpm exec nimbus-docs lint", "mise exec node pnpm -- pnpm exec vp check"]
 
+# The site on Cloudflare (docs/wrangler.jsonc: a Worker serving docs/dist at its custom domain), by
+# the wrangler docs/package.json pins. docs-deploy.yml runs both; a release tag alone deploys
+# (RELEASING.md, *Documentation site*). WRANGLER_SEND_METRICS=false: no usage reports.
+[tasks."docs:deploy:check"]
+description = "Build the docs site and check its Cloudflare deploy without deploying (wrangler deploy --dry-run; no credentials)"
+depends = ["docs:build"]
+dir = "docs"
+env = { WRANGLER_SEND_METRICS = "false" }
+run = "mise exec node pnpm -- pnpm exec wrangler deploy --dry-run"
+
+[tasks."docs:deploy"]
+description = "Deploy docs/dist, as built, to Cloudflare (needs CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID; release.yml's docs job)"
+depends = ["docs:install"]
+dir = "docs"
+env = { WRANGLER_SEND_METRICS = "false" }
+run = "mise exec node pnpm -- pnpm exec wrangler deploy"
+
 [tasks."miri:setup"]
 description = "Build the standard library Miri runs against (once; test:miri would do it on first use)"
 # Split from test:miri so CI can cache the sysroot (~/.cache/miri) and skip this step on a hit.

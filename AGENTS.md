@@ -78,8 +78,10 @@ leading zero, N from 0 within the month), pushed by the owner alone; never push 
 starts `release.yml`: it checks the tag (`scripts/release-version.sh`: the form, this month, the
 next number; `mise run test:release` tests it, in `ci:lint`), runs the gate (ci.yml, called),
 builds the x86_64 and aarch64 binaries and the image with the version stamped from the tag
-(never committed; other builds say `0.0.0-dev`), and drafts a GitHub Release with checksums, an
-SBOM and attestations for a person to publish. Try it with `gh workflow run release.yml --ref
+(never committed; other builds say `0.0.0-dev`), deploys the docs site built from the tag to
+https://docs.cachedaddy.dev (`docs-deploy.yml`, called; Cloudflare, `docs/wrangler.jsonc`, with
+credentials only in the `docs` environment, which admits tags alone), and drafts a GitHub Release
+with checksums, an SBOM and attestations for a person to publish. Try it with `gh workflow run release.yml --ref
 <branch> -f dry_run=true`, which publishes nothing.
 **File size** (`lint:loc`, `scripts/loc-gate.sh`): no `.rs` file may exceed 1000 lines, counted raw
 (`wc -l`: blank and comment lines count, since a reader scrolls through them and they cannot be used

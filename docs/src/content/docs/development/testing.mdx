@@ -183,5 +183,5 @@ sidebar:
   gate, and the only workflow holding `actions: write`) deletes superseded caches. **Releases** (`release.yml`, `RELEASING.md`): a CalVer tag `vYYYY.M.N` pushed by the
   owner is checked (`scripts/release-version.sh`), the gate runs on it (ci.yml, called), the
   binaries for x86_64 and aarch64 Linux and the image are built with the version stamped from the
-  tag, and a draft GitHub Release is made with checksums, an SBOM and attestations; by hand, the
-  same as a dry run that publishes nothing.
+  tag, this site is deployed from the tag to Cloudflare, and a draft GitHub Release is made with
+  checksums, an SBOM and attestations; by hand, the same as a dry run that publishes nothing.

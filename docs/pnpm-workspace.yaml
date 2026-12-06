@@ -1,4 +1,5 @@
-# Declines install scripts for sharp (it ships prebuilds),
+# Declines install scripts for sharp (it ships prebuilds), and for esbuild and workerd (wrangler's;
+# their binaries come as optional dependencies, and their scripts only check or fetch them),
 # clearing pnpm's build-scripts gate. Adding a package here lets it run scripts.
 packages: []
 supportedArchitectures:
@@ -6,9 +7,13 @@ supportedArchitectures:
     - current
     - wasm32
 allowBuilds: # pnpm 11
+  esbuild: false
   sharp: false
+  workerd: false
 ignoredBuiltDependencies: # pnpm 10
+  - esbuild
   - sharp
+  - workerd
 # pnpm holds back releases younger than a day. These are the newest @scalar/openapi-parser's own
 # releases of the same day, taken on purpose: the site uses the newest Nimbus supports.
 minimumReleaseAgeExclude:
