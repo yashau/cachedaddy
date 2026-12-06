@@ -1,0 +1,45 @@
+name: Docs setup
+description: >-
+  The documentation site's sources taken from a given commit, over the workflow's own checkout,
+  and the tools that build and deploy them (node, pnpm). Shared by docs-deploy.yml's build and
+  deploy jobs and release.yml's docs-deploy job; RELEASING.md, *Documentation site*.
+
+# The job checks out the workflow's own commit first, with its whole history (fetch-depth: 0),
+# so that this action, mise.toml and its docs tasks are that commit's, and only the site's sources
+# are the given commit's: docs/ and the admin API's OpenAPI golden file, which the site's build
+# reads (docs/astro.config.ts). `git restore --source` makes both exactly the commit's, removing
+# any page the commit does not have.
+inputs:
+  ref:
+    description: The full commit SHA whose docs to use (the checked-out commit leaves them as they are)
+    required: true
+  mise-version:
+    description: The mise binary's version (the workflow's PINNED_MISE_VERSION)
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Take the site's sources from the commit
+      if: inputs.ref != github.sha
+      shell: bash
+      env:
+        DOCS_REF: ${{ inputs.ref }}
+      run: |
+        set -euo pipefail
+        if ! [[ "$DOCS_REF" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "docs-setup: not a full commit SHA: $DOCS_REF" >&2
+          exit 1
+        fi
+        git cat-file -e "$DOCS_REF^{commit}"
+        git restore --source="$DOCS_REF" --staged --worktree -- \
+          docs crates/cachedaddy/tests/golden/admin-openapi.json
+        echo "The site's sources are $DOCS_REF's."
+    # No tool cache: a release reads no cache another workflow could have written.
+    - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
+      with:
+        version: ${{ inputs.mise-version }}
+        install_args: node pnpm
+        cache: false
+    - shell: bash
+      run: echo "MISE_LOG_LEVEL=info" >> "$GITHUB_ENV"

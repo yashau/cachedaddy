@@ -1,0 +1,48 @@
+name: Docs deploy
+description: >-
+  `wrangler deploy` of this run's `docs-site` artifact, the site built from the given commit, to
+  Cloudflare. For a job in the `docs` environment only, which passes the environment's
+  credentials; RELEASING.md, *Documentation site*.
+
+# The token is an input so that the job's one use of the secret is this action's `with:`, and
+# inside it only the Deploy step's environment holds it: not the setup, not the download.
+inputs:
+  ref:
+    description: The full commit SHA the site was built from (its docs/ give wrangler's configuration)
+    required: true
+  mise-version:
+    description: The mise binary's version (the workflow's PINNED_MISE_VERSION)
+    required: true
+  cloudflare-api-token:
+    description: The `docs` environment's CLOUDFLARE_API_TOKEN secret
+    required: true
+  cloudflare-account-id:
+    description: The `docs` environment's CLOUDFLARE_ACCOUNT_ID variable
+    required: true
+
+runs:
+  using: composite
+  steps:
+    # `./`, not `$/` (zizmor self-repository), as in the workflows, where actionlint 1.7.12
+    # rejects `$/`.
+    - uses: ./.github/actions/docs-setup # zizmor: ignore[self-repository]
+      with:
+        ref: ${{ inputs.ref }}
+        mise-version: ${{ inputs.mise-version }}
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: docs-site
+        path: docs/dist
+    # An empty value fails here, by name, rather than as wrangler's generic complaint.
+    - name: Deploy
+      shell: bash
+      env:
+        CLOUDFLARE_API_TOKEN: ${{ inputs.cloudflare-api-token }}
+        CLOUDFLARE_ACCOUNT_ID: ${{ inputs.cloudflare-account-id }}
+      run: |
+        set -euo pipefail
+        if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+          echo "docs-deploy: CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID is empty in this job" >&2
+          exit 1
+        fi
+        mise run docs:deploy

@@ -272,10 +272,11 @@ jobs:
   # Only for a tag: `wrangler deploy` of the very build the `docs` job made (its `docs-site`
   # artifact); it does not wait for the draft to be published. A job of this workflow, not of
   # docs-deploy.yml, because a reusable workflow gets no secret its caller does not pass, even in
-  # a job that names an environment (GitHub's *Reuse workflows*, *Using inputs and secrets in a
-  # reusable workflow*). Here the `docs` environment's own secret reaches this one step, and the
-  # environment admits only tags `v*`, so neither a branch, a dispatch nor a pull request can
-  # read it. RELEASING.md, *Documentation site*, lists the credentials.
+  # a job that sets `environment` (GitHub's *Reuse workflows*, *Using inputs and secrets in a
+  # reusable workflow*). Here the `docs` environment's own secret reaches this job, which hands
+  # it to the Deploy step alone (.github/actions/docs-deploy), and the environment admits only
+  # tags `v*` and main, so neither a dry run, another branch nor a pull request can read it.
+  # RELEASING.md, *Documentation site*, lists the credentials and the manual deploy.
   docs-deploy:
     name: docs-deploy
     needs: [version, docs]
@@ -285,7 +286,7 @@ jobs:
     environment:
       name: docs
       url: https://docs.cachedaddy.dev
-    # One deploy at a time, never cancelled half done.
+    # One deploy at a time, never cancelled half done; shared with docs-deploy.yml's deploy.
     concurrency:
       group: docs-deploy
       cancel-in-progress: false
@@ -295,22 +296,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # No tool cache: a release reads no cache another workflow could have written.
-      - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
+      # The steps shared with docs-deploy.yml's own deploy; the site is this commit's.
+      - uses: ./.github/actions/docs-deploy # zizmor: ignore[self-repository]
         with:
-          version: ${{ env.PINNED_MISE_VERSION }}
-          install_args: node pnpm
-          cache: false
-      - run: echo "MISE_LOG_LEVEL=info" >> "$GITHUB_ENV"
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: docs-site
-          path: docs/dist
-      - name: Deploy
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
-        run: mise run docs:deploy
+          ref: ${{ github.sha }}
+          mise-version: ${{ env.PINNED_MISE_VERSION }}
+          cloudflare-api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          cloudflare-account-id: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
 
   # Only for a tag: attestations of the archives (SLSA build provenance, and the SBOM), then a
   # DRAFT release with every file. The notes start with how to install and verify, then GitHub's
