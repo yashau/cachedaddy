@@ -103,9 +103,11 @@ tagged asset, `/<owner>/<repo>/releases/download/<tag>/<asset>`, against it:
   fetched, and an immutable entry is never fetched again, so it could verify the first download
   but never notice a replaced asset. A dependent plan is made on every request, hits included,
   from the JSON the cache holds, and the core fetches again an immutable entry whose digest
-  differs from the plan's. The cost is reading the cached JSON on each hit (a few kilobytes to a
-  few hundred for a release with hundreds of assets, parsed on the blocking pool); the API is
-  asked only when the JSON is past its TTL.
+  differs from the plan's. The cost is reading the cached JSON once per asset and version of it
+  (a few kilobytes to a few hundred for a release with hundreds of assets, parsed on the
+  blocking pool): the plan made is kept while the JSON's entry is the same (the docs, *Client
+  writes and uploads*, *Dependent*), so a warm hit costs two lookups more. The API is asked only
+  when the JSON is past its TTL.
 - *A replaced asset.* An asset can be deleted and uploaded again under its name with other
   bytes. Its stored copy is checked when the release's JSON is revalidated, not on every hit: once
   the JSON is past its TTL, the next request for any of its assets revalidates it (a 304 when

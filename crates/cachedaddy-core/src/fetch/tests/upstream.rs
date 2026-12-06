@@ -469,6 +469,14 @@ pub(super) async fn upstream_answer(
                 Body::full(body),
             )
         }
+        // `/i/hello`, unchanged (304) when asked again, then `/i/missing`.
+        ["turningpointer"] => match state.calls.fetch_add(1, Ordering::SeqCst) {
+            0 => text(200, &[("etag", "\"t1\"")], "/i/hello"),
+            1 if headers.get("if-none-match").is_some_and(|v| v == "\"t1\"") => {
+                reply(304, &[("etag", "\"t1\"")], Body::empty())
+            }
+            _ => text(200, &[("etag", "\"t2\"")], "/i/missing"),
+        },
         ["flakypointer"] => {
             if state.calls.fetch_add(1, Ordering::SeqCst) == 0 {
                 text(200, &[("etag", "\"p1\"")], "/i/hello")
