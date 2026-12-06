@@ -63,7 +63,8 @@ Every harness, fake upstream and load script lives in the repository (`tests/e2e
 ## Releases
 
 Releases use CalVer tags (`v2026.12.0`), which only the owner pushes. The release workflow builds,
-checks and drafts each release; every other build calls itself `0.0.0-dev`.
+checks and drafts each release, and deploys this site, built from the release's tag, to
+[docs.cachedaddy.dev](https://docs.cachedaddy.dev); every other build calls itself `0.0.0-dev`.
 [RELEASING.md](https://github.com/yashau/cachedaddy/blob/main/RELEASING.md) has the steps, the
 version rules and the dry run.
 

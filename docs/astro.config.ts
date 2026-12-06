@@ -4,9 +4,9 @@ import nimbus, { defineConfig as defineNimbusConfig } from "@cloudflare/nimbus-d
 import { tableScroll } from "@cloudflare/nimbus-docs/markdown";
 
 // The site's canonical origin (no trailing slash): canonical URLs, share cards, robots.txt, the
-// sitemap and the links in /llms.txt. The site is not deployed yet; set this to its address
-// when it is.
-const SITE = "https://cachedaddy.example.org";
+// sitemap and the links in /llms.txt. Where release.yml deploys it (wrangler.jsonc's custom
+// domain; RELEASING.md, *Documentation site*).
+const SITE = "https://docs.cachedaddy.dev";
 
 const REPOSITORY = "https://github.com/yashau/cachedaddy";
 

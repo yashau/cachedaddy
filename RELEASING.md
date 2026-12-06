@@ -44,6 +44,10 @@ The workflow refuses a tag before building anything unless all of these hold:
      says `cachedaddy <version>`; arm64 under QEMU), then pushes it, tagged `2026.12.0`,
      `2026.12`, `latest` and `sha-<commit>`, with its attestations;
    - `package` writes `SHA256SUMS` and an SPDX SBOM (`cachedaddy-<version>.spdx.json`);
+   - `docs` builds the documentation site from the tag, with the version in its header, and
+     deploys it to <https://docs.cachedaddy.dev> once the binaries, the image and the files are
+     built (`docs-deploy.yml`; [Documentation site](#documentation-site)). It does not wait for
+     the release to be published;
    - `publish` attests the archives (SLSA build provenance and the SBOM) and creates a **draft**
      release `cachedaddy <version>` holding the archives, `SHA256SUMS` and the SBOM. Its notes
      start with install and verify instructions, followed by GitHub's list of the pull requests
@@ -64,8 +68,67 @@ gh workflow run release.yml --ref <branch> -f dry_run=true [-f version=2026.12.0
 
 A dispatch is always a dry run. It checks the version as a new tag (the next one if you give
 none), runs the gate, builds and checks the binaries and both platforms' images, and packages the
-files. The files are kept as the run's `release-files` artifact. Nothing is pushed, attested or
-released.
+files. The files are kept as the run's `release-files` artifact. It also builds the docs site and
+checks its deploy with `wrangler deploy --dry-run`. Nothing is pushed, attested, released or
+deployed.
+
+The docs site alone, quicker, once `docs-deploy.yml` is on `main` (GitHub dispatches only a
+workflow the default branch has):
+
+```sh
+gh workflow run docs-deploy.yml --ref <branch> [-f version=2026.12.0]
+```
+
+It builds the site and runs `wrangler deploy --dry-run`, with no credentials, and keeps the build
+as the run's `docs-site` artifact. `mise run docs:deploy:check` does the same locally.
+
+## Documentation site
+
+The site in `docs/` is served at <https://docs.cachedaddy.dev> by Cloudflare: a Worker with
+static assets and no code of its own, serving the build in `docs/dist`, with the site's own 404
+page, at the Workers custom domain `docs.cachedaddy.dev` (`docs/wrangler.jsonc`). Cloudflare
+creates the hostname's DNS record and certificate. A release tag deploys it, from release.yml's
+`docs` job (`docs-deploy.yml`, `mise run docs:deploy`, by the `wrangler` that
+`docs/package.json` pins); nothing else does. A failed deploy is re-run from that run's page, or
+fixed on `main` and shipped with the next release.
+
+**Once, in the repository's settings:** an environment named `docs`, under *Deployment
+branches and tags* limited to *Selected branches and tags* with the one rule: tags matching `v*`.
+It holds:
+
+| Name | Kind | Value |
+| --- | --- | --- |
+| `CLOUDFLARE_API_TOKEN` | environment secret | the API token below |
+| `CLOUDFLARE_ACCOUNT_ID` | environment variable | the ID of the Cloudflare account that holds the `cachedaddy.dev` zone |
+
+Nothing else holds them: not the repository's secrets, and no other workflow or environment.
+Wrangler reads both from the environment
+([Wrangler authorization](https://developers.cloudflare.com/workers/authorization/),
+[GitHub Actions](https://developers.cloudflare.com/workers/ci-cd/external-cicd/github-actions/)).
+
+**The API token:** an account-owned token (*Manage Account*, *Account API Tokens*), or a user
+token, limited to the one account and the one zone, with only:
+
+| Scope | Permission | Level | Resource |
+| --- | --- | --- | --- |
+| Account | Workers Scripts | Edit | the account that holds `cachedaddy.dev` |
+| Zone | Workers Routes | Edit | the zone `cachedaddy.dev` |
+
+*Workers Scripts Edit* (the API's *Workers Scripts Write*) uploads the Worker, its static assets
+([Upload a Worker](https://developers.cloudflare.com/api/resources/workers/subresources/scripts/methods/update/),
+[assets upload session](https://developers.cloudflare.com/api/resources/workers/subresources/scripts/subresources/assets/subresources/upload/methods/create/))
+and attaches its custom domain
+([Attach to domain](https://developers.cloudflare.com/api/resources/workers/subresources/domains/methods/update/)).
+*Workers Routes Edit* on the zone is what adding or changing a custom domain or route in
+`wrangler deploy` needs
+([Workers permissions, Routes and Custom Domains](https://developers.cloudflare.com/workers/authorization/workers/#routes-and-custom-domains)).
+The names are those of the [API token permissions](https://developers.cloudflare.com/fundamentals/api/reference/permissions/).
+Give it no other account, zone or permission, and an expiry date to renew it by.
+
+**On Cloudflare:** `cachedaddy.dev` is an active zone in that account (its DNS on Cloudflare), and
+`docs.cachedaddy.dev` has no DNS record of its own: a custom domain cannot be made over an
+existing CNAME ([Custom Domains](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/)).
+The first deploy creates the Worker `cachedaddy-docs`, its DNS record and its certificate.
 
 ## Verifying a release
 
