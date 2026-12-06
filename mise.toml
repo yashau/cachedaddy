@@ -25,6 +25,9 @@ rust = [
 "aqua:rhysd/actionlint" = "1.7.12"
 "aqua:zizmorcore/zizmor" = "1.32.0"
 "aqua:suzuki-shunsuke/pinact" = "5.0.2"
+# The GitHub CLI, for the tasks that dispatch workflows (release:dry-run, docs:publish,
+# docs:publish:check). Its auth is GH_TOKEN or GITHUB_TOKEN, or gh's own login.
+"aqua:cli/cli" = "2.105.0"
 # actionlint runs shellcheck over every `run:` step when it finds one on PATH. Pinned here so
 # that is this version everywhere, not whatever the runner image or the machine happens to have.
 "aqua:koalaman/shellcheck" = "0.11.0"
@@ -170,21 +173,48 @@ dir = "docs"
 run = ["mise exec node pnpm -- pnpm exec nimbus-docs lint", "mise exec node pnpm -- pnpm exec vp check"]
 
 # The site on Cloudflare (docs/wrangler.jsonc: a Worker serving docs/dist at its custom domain), by
-# the wrangler docs/package.json pins. docs-deploy.yml runs both; a release tag alone deploys
-# (RELEASING.md, *Documentation site*). WRANGLER_SEND_METRICS=false: no usage reports.
+# the wrangler docs/package.json pins. docs-deploy.yml runs the check; release.yml's docs-deploy
+# job, for a tag alone, deploys (RELEASING.md, *Documentation site*). WRANGLER_SEND_METRICS=false:
+# no usage reports.
 [tasks."docs:deploy:check"]
-description = "Build the docs site and check its Cloudflare deploy without deploying (wrangler deploy --dry-run; no credentials)"
+description = "Build the docs site and check its Cloudflare deploy without deploying, on this machine (wrangler deploy --dry-run; no credentials). docs:publish:check does it on GitHub"
 depends = ["docs:build"]
 dir = "docs"
 env = { WRANGLER_SEND_METRICS = "false" }
 run = "mise exec node pnpm -- pnpm exec wrangler deploy --dry-run"
 
 [tasks."docs:deploy"]
-description = "Deploy docs/dist, as built, to Cloudflare (needs CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID; release.yml's docs job)"
+description = "Deploy docs/dist, as built, to Cloudflare from this machine (needs CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID; what the workflows' deploy jobs run). To publish the site, use docs:publish"
 depends = ["docs:install"]
 dir = "docs"
 env = { WRANGLER_SEND_METRICS = "false" }
 run = "mise exec node pnpm -- pnpm exec wrangler deploy"
+
+# The workflows, started by hand (scripts/workflow-dispatch.sh; RELEASING.md): these run nothing
+# locally but gh, which starts the run on GitHub and prints its URL. Arguments reach the script
+# as usage's environment variables, never as text in the command.
+[tasks."docs:publish"]
+description = "Deploy a release's docs site from GitHub, with no new release: docs-deploy.yml on main with the tag (default: the latest published release); prints the run's URL, --watch follows it. gh's auth: GH_TOKEN, GITHUB_TOKEN or gh's login"
+usage = '''
+flag "--watch" help="Follow the run until it ends; fail if it fails"
+arg "[tag]" help="The release tag whose site to deploy (vYYYY.M.N); default: the latest published release"
+'''
+run = '''
+set -eu
+if [ "${usage_watch:-false}" = true ]; then
+  scripts/workflow-dispatch.sh docs-publish --watch ${usage_tag:+"$usage_tag"}
+else
+  scripts/workflow-dispatch.sh docs-publish ${usage_tag:+"$usage_tag"}
+fi
+'''
+
+[tasks."docs:publish:check"]
+description = "A dry run of the docs deploy on GitHub: docs-deploy.yml on a branch (default: the current one), building its site, or a tag's, and checking the deploy; deploys nothing (docs:deploy:check does it locally). gh's auth: GH_TOKEN, GITHUB_TOKEN or gh's login"
+usage = '''
+arg "[ref]" help="The pushed branch to run on (default: the current branch)"
+arg "[tag]" help="A release tag (vYYYY.M.N) whose site to build instead of the branch's"
+'''
+run = 'scripts/workflow-dispatch.sh docs-publish-check "${usage_ref:-}" ${usage_tag:+"$usage_tag"}'
 
 [tasks."miri:setup"]
 description = "Build the standard library Miri runs against (once; test:miri would do it on first use)"
@@ -506,20 +536,20 @@ echo "test:acme took $(( $(date +%s) - started ))s"
 """
 
 [tasks."lint:actions"]
-description = "actionlint over .github/workflows"
+description = "actionlint over .github/workflows (and the local actions they use)"
 run = "actionlint"
 
 [tasks."lint:zizmor"]
-description = "zizmor static analysis of the workflows and the Dependabot configuration"
+description = "zizmor static analysis of the workflows, the local actions and the Dependabot configuration"
 # Online when a GitHub token is in the environment (the impostor-commit and known-vulnerable
 # action audits need the API), offline otherwise, stated rather than defaulted: with no token
 # zizmor is offline anyway and warns about it on every run. CI sets the token on one step only,
 # so the gate's own run of this task, with no token, stays offline.
 run = """
 if [ -n "${GH_TOKEN:-}${GITHUB_TOKEN:-}${ZIZMOR_GITHUB_TOKEN:-}" ]; then
-  zizmor .github/workflows .github/dependabot.yml
+  zizmor .github/workflows .github/actions .github/dependabot.yml
 else
-  zizmor --offline .github/workflows .github/dependabot.yml
+  zizmor --offline .github/workflows .github/actions .github/dependabot.yml
 fi
 """
 
@@ -748,6 +778,14 @@ echo
 echo "  git tag -s $tag -m 'cachedaddy ${tag#v}' origin/main"
 echo "  git push origin $tag"
 """
+
+[tasks."release:dry-run"]
+description = "The release workflow as a dry run on GitHub: release.yml on a pushed branch (default: the current one) with dry_run=true, which builds and checks everything and publishes nothing; prints the run's URL. gh's auth: GH_TOKEN, GITHUB_TOKEN or gh's login"
+usage = '''
+flag "--version <version>" help="The version to check and stamp, without the v (2026.12.0); default: the next"
+arg "[ref]" help="The pushed branch to run on (default: the current branch)"
+'''
+run = 'scripts/workflow-dispatch.sh release-dry-run ${usage_version:+--version "$usage_version"} ${usage_ref:+"$usage_ref"}'
 
 # The gate is composed of the groups CI runs as parallel jobs (.github/workflows/ci.yml), so a
 # job runs exactly the tasks `mise run ci` runs locally and nothing is written out twice. A task

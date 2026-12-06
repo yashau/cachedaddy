@@ -3,16 +3,29 @@ name: Docs deploy
 # The documentation site (docs/, Nimbus on Astro) on Cloudflare at https://docs.cachedaddy.dev: a
 # Worker serving the static build (docs/wrangler.jsonc). RELEASING.md, *Documentation site*.
 #
-#   build    builds the site from this commit, with the release's version in its header, checks
-#            the deploy with `wrangler deploy --dry-run` (no credentials), and keeps the build
-#            as the run's `docs-site` artifact
-#   deploy   only when the caller says so: `wrangler deploy` of that very build, in the `docs`
-#            environment, which holds the Cloudflare credentials and admits only tags `v*`
+#   resolve  which commit's site to build: the tag's when a dispatch names one (checked: the
+#            CalVer form, and that the tag exists), else this commit's; and whether to deploy
+#   build    builds that site, with the release's version in its header, checks the deploy with
+#            `wrangler deploy --dry-run` (no credentials), and keeps the build as the run's
+#            `docs-site` artifact
+#   deploy   only for a dispatch on main that names a tag: `wrangler deploy` of that build, in
+#            the `docs` environment
 #
-# release.yml calls it from a release tag, once the tag is checked, the gate has passed and the
-# release's files are built, and deploys only for a tag. By hand, `gh workflow run
-# docs-deploy.yml --ref <branch> [-f version=2026.12.0]` runs `build` alone: a dry run on any
-# branch, which deploys nothing and reads no secret.
+# Two ways in:
+#
+# - release.yml calls it from a release tag, for `resolve` and `build` only (it passes no tag);
+#   release.yml's own `docs-deploy` job deploys the build. A called workflow gets no secret its
+#   caller does not pass, even in a job that sets `environment` (GitHub's *Reuse workflows*,
+#   *Using inputs and secrets in a reusable workflow*), so each deploying job is a job of the
+#   workflow the event started, and neither passes the token anywhere.
+# - By hand (`mise run docs:publish [tag]` on main, `mise run docs:publish:check [ref]` anywhere):
+#   with `tag` set and run on main, the tag's site is built and deployed, with no new release;
+#   on any other branch, or with no tag, it is a dry run that deploys nothing and reads no
+#   secret. The workflow, its actions and mise.toml are always the dispatched ref's; only the
+#   site's sources are the tag's (.github/actions/docs-setup).
+#
+# The build and deploy steps are in .github/actions/docs-setup and docs-deploy, shared with
+# release.yml.
 on:
   workflow_call:
     inputs:
@@ -20,14 +33,10 @@ on:
         description: The release's version, without the v (2026.12.0)
         type: string
         required: true
-      deploy:
-        description: Deploy the site (a release tag only)
-        type: boolean
-        required: true
   workflow_dispatch:
     inputs:
-      version:
-        description: The version to show in the site's header, without the v; empty for none
+      tag:
+        description: A release tag (vYYYY.M.N) whose site to build, and deploy if run on main; empty for a dry run of this ref's site
         type: string
         default: ""
 
@@ -40,8 +49,55 @@ env:
   MISE_TASK_RUN_AUTO_INSTALL: "false"
 
 jobs:
+  # The tag is the dispatcher's text: it reaches the shell only as an environment variable, and
+  # nothing downstream sees it but the commit SHA and the version this job derives after checking
+  # it against the CalVer form (RELEASING.md) and the repository's tags.
+  resolve:
+    name: resolve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      ref: ${{ steps.resolve.outputs.ref }}
+      version: ${{ steps.resolve.outputs.version }}
+      deploy: ${{ steps.resolve.outputs.deploy }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Every tag, to find the one named.
+          fetch-depth: 0
+      - id: resolve
+        env:
+          TAG: ${{ inputs.tag }}
+          CALL_VERSION: ${{ inputs.version }}
+          RUN_REF: ${{ github.ref }}
+          RUN_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          die() { echo "resolve: $*" >&2; exit 1; }
+          if [ -z "$TAG" ]; then
+            ref=$RUN_SHA version=$CALL_VERSION deploy=false
+            echo "No tag: this commit's site, a dry run."
+          else
+            [[ "$TAG" =~ ^v20[0-9]{2}\.(1[0-2]|[1-9])\.(0|[1-9][0-9]{0,3})$ ]] ||
+              die "not a release tag (vYYYY.M.N, no leading zeros): $TAG"
+            ref=$(git rev-parse --verify --quiet "refs/tags/$TAG^{commit}") ||
+              die "no such tag: $TAG"
+            version=${TAG#v}
+            if [ "$RUN_REF" = refs/heads/main ]; then deploy=true; else deploy=false; fi
+            echo "Tag $TAG: commit $ref, version $version, deploy $deploy (run on $RUN_REF)."
+          fi
+          {
+            echo "ref=$ref"
+            echo "version=$version"
+            echo "deploy=$deploy"
+          } >> "$GITHUB_OUTPUT"
+
   build:
     name: build
+    needs: resolve
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -50,18 +106,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # No tool cache: a release reads no cache another workflow could have written.
-      - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
+          # The commit whose site is built may be any tag's (docs-setup).
+          fetch-depth: 0
+      # `./`, not `$/` (zizmor self-repository): actionlint 1.7.12 rejects `$/`, as in release.yml.
+      - uses: ./.github/actions/docs-setup # zizmor: ignore[self-repository]
         with:
-          version: ${{ env.PINNED_MISE_VERSION }}
-          install_args: node pnpm
-          cache: false
-      - run: echo "MISE_LOG_LEVEL=info" >> "$GITHUB_ENV"
+          ref: ${{ needs.resolve.outputs.ref }}
+          mise-version: ${{ env.PINNED_MISE_VERSION }}
       # docs:build (a warning fails it), then `wrangler deploy --dry-run`, which reads the
       # configuration and the assets and stops before any request to Cloudflare.
       - name: Build and check the deploy
         env:
-          PUBLIC_CACHEDADDY_VERSION: ${{ inputs.version }}
+          PUBLIC_CACHEDADDY_VERSION: ${{ needs.resolve.outputs.version }}
         run: mise run docs:deploy:check
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -70,18 +126,19 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # The credentials are the `docs` environment's (RELEASING.md lists them), which only a tag
-  # matching `v*` may use, so neither a branch nor a pull request can reach them.
+  # The credentials are the `docs` environment's (RELEASING.md lists them), which admits only
+  # tags `v*` and the branch main. This job runs only when this workflow is the one dispatched
+  # (release.yml passes no tag), so the environment's secret reaches it directly.
   deploy:
     name: deploy
-    needs: build
-    if: inputs.deploy
+    needs: [resolve, build]
+    if: needs.resolve.outputs.deploy == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment:
       name: docs
       url: https://docs.cachedaddy.dev
-    # One deploy at a time, never cancelled half done.
+    # One deploy at a time, never cancelled half done; shared with release.yml's docs-deploy.
     concurrency:
       group: docs-deploy
       cancel-in-progress: false
@@ -91,18 +148,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
+          fetch-depth: 0
+      - uses: ./.github/actions/docs-deploy # zizmor: ignore[self-repository]
         with:
-          version: ${{ env.PINNED_MISE_VERSION }}
-          install_args: node pnpm
-          cache: false
-      - run: echo "MISE_LOG_LEVEL=info" >> "$GITHUB_ENV"
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: docs-site
-          path: docs/dist
-      - name: Deploy
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
-        run: mise run docs:deploy
+          ref: ${{ needs.resolve.outputs.ref }}
+          mise-version: ${{ env.PINNED_MISE_VERSION }}
+          cloudflare-api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          cloudflare-account-id: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}

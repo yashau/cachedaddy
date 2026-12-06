@@ -44,10 +44,11 @@ The workflow refuses a tag before building anything unless all of these hold:
      says `cachedaddy <version>`; arm64 under QEMU), then pushes it, tagged `2026.12.0`,
      `2026.12`, `latest` and `sha-<commit>`, with its attestations;
    - `package` writes `SHA256SUMS` and an SPDX SBOM (`cachedaddy-<version>.spdx.json`);
-   - `docs` builds the documentation site from the tag, with the version in its header, and
-     deploys it to <https://docs.cachedaddy.dev> once the binaries, the image and the files are
-     built (`docs-deploy.yml`; [Documentation site](#documentation-site)). It does not wait for
-     the release to be published;
+   - `docs` builds the documentation site from the tag, with the version in its header, once
+     the binaries, the image and the files are built (`docs-deploy.yml`, called), and
+     `docs-deploy` deploys that build to <https://docs.cachedaddy.dev>
+     ([Documentation site](#documentation-site)). It does not wait for the release to be
+     published;
    - `publish` attests the archives (SLSA build provenance and the SBOM) and creates a **draft**
      release `cachedaddy <version>` holding the archives, `SHA256SUMS` and the SBOM. Its notes
      start with install and verify instructions, followed by GitHub's list of the pull requests
@@ -60,41 +61,64 @@ the month of its tag, because the month check runs again on a re-run.
 
 ## Dry run
 
-To try the pipeline without a tag, from any branch:
+To try the pipeline without a tag, from any pushed branch:
 
 ```sh
-gh workflow run release.yml --ref <branch> -f dry_run=true [-f version=2026.12.0]
+mise run release:dry-run [--version 2026.12.0] [<branch>]   # default: the current branch
 ```
 
-A dispatch is always a dry run. It checks the version as a new tag (the next one if you give
-none), runs the gate, builds and checks the binaries and both platforms' images, and packages the
-files. The files are kept as the run's `release-files` artifact. It also builds the docs site and
-checks its deploy with `wrangler deploy --dry-run`. Nothing is pushed, attested, released or
-deployed.
+It starts `release.yml` on the branch with `dry_run=true` and prints the run's URL. A dispatch is
+always a dry run. It checks the version as a new tag (the next one if you give none), runs the
+gate, builds and checks the binaries and both platforms' images, and packages the files. The
+files are kept as the run's `release-files` artifact. It also builds the docs site and checks its
+deploy with `wrangler deploy --dry-run`. Nothing is pushed, attested, released or deployed.
 
-The docs site alone, quicker, once `docs-deploy.yml` is on `main` (GitHub dispatches only a
-workflow the default branch has):
+The docs site alone, quicker:
 
 ```sh
-gh workflow run docs-deploy.yml --ref <branch> [-f version=2026.12.0]
+mise run docs:publish:check [<branch>] [<tag>]   # default: the current branch's own site
 ```
 
-It builds the site and runs `wrangler deploy --dry-run`, with no credentials, and keeps the build
-as the run's `docs-site` artifact. `mise run docs:deploy:check` does the same locally.
+It starts `docs-deploy.yml` on the branch, which builds the branch's site, or the tag's, runs
+`wrangler deploy --dry-run` with no credentials, and keeps the build as the run's `docs-site`
+artifact. It deploys nothing and reads no secret. `mise run docs:deploy:check` does the same
+locally.
+
+The tasks run `gh` (pinned in `mise.toml`), which authenticates with `GH_TOKEN` or
+`GITHUB_TOKEN`, or with its own login. GitHub dispatches a workflow only once the default branch
+has it.
 
 ## Documentation site
 
 The site in `docs/` is served at <https://docs.cachedaddy.dev> by Cloudflare: a Worker with
 static assets and no code of its own, serving the build in `docs/dist`, with the site's own 404
 page, at the Workers custom domain `docs.cachedaddy.dev` (`docs/wrangler.jsonc`). Cloudflare
-creates the hostname's DNS record and certificate. A release tag deploys it, from release.yml's
-`docs` job (`docs-deploy.yml`, `mise run docs:deploy`, by the `wrangler` that
-`docs/package.json` pins); nothing else does. A failed deploy is re-run from that run's page, or
-fixed on `main` and shipped with the next release.
+creates the hostname's DNS record and certificate. It is deployed in two ways, and only these:
+
+- **A release tag**, automatically: release.yml's `docs` job builds the tag's site
+  (`docs-deploy.yml`, called) and its `docs-deploy` job deploys that build.
+- **By hand, with no new release**: a released tag's site deployed again, after a failed deploy,
+  a change on Cloudflare or a fix to the workflow:
+
+  ```sh
+  mise run docs:publish [--watch] [<tag>]   # default: the latest published release
+  ```
+
+  It starts `docs-deploy.yml` on `main` with `tag=<tag>` and prints the run's URL (`--watch`
+  follows it). The run checks the tag (the CalVer form, and that it exists), takes that tag's
+  `docs/` (and the admin API's OpenAPI golden file, which the site reads) over `main`'s checkout,
+  builds the site with the tag's version in its header, and deploys it. The workflow, its
+  actions and the mise tasks are `main`'s; only the site's sources are the tag's. The site always
+  describes a release, so a change to the pages themselves reaches it with the next tag.
+
+Both run `mise run docs:deploy` (the `wrangler` that `docs/package.json` pins) in the same steps,
+`.github/actions/docs-setup` and `.github/actions/docs-deploy`. `docs-deploy.yml` deploys only
+when it is dispatched on `main` with a tag; on any other branch, or with no tag, it is the dry
+run above. A failed deploy is re-run from that run's page.
 
 **Once, in the repository's settings:** an environment named `docs`, under *Deployment
-branches and tags* limited to *Selected branches and tags* with the one rule: tags matching `v*`.
-It holds:
+branches and tags* limited to *Selected branches and tags* with two rules: tags matching `v*`
+(a release tag's run) and the branch `main` (`docs:publish`). It holds:
 
 | Name | Kind | Value |
 | --- | --- | --- |
@@ -102,6 +126,17 @@ It holds:
 | `CLOUDFLARE_ACCOUNT_ID` | environment variable | the ID of the Cloudflare account that holds the `cachedaddy.dev` zone |
 
 Nothing else holds them: not the repository's secrets, and no other workflow or environment.
+Two jobs name the environment, release.yml's `docs-deploy` and docs-deploy.yml's `deploy`, and
+each runs only in the workflow the event started (a tag's release run, or a dispatch of
+docs-deploy.yml on `main` with a tag). A reusable workflow receives no secret its caller does not
+pass, even in a job that sets `environment`, and an environment secret it is not passed resolves
+to an empty string without an error
+([Reuse workflows, *Using inputs and secrets in a reusable
+workflow*](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows#using-inputs-and-secrets-in-a-reusable-workflow)),
+so when release.yml calls docs-deploy.yml, that workflow only builds. A job of the triggered
+workflow that names the environment reads its secrets directly, so nothing passes the token from
+one workflow to another. Each job hands it to `.github/actions/docs-deploy`, where only the
+*Deploy* step's environment holds it; the build, which any branch can run, never sees it.
 Wrangler reads both from the environment
 ([Wrangler authorization](https://developers.cloudflare.com/workers/authorization/),
 [GitHub Actions](https://developers.cloudflare.com/workers/ci-cd/external-cicd/github-actions/)).

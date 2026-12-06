@@ -9,9 +9,10 @@ name: Release
 #             the version stamped from the tag, each checked by `cargo audit bin`
 #   image     the container image (image.yml, called): 2026.12.0, 2026.12 and latest
 #   package   SHA256SUMS and an SBOM beside the archives
-#   docs      the documentation site built from the tag (docs-deploy.yml, called) and deployed
-#             to https://docs.cachedaddy.dev, once the release's files are built; it does not
-#             wait for the release to be published
+#   docs      the documentation site built from the tag (docs-deploy.yml, called), once the
+#             release's files are built, kept as the run's `docs-site` artifact
+#   docs-deploy  only for a tag: that build deployed to https://docs.cachedaddy.dev, in the
+#                `docs` environment; it does not wait for the release to be published
 #   publish   build-provenance and SBOM attestations, and a DRAFT GitHub Release with the files
 #             and notes generated from the merged pull requests. A human publishes the draft.
 #
@@ -20,7 +21,8 @@ name: Release
 # it were a new tag, the gate runs, the binaries and both images are built and checked, the files
 # are packaged and kept as the run's `release-files` artifact, the docs site is built and its
 # deploy checked (`wrangler deploy --dry-run`), and nothing is published: no tag, no image, no
-# attestation, no release, no docs. A dispatch is always a dry run; only a tag publishes.
+# attestation, no release, no docs (`docs-deploy` is skipped). A dispatch is always a dry run;
+# only a tag publishes.
 on:
   push:
     tags: ["v*"]
@@ -252,11 +254,10 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # The documentation site of this commit, with the version in its header. Deployed only for a
-  # tag, and only once the release's binaries, image and files are built, so the site never
-  # describes a release whose build failed; it does not wait for the draft to be published.
-  # The Cloudflare credentials are the `docs` environment's, used inside docs-deploy.yml, which
-  # admits only tags `v*`; nothing is passed from here.
+  # The documentation site of this commit, with the version in its header, built and its deploy
+  # checked (`wrangler deploy --dry-run`) once the release's binaries, image and files are built,
+  # so the site never describes a release whose build failed. No secret is passed: the build needs
+  # none.
   docs:
     name: docs
     needs: [version, gate, image, package]
@@ -267,7 +268,41 @@ jobs:
     uses: ./.github/workflows/docs-deploy.yml # zizmor: ignore[self-repository]
     with:
       version: ${{ needs.version.outputs.version }}
-      deploy: ${{ needs.version.outputs.dry_run == 'false' }}
+
+  # Only for a tag: `wrangler deploy` of the very build the `docs` job made (its `docs-site`
+  # artifact); it does not wait for the draft to be published. A job of this workflow, not of
+  # docs-deploy.yml, because a reusable workflow gets no secret its caller does not pass, even in
+  # a job that sets `environment` (GitHub's *Reuse workflows*, *Using inputs and secrets in a
+  # reusable workflow*). Here the `docs` environment's own secret reaches this job, which hands
+  # it to the Deploy step alone (.github/actions/docs-deploy), and the environment admits only
+  # tags `v*` and main, so neither a dry run, another branch nor a pull request can read it.
+  # RELEASING.md, *Documentation site*, lists the credentials and the manual deploy.
+  docs-deploy:
+    name: docs-deploy
+    needs: [version, docs]
+    if: needs.version.outputs.dry_run == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment:
+      name: docs
+      url: https://docs.cachedaddy.dev
+    # One deploy at a time, never cancelled half done; shared with docs-deploy.yml's deploy.
+    concurrency:
+      group: docs-deploy
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The steps shared with docs-deploy.yml's own deploy; the site is this commit's.
+      - uses: ./.github/actions/docs-deploy # zizmor: ignore[self-repository]
+        with:
+          ref: ${{ github.sha }}
+          mise-version: ${{ env.PINNED_MISE_VERSION }}
+          cloudflare-api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          cloudflare-account-id: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
 
   # Only for a tag: attestations of the archives (SLSA build provenance, and the SBOM), then a
   # DRAFT release with every file. The notes start with how to install and verify, then GitHub's

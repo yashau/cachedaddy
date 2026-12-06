@@ -79,10 +79,13 @@ starts `release.yml`: it checks the tag (`scripts/release-version.sh`: the form,
 next number; `mise run test:release` tests it, in `ci:lint`), runs the gate (ci.yml, called),
 builds the x86_64 and aarch64 binaries and the image with the version stamped from the tag
 (never committed; other builds say `0.0.0-dev`), deploys the docs site built from the tag to
-https://docs.cachedaddy.dev (`docs-deploy.yml`, called; Cloudflare, `docs/wrangler.jsonc`, with
-credentials only in the `docs` environment, which admits tags alone), and drafts a GitHub Release
-with checksums, an SBOM and attestations for a person to publish. Try it with `gh workflow run release.yml --ref
-<branch> -f dry_run=true`, which publishes nothing.
+https://docs.cachedaddy.dev (built by `docs-deploy.yml`, called; deployed by release.yml's own
+`docs-deploy` job; Cloudflare, `docs/wrangler.jsonc`, with credentials only in the `docs`
+environment, which admits tags `v*` and `main`), and drafts a GitHub Release with checksums, an
+SBOM and attestations for a person to publish. Try it with `mise run release:dry-run [<branch>]`,
+which publishes nothing. A release's docs site is deployed again without a new release by
+`mise run docs:publish [<tag>]` (`docs-deploy.yml` on `main`; the latest release by default), and
+checked without deploying by `mise run docs:publish:check [<branch>] [<tag>]`.
 **File size** (`lint:loc`, `scripts/loc-gate.sh`): no `.rs` file may exceed 1000 lines, counted raw
 (`wc -l`: blank and comment lines count, since a reader scrolls through them and they cannot be used
 to game the count). Other files (docs, golden files, lockfiles) are exempt. There are no exceptions
