@@ -228,3 +228,6 @@ backend checks only what needs its store (an entry, a blob, a state document or 
 twice). Both list blobs by digest, entries by (cache, key), state by key and stats rows by
 (start, cache, kind, name), by bytes, so one store dumps to the same bytes from either backend:
 tested redb to PostgreSQL and back, byte for byte, through the commands too.
+
+How to use the dump for backups, a move to PostgreSQL and S3, a redb upgrade or a new host:
+[Back up, restore and migrate](/guides/backup-and-migration).
