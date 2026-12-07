@@ -120,7 +120,11 @@ the router answers itself `no_route`, `not_allowed` (a path no rule of the cache
 `forbidden`, `unauthorized`, `limited` (refused credentials, 429), `rejected` (method, `Host`, request body), `unavailable` or `error`;
 `client_gone` when the client left before the response head, a line with no `status`; and
 `unknown` from a handler that does not say),
-`upstream_ms` (to the upstream response head, absent when upstream was not asked), for a cached
+`upstream_ms` (to the upstream response head, absent when upstream was not asked),
+`upstream_status` (what upstream answered, absent when it was not asked or never answered),
+`error` (on every 5xx the cache answers, why: an upstream that failed, timed out or answered
+5xx, a body the protocol could not rewrite, a failed verification, the memory cap; so a 5xx is
+traced to its cause from its line alone), for a cached
 answer `key` (the entry's key: two requests for one path can be two entries, such as an npm
 packument's two forms or a rewritten document's aliases), `fetched_at_ms` (when the entry served
 was fetched, in milliseconds since the epoch; absent for one streamed from its own fetch) and

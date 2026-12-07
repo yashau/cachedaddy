@@ -142,6 +142,8 @@ Each request writes one access line, target `cachedaddy::access`, when its respo
 | `cache` | The cache's name; empty for an unrouted request. |
 | `result` | What happened; see below. |
 | `upstream_ms` | Time to the upstream response head; absent when upstream was not asked. |
+| `upstream_status` | The status upstream (or the replica fetching for this one) answered; absent when upstream was not asked or never answered. |
+| `error` | Why the cache answered a 5xx: the message it answered with (such as `bad gateway: upstream answered 503 service unavailable`), or the cause of an internal error the client is not told; absent on any other answer. |
 | `key` | The entry's key, for a cached answer. |
 | `fetched_at_ms` | When the entry served was fetched, in milliseconds since the epoch; absent for one streamed from its own fetch. |
 | `stale_fetched_at_ms` | When the stale entry a fetch revalidated was fetched; absent for a first fetch. |

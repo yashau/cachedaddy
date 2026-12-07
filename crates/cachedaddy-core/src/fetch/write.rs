@@ -282,8 +282,14 @@ impl Inner {
         let answer = route.protocol.write_answer(&request, &call, outcome)?;
         let status = StatusCode::from_u16(answer.status)
             .map_err(|_| Error::Invalid(format!("status {} is not one", answer.status)))?;
+        // A 5xx's cause, for its access line: the protocol's own words, at most a line's worth.
+        let error = status.is_server_error().then(|| {
+            let text = String::from_utf8_lossy(&answer.document.body);
+            text.chars().take(200).collect::<String>().into()
+        });
         let mut response = Response::new(Body::full(answer.document.body));
         *response.status_mut() = status;
+        response.body_mut().note_mut().error = error;
         for (name, value) in answer.document.headers.iter() {
             if let (Ok(name), Ok(value)) = (
                 http::HeaderName::from_bytes(name.as_bytes()),

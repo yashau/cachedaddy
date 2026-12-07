@@ -201,3 +201,60 @@ async fn the_access_line_names_the_cache_result_and_the_upstream_time() {
     );
     h.stop().await;
 }
+
+#[tokio::test]
+async fn the_access_line_names_upstreams_status_and_the_cause_of_every_5xx() {
+    let (captured, _logging) = crate::tests::access::capture();
+    let h = Harness::new().await;
+    // The path, the status served, upstream's status, and the start of the cause logged.
+    let cases: [(&str, u16, Option<u64>, Option<&str>); 6] = [
+        ("/i/hello", 200, Some(200), None),
+        // Upstream rejected the request: passed on, and nothing failed.
+        ("/i/rejected/400", 400, Some(400), None),
+        // A redirect the cache does not follow.
+        (
+            "/i/moved/300",
+            502,
+            Some(300),
+            Some("bad gateway: upstream answered 300 multiple choices"),
+        ),
+        // Upstream refused the cache's credentials.
+        (
+            "/i/denied/403/i",
+            502,
+            Some(403),
+            Some("bad gateway: upstream answered 403 Forbidden"),
+        ),
+        // Upstream's own 5xx, passed through.
+        (
+            "/p/rejected-bare/503",
+            503,
+            Some(503),
+            Some("upstream answered 503 Service Unavailable"),
+        ),
+        // Upstream never answered.
+        ("/z/nobody", 502, None, Some("bad gateway: ")),
+    ];
+    for (path, status, _, _) in &cases {
+        assert_eq!(h.get(path).await.status, *status, "{path}");
+    }
+    let fields = access_fields(&captured, cases.len()).await;
+    assert_eq!(fields.len(), cases.len(), "{fields:#?}");
+    for ((path, _, upstream, error), line) in cases.iter().zip(&fields) {
+        assert_eq!(line["path"], *path, "{fields:#?}");
+        assert_eq!(
+            line.get("upstream_status")
+                .and_then(serde_json::Value::as_u64),
+            *upstream,
+            "{path}: {line:#}"
+        );
+        match error {
+            Some(error) => {
+                let logged = line["error"].as_str().unwrap_or_default();
+                assert!(logged.starts_with(error), "{path}: {line:#}");
+            }
+            None => assert_eq!(line.get("error"), None, "{path}: {line:#}"),
+        }
+    }
+    h.stop().await;
+}

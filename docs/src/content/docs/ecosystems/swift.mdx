@@ -97,7 +97,11 @@ archive's `Digest` and a signed archive's `X-Swift-Package-Signature-Format` and
 mirrors) is served as the registry wrote it; SwiftPM does not read it. Errors the cache answers
 itself are problem details (RFC 7807, `application/problem+json`) with `Content-Version: 1`, as
 the specification has a registry answer them; a 404 the registry answered is served as it came,
-and SwiftPM reads it by its status.
+and SwiftPM reads it by its status. So is any other 4xx the registry answers (the core passes it
+on, unremembered; see [*Other upstream answers*](/concepts/fetcher/upstreams)): a client that
+probes a registry's layouts (`/api/registry/<name>`, `/swift/<scope>/<name>`) asks for paths that
+read as a release with a version the registry rejects, and gets the registry's own 400 and
+problem details, not a 502.
 
 **Not done.** Publishing: the cache is read-only. A minimum release age: a release's
 `publishedAt` is optional and in its metadata only, one document per version, and the public

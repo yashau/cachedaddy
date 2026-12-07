@@ -30,6 +30,16 @@ use crate::hashing::HashedKey;
 use crate::leases::Holding;
 use crate::metrics::Count;
 
+/// The status for an upstream that did not answer: 504 when it gave no response in time, else
+/// 502.
+fn unreachable_status(message: &str) -> StatusCode {
+    if message.contains("no response within") {
+        StatusCode::GATEWAY_TIMEOUT
+    } else {
+        StatusCode::BAD_GATEWAY
+    }
+}
+
 /// Takes a fetch out of the in-flight map when its task ends, however it ends, and says so.
 struct Leave {
     inner: Arc<Inner>,
@@ -417,24 +427,20 @@ impl Inner {
             {
                 self.refused(flight, job, answer.status);
             }
-            Ok(answer) if answer.status.is_server_error() => {
+            // Any other client error: upstream's answer about the request, passed on.
+            Ok(answer)
+                if answer.status.is_client_error()
+                    && answer.status != StatusCode::TOO_MANY_REQUESTS =>
+            {
+                self.rejected(flight, job, answer).await;
+            }
+            // A 5xx, a 429 that held nothing, a redirect not followed, a 304 to no validators.
+            Ok(answer) => {
                 let failure = format!("upstream answered {}", answer.status);
                 self.failed(flight, job, &failure, StatusCode::BAD_GATEWAY);
             }
-            Ok(answer) => {
-                let failure = format!("upstream answered {}", answer.status);
-                flight.settle(Settled::Status(
-                    StatusCode::BAD_GATEWAY,
-                    format!("bad gateway: {failure}").into(),
-                ));
-            }
             Err(Failure::Unreachable(message)) => {
-                let status = if message.contains("no response within") {
-                    StatusCode::GATEWAY_TIMEOUT
-                } else {
-                    StatusCode::BAD_GATEWAY
-                };
-                self.failed(flight, job, &message, status);
+                self.failed(flight, job, &message, unreachable_status(&message));
             }
             Err(Failure::Held { message, until }) => Self::held(flight, job, &message, until),
             Err(Failure::Refused(message)) => {
@@ -489,12 +495,7 @@ impl Inner {
             Ok(answer) => answer,
             // Unreachable: a GET would fare no better, so the stale copy is served now.
             Err(Failure::Unreachable(message)) => {
-                let status = if message.contains("no response within") {
-                    StatusCode::GATEWAY_TIMEOUT
-                } else {
-                    StatusCode::BAD_GATEWAY
-                };
-                self.failed(flight, job, &message, status);
+                self.failed(flight, job, &message, unreachable_status(&message));
                 return Renewal::Settled;
             }
             Err(Failure::Held { message, until }) => {
@@ -606,18 +607,48 @@ impl Inner {
                     .filter(StatusCode::is_client_error)
                     .map(|status| (status, refusal.message))
             });
-        match refusal {
-            Some((status, message)) => {
-                self.remember_missing(flight, job, status, Some(message), None);
-            }
+        if let Some((status, message)) = refusal {
+            self.remember_missing(flight, job, status, Some(message), None);
+            return;
+        }
+        let failure = format!("upstream answered {upstream}");
+        let url = job.plan.upstreams.last().map_or("", |u| u.url.as_str());
+        self.unanswered(&job.route, url, &failure, StatusCode::BAD_GATEWAY);
+        flight.settle(Settled::Status(
+            StatusCode::BAD_GATEWAY,
+            format!("bad gateway: {failure}").into(),
+        ));
+    }
+
+    /// Upstream's answer to a request it rejects, a 4xx other than those the fetch handles
+    /// itself (401, 403, 404, 410, 429): a 400 for a path it does not serve, a 405, a 406, a
+    /// 422. Passed on with upstream's own body when that is small and says something, else
+    /// worded by the core; never remembered, and never a 502, which would blame upstream for an
+    /// answer it gave (the docs, *Other upstream answers*).
+    async fn rejected(&self, flight: &Flight, job: &Job, answer: Answer) {
+        let status = answer.status;
+        debug!(cache = %job.route.name, key = %job.key.key, status = status.as_u16(), "upstream rejected the request; passing its answer on");
+        match self
+            .missing_answer(answer, job.route.protocol.stored_fields())
+            .await
+        {
+            Some(kept) => flight.settle(Settled::Missing(status, kept)),
             None => flight.settle(Settled::Status(
-                StatusCode::BAD_GATEWAY,
-                format!("bad gateway: upstream answered {upstream}").into(),
+                status,
+                format!(
+                    "{}: upstream answered {status}",
+                    status
+                        .canonical_reason()
+                        .unwrap_or("rejected")
+                        .to_lowercase()
+                )
+                .into(),
             )),
         }
     }
 
-    /// Upstream's body for a 404 or 410, kept to answer with when it is small (at most
+    /// Upstream's body for a 404, a 410 or another 4xx it rejects a request with
+    /// ([`Inner::rejected`]), kept to answer with when it is small (at most
     /// [`MAX_MISSING`] once decoded, coded or not) and says something; else `None`, and the core
     /// words the answer. It costs no more than the round trip already made, and it is what the
     /// ecosystem's clients show: Go prints a `text/plain` answer's first lines (`unknown

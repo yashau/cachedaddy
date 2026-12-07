@@ -15,6 +15,7 @@ use cachedaddy_api::{Digest, Document, Entry, Method, Plan, Request};
 use http::{HeaderMap, StatusCode, header};
 use sha2::{Digest as _, Sha256};
 use tokio::task::JoinError;
+use tracing::warn;
 
 use super::flight::{Flight, Settled};
 use super::heavy::{Unread, chunked, discard, read_whole};
@@ -45,6 +46,7 @@ impl Inner {
             match upstream_coding(&upstream_headers) {
                 Ok(coding) => coding,
                 Err(message) => {
+                    warn!(cache = %job.route.name, key = %job.key.key, error = %message, "a document to rewrite came in a coding the cache cannot read");
                     flight.settle(Settled::Status(StatusCode::BAD_GATEWAY, message.into()));
                     return;
                 }
@@ -88,6 +90,7 @@ impl Inner {
             Ok(done) => done,
             Err(failed) => {
                 let (status, message) = failed.answer(coding.is_some());
+                warn!(cache = %job.route.name, key = %job.key.key, status = status.as_u16(), error = %message, "a document to rewrite failed");
                 flight.settle(Settled::Status(status, message.into()));
                 return;
             }

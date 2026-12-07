@@ -91,6 +91,10 @@ pub struct Note {
     /// itself ([`cachedaddy_api::Protocol::write_answer`]), which the protocol's error wording
     /// ([`cachedaddy_api::Protocol::error_document`]) leaves alone.
     pub(crate) verbatim: bool,
+    /// Why the cache answered a 5xx, for its access line's `error`: the message it answered
+    /// with. `None` for every other answer, so a hit allocates nothing for it; upstream's own 5xx
+    /// passed on is named by the access line from its `Cache-Status` status.
+    pub(crate) error: Option<Arc<str>>,
 }
 
 /// The entry a cached answer is about, for its access line (`key`, `fetched_at_ms`,

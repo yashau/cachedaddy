@@ -132,7 +132,21 @@ since that is Docker Hub's answer for a repository that does not exist or is pri
 answer is remembered for the negative TTL like a 404, message and all, so a missing repository
 does not go upstream on every pull. The upstream's `WWW-Authenticate` never reaches the client
 (no upstream field does, on an answer the core makes), so no client starts a login against the
-cache.
+cache. A final 401 or 403 answered 502 is a WARN with the cache, upstream host and status, at most
+once per cache and host a minute, as an unreachable upstream's is.
+
+**Other upstream answers.** Any other 4xx (a 400 for a path upstream does not serve, as a client
+probing a registry's layouts gets, a 405, a 406, a 422) is upstream's answer about the request,
+not a failure of upstream: it is passed on with the same status, never a 502, and with upstream's
+own body and `Content-Type` under the same rule as a 404's (at most 4 KiB and not blank, the
+protocol's stored fields kept), else in the core's words (`bad request: upstream answered 400 Bad
+Request`). It is not remembered, so the next request asks again. A 429 that holds no upstream
+(see [*Upstreams that slow the cache down*](/concepts/fetcher/slow-down)), a redirect the cache
+does not follow (a 300, or a 3xx past the hop limit) and any other unexpected status fail the
+fetch as a 5xx does: the stale copy is served if one is allowed, else 502 and the WARN above.
+Whatever upstream answered is on the access line (`upstream_status`) and the request's span, and
+every 5xx the cache answers carries its cause in the access line's `error` (see
+[*Observability*](/operations/observability)).
 
 **Revalidation by HEAD.** For an upstream that counts `GET`s (Docker Hub's pull limit counts
 manifest `GET`s, not `HEAD`s), a protocol may name a stored field a stale entry is revalidated by

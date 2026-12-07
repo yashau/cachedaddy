@@ -11,7 +11,7 @@ use super::memory::{Cached, Missing};
 use crate::body::Body;
 use crate::handler::{Forward, Outcome, Response, Served};
 
-/// A plain-text response.
+/// A plain-text response; a 5xx's message is its access line's `error` too.
 pub(super) fn plain(status: StatusCode, message: &str) -> Response {
     let mut response = Response::new(Body::full(format!("{message}\n")));
     *response.status_mut() = status;
@@ -19,6 +19,9 @@ pub(super) fn plain(status: StatusCode, message: &str) -> Response {
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
+    if status.is_server_error() {
+        response.body_mut().note_mut().error = Some(message.into());
+    }
     response
 }
 

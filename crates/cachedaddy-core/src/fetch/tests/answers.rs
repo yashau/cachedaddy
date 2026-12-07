@@ -1,6 +1,7 @@
 //! An upstream's answers other than a plain 200: its 404s and 410s remembered, redirects
 //! followed within the hop limit and the allowlist (and to no private address unless allowed),
-//! the protocol's fields carried across them, 405s, and final 401s and 403s.
+//! the protocol's fields carried across them, 405s, final 401s and 403s, and the other 4xx
+//! passed on.
 
 use std::time::Duration;
 
@@ -326,6 +327,44 @@ async fn a_final_401_or_403_is_502_unless_the_protocol_answers_it_and_never_a_ch
         );
     }
     assert_eq!(h.metric("cachedaddy_negative_hits_total"), 4);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_upstream_4xx_is_passed_on_never_a_502_and_never_remembered() {
+    let h = Harness::new().await;
+    // A probe of a path upstream does not serve, as a client trying layouts sends: 400.
+    for (status, reason) in [
+        (400, "Bad Request"),
+        (405, "Method Not Allowed"),
+        (406, "Not Acceptable"),
+        (422, "Unprocessable Entity"),
+    ] {
+        let path = format!("/rejected/{status}");
+        for asked in 1..=2 {
+            let reply = h.get(&format!("/i{path}")).await;
+            assert_eq!(reply.status, status, "{reply:?}");
+            assert_eq!(reply.header("content-type"), "application/problem+json");
+            assert_eq!(
+                reply.text(),
+                format!("{{\"detail\":\"rejected with {status}\"}}"),
+                "upstream's own answer, as it came"
+            );
+            assert_eq!(h.upstream.count(&path), asked, "never remembered");
+        }
+        // With nothing to say, the core words it.
+        let bare = h.get(&format!("/i/rejected-bare/{status}")).await;
+        assert_eq!(bare.status, status, "{bare:?}");
+        assert_eq!(
+            bare.text(),
+            format!(
+                "{}: upstream answered {status} {reason}\n",
+                reason.to_lowercase()
+            )
+        );
+    }
+    // Nothing was cached, so nothing counts as a negative hit.
+    assert_eq!(h.metric("cachedaddy_negative_hits_total"), 0);
     h.stop().await;
 }
 
