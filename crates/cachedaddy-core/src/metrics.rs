@@ -223,8 +223,8 @@ pub(crate) struct ReplicaMetrics {
     /// off or failed verification; the clients' bodies were cut).
     pub(crate) streams: Counter<u64>,
     /// `cachedaddy.replica.fallbacks`: fetches another replica led that waited for its commit
-    /// instead of streaming, by `reason`: `no_endpoint`, `unreachable`, `refused` or
-    /// `not_in_flight`.
+    /// instead of streaming, by `reason`: `no_endpoint`, `unreachable`, `refused`,
+    /// `not_in_flight` or `lease_ended`.
     pub(crate) fallbacks: Counter<u64>,
     /// `cachedaddy.replica.refusals`: requests the internal listener refused, by `reason`:
     /// `malformed`, `signature`, `expired`, `replayed` or `busy`.

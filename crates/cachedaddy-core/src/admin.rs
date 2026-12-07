@@ -69,27 +69,39 @@ impl Health {
         let _ = self.blob.set(blob);
     }
 
-    /// Makes readiness also require `metadata` to be in service
-    /// ([`cachedaddy_api::MetadataCondition::in_service`]): not while it is being opened again
-    /// after a failed write, when it answers nothing. A store refusing writes for want of room
-    /// stays ready: it still serves what it holds. Set once; a later call is ignored.
+    /// Makes readiness also require `metadata` to answer its probe and be in service
+    /// ([`cachedaddy_api::MetadataCondition::in_service`]): not while its server cannot be
+    /// reached, nor while it is being opened again after a failed write, when it answers
+    /// nothing. A store refusing writes for want of room stays ready: it still serves what it
+    /// holds. Set once; a later call is ignored.
     pub fn probe_metadata(&self, metadata: Arc<dyn MetadataStore>) {
         let _ = self.metadata.set(metadata);
     }
 
-    /// What `/readyz` answers: [`Health::ready`], the metadata store in service, and the blob
-    /// store's probe succeeding within [`PROBE_TIMEOUT`]. A failed probe is logged with its cause.
+    /// What `/readyz` answers: [`Health::ready`], the metadata store's probe succeeding within
+    /// [`PROBE_TIMEOUT`] and the store in service, and the blob store's probe succeeding within
+    /// [`PROBE_TIMEOUT`]. A failed probe is logged with its cause.
     pub async fn check(&self) -> bool {
         if !self.ready() {
             return false;
         }
-        if let Some(metadata) = self.metadata.get()
-            && !metadata.condition().in_service
-        {
-            tracing::warn!(
-                "not ready: the metadata store is out of service until it is opened again"
-            );
-            return false;
+        if let Some(metadata) = self.metadata.get() {
+            // The probe first: a store that tracks its condition from its calls updates it.
+            match tokio::time::timeout(PROBE_TIMEOUT, metadata.probe()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "not ready: the metadata store's probe failed");
+                    return false;
+                }
+                Err(_) => {
+                    tracing::warn!(timeout = ?PROBE_TIMEOUT, "not ready: the metadata store's probe timed out");
+                    return false;
+                }
+            }
+            if !metadata.condition().in_service {
+                tracing::warn!("not ready: the metadata store is out of service");
+                return false;
+            }
         }
         let Some(blob) = self.blob.get() else {
             return true;

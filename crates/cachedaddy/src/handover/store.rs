@@ -324,6 +324,14 @@ impl MetadataStore for Releasable {
     }
 
     /// The store's own; released, the default (readiness is the draining's to drop).
+    fn probe(&self) -> BoxFuture<'_, Result<()>> {
+        match self.store() {
+            Ok(store) => Box::pin(async move { store.probe().await }),
+            Err(_) => Box::pin(std::future::ready(Ok(()))),
+        }
+    }
+
+    /// The store's own; released, the default (readiness is the draining's to drop).
     fn condition(&self) -> MetadataCondition {
         self.store()
             .map_or_else(|_| MetadataCondition::default(), |store| store.condition())

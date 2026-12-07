@@ -31,6 +31,7 @@
 //! of its blob, so commits of different blobs rarely wait on one counter row (the layers of one
 //! image, the files of one package, committed at once); a reader sums the shards.
 
+mod availability;
 mod budgets;
 mod counters;
 mod entries;
@@ -86,6 +87,8 @@ pub struct PgMetadataStore {
     pool: PgPool,
     schema: String,
     memory: u64,
+    /// Whether PostgreSQL answers, as the calls find it.
+    availability: availability::Availability,
 }
 
 impl fmt::Debug for PgMetadataStore {
@@ -107,6 +110,7 @@ impl PgMetadataStore {
             pool: connect(connection).await?,
             schema: connection.schema.clone(),
             memory: u64::from(connection.pool.max_connections) * PER_CONNECTION,
+            availability: availability::Availability::default(),
         })
     }
 
@@ -117,8 +121,18 @@ impl PgMetadataStore {
     }
 
     /// Runs `op` in a transaction and commits it, trying again from the start (`op` is called
-    /// afresh) when PostgreSQL aborts it for a deadlock or a serialization failure.
-    async fn write<T, F>(&self, mut op: F) -> Result<T>
+    /// afresh) when PostgreSQL aborts it for a deadlock or a serialization failure. Whether it
+    /// reached the server updates the store's condition.
+    async fn write<T, F>(&self, op: F) -> Result<T>
+    where
+        F: for<'c> FnMut(&'c mut PgConnection) -> BoxFuture<'c, Result<T, Fail>>,
+    {
+        let result = self.attempts(op).await;
+        self.availability.saw(result)
+    }
+
+    /// [`Self::write`]'s transaction and its tries.
+    async fn attempts<T, F>(&self, mut op: F) -> Result<T>
     where
         F: for<'c> FnMut(&'c mut PgConnection) -> BoxFuture<'c, Result<T, Fail>>,
     {
@@ -237,15 +251,17 @@ pub(crate) fn cache_name(name: &str) -> Result<CacheName> {
 impl MetadataStore for PgMetadataStore {
     fn get_entry(&self, key: EntryKey) -> BoxFuture<'_, Result<Option<Entry>>> {
         Box::pin(async move {
-            let columns: Option<EntryColumns> = sqlx::query_as(
-                "select digest, size, fetched_at, last_used, etag, last_modified, header_names, \
-                 header_values, grp from entries where cache = $1 and key = $2",
-            )
-            .bind(key.cache.as_str())
-            .bind(key.key.as_str())
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(db)?;
+            let columns: Option<EntryColumns> = self.availability.saw(
+                sqlx::query_as(
+                    "select digest, size, fetched_at, last_used, etag, last_modified, \
+                     header_names, header_values, grp from entries where cache = $1 and key = $2",
+                )
+                .bind(key.cache.as_str())
+                .bind(key.key.as_str())
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db),
+            )?;
             columns.map(entry_of).transpose()
         })
     }
@@ -700,6 +716,25 @@ impl MetadataStore for PgMetadataStore {
 
     fn memory(&self) -> u64 {
         self.memory
+    }
+
+    /// `select 1`: the server reachable and the role accepted. It updates the condition, as
+    /// every lookup and write does.
+    fn probe(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let reached = sqlx::query("select 1")
+                .execute(&self.pool)
+                .await
+                .map(|_| ())
+                .map_err(db);
+            self.availability.saw(reached)
+        })
+    }
+
+    /// In service while PostgreSQL answers ([`availability`]): out from a lookup, a write or a
+    /// probe that could not reach it, back from the next that did.
+    fn condition(&self) -> cachedaddy_api::MetadataCondition {
+        self.availability.condition()
     }
 }
 

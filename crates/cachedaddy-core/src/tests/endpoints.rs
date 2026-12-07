@@ -212,6 +212,102 @@ async fn readiness_needs_the_blob_store_to_answer_its_probe() {
     assert_eq!(send(admin, &get("localhost", "/readyz")).await.status, 200);
 }
 
+/// A metadata store on a server, whose probe answers as a test sets it (0: answers, 1: fails,
+/// 2: hangs), and whose condition follows its probes, as the PostgreSQL store's does.
+#[derive(Debug, Default)]
+struct ProbedMetadata {
+    state: AtomicUsize,
+    out: std::sync::atomic::AtomicBool,
+}
+
+macro_rules! only_the_probe {
+    ($($name:ident($($arg:ty),*) -> $out:ty;)*) => {
+        $(fn $name(&self, $(_: $arg),*) -> $out { unimplemented!("only the probe is used") })*
+    };
+}
+
+impl cachedaddy_api::EvictionView for ProbedMetadata {
+    only_the_probe! {
+        cache_size(CacheName) -> BoxFuture<'_, Result<u64>>;
+        total_size() -> BoxFuture<'_, Result<u64>>;
+        orphaned_size() -> BoxFuture<'_, Result<u64>>;
+        entries_by_last_used(CacheName) -> cachedaddy_api::BoxStream<'_, Result<cachedaddy_api::EntrySummary>>;
+        blobs_by_last_used() -> cachedaddy_api::BoxStream<'_, Result<cachedaddy_api::BlobSummary>>;
+        blob_caches(cachedaddy_api::Digest) -> BoxFuture<'_, Result<Vec<CacheName>>>;
+    }
+}
+
+impl cachedaddy_api::MetadataStore for ProbedMetadata {
+    only_the_probe! {
+        get_entry(cachedaddy_api::EntryKey) -> BoxFuture<'_, Result<Option<cachedaddy_api::Entry>>>;
+        put_entry(cachedaddy_api::EntryKey, cachedaddy_api::Entry) -> BoxFuture<'_, Result<()>>;
+        insert_entry(cachedaddy_api::EntryKey, cachedaddy_api::Entry) -> BoxFuture<'_, Result<bool>>;
+        entries_with_prefix(CacheName, String) -> cachedaddy_api::BoxStream<'_, Result<(cachedaddy_api::CacheKey, cachedaddy_api::Entry)>>;
+        touch(Vec<cachedaddy_api::Touch>) -> BoxFuture<'_, Result<()>>;
+        evict(cachedaddy_api::Victims, std::time::SystemTime) -> BoxFuture<'_, Result<Vec<cachedaddy_api::EntryKey>>>;
+        orphans(std::time::SystemTime) -> cachedaddy_api::BoxStream<'_, Result<cachedaddy_api::Orphan>>;
+        forget_orphan(cachedaddy_api::Digest) -> BoxFuture<'_, Result<bool>>;
+        known_blobs(Vec<cachedaddy_api::Digest>) -> BoxFuture<'_, Result<Vec<bool>>>;
+        adopt_orphans(Vec<(cachedaddy_api::Digest, u64)>, std::time::SystemTime) -> BoxFuture<'_, Result<u64>>;
+        state(String) -> BoxFuture<'_, Result<Option<cachedaddy_api::Bytes>>>;
+        put_state(String, cachedaddy_api::Bytes) -> BoxFuture<'_, Result<()>>;
+        add_stats(cachedaddy_api::StatsFlush) -> BoxFuture<'_, Result<()>>;
+        stats(cachedaddy_api::StatsQuery) -> BoxFuture<'_, Result<Vec<cachedaddy_api::StatsRow>>>;
+        prune_stats(std::time::SystemTime, std::time::SystemTime) -> BoxFuture<'_, Result<u64>>;
+        cache_objects(CacheName) -> BoxFuture<'_, Result<u64>>;
+        top_groups(Option<CacheName>, cachedaddy_api::UsageOrder, usize) -> BoxFuture<'_, Result<Vec<cachedaddy_api::GroupUsage>>>;
+        group_usage(Vec<(CacheName, String)>) -> BoxFuture<'_, Result<Vec<cachedaddy_api::GroupUsage>>>;
+    }
+
+    fn probe(&self) -> BoxFuture<'_, Result<()>> {
+        let state = self.state.load(Ordering::SeqCst);
+        Box::pin(async move {
+            match state {
+                0 => {
+                    self.out.store(false, Ordering::SeqCst);
+                    Ok(())
+                }
+                1 => {
+                    self.out.store(true, Ordering::SeqCst);
+                    Err(Error::Unavailable("the server is gone".to_owned()))
+                }
+                _ => std::future::pending().await,
+            }
+        })
+    }
+
+    fn condition(&self) -> cachedaddy_api::MetadataCondition {
+        cachedaddy_api::MetadataCondition {
+            in_service: !self.out.load(Ordering::SeqCst),
+            ..cachedaddy_api::MetadataCondition::default()
+        }
+    }
+}
+
+/// A metadata store on a server that cannot be reached is not ready, whether its probe fails
+/// or hangs, and is ready again on its own once the server answers: no failed write needed.
+#[tokio::test]
+async fn readiness_needs_the_metadata_store_to_answer_its_probe() {
+    let (server, _) = start(Listener::new(local())).await;
+    let admin = server.admin_address();
+    let metadata = Arc::new(ProbedMetadata::default());
+    server.health().probe_metadata(Arc::clone(&metadata) as _);
+    assert_eq!(send(admin, &get("localhost", "/readyz")).await.status, 200);
+
+    metadata.state.store(1, Ordering::SeqCst);
+    let reply = send(admin, &get("localhost", "/readyz")).await;
+    assert_eq!(reply.status, 503, "{reply:?}");
+    assert_eq!(send(admin, &get("localhost", "/livez")).await.status, 200);
+
+    metadata.state.store(2, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    assert_eq!(send(admin, &get("localhost", "/readyz")).await.status, 503);
+    assert!(started.elapsed() < crate::admin::PROBE_TIMEOUT * 3);
+
+    metadata.state.store(0, Ordering::SeqCst);
+    assert_eq!(send(admin, &get("localhost", "/readyz")).await.status, 200);
+}
+
 #[tokio::test]
 async fn metrics_use_the_prometheus_names() {
     let (server, address) = start(Listener::new(local())).await;

@@ -69,6 +69,9 @@ sidebar:
   every listener is bound; `/readyz` once started and until the drain begins, and while the blob
   store answers its probe (`BlobStore::probe`) within 2 s; each failure is logged with its cause.
   The probe runs on every `/readyz`, so it is a cheap request. It also needs the metadata store
-  in service (`MetadataStore::condition`, no I/O): not while redb is being opened again after a
-  failed write ([*A full disk*](/concepts/eviction/purge)). A store refusing writes for want of
+  to answer its probe (`MetadataStore::probe`, within 2 s: PostgreSQL's `select 1`; redb answers
+  while it is open) and to be in service (`MetadataStore::condition`, no I/O): not while redb is
+  being opened again after a failed write ([*A full disk*](/concepts/eviction/purge)), nor while
+  PostgreSQL cannot be reached, which a lookup, a write or the probe finds, until one reaches it
+  again (`cachedaddy.metadata.outages` counts each time). A store refusing writes for want of
   room stays ready, since it serves everything it holds.

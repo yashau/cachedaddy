@@ -65,9 +65,9 @@ See [upstreams that slow the cache down](/concepts/fetcher/slow-down).
 | `cachedaddy.writes_refused` | counter | | `cache`, `ecosystem`, `stage` (`spool`, `blob`) | Writes refused before they started, for want of room above the evictor's free-space mark. |
 | `cachedaddy.writes_abandoned` | counter | | `cache`, `ecosystem`, `stage` (`spool`, `blob`) | Writes under way stopped because the disk fell below its free-space floor (`free_space_min`): a blob's partial file removed at once, a fill's spool no longer grown (its clients get the rest through memory), an upload refused. None is stored. |
 | `cachedaddy.passed_uncached` | counter | | `cache`, `ecosystem` | Misses served straight from upstream and stored nowhere, for want of room (admission closed, or no room to spool them). |
-| `cachedaddy.metadata.in_service` | gauge | | none | 1 while the metadata store answers calls; 0 while it is out of service after a write failed, being opened again (`/readyz` is not ready then). |
+| `cachedaddy.metadata.in_service` | gauge | | none | 1 while the metadata store answers calls; 0 while it is out of service: after a write failed, being opened again (redb), or while its server cannot be reached, until a lookup, a write or a `/readyz` probe reaches it again (PostgreSQL). `/readyz` is not ready then. |
 | `cachedaddy.metadata.writes_refused` | counter | | none | Metadata writes refused for want of room on the store's disk, each failing alone and changing nothing while the store stayed in service: a fetch then is served, not stored. |
-| `cachedaddy.metadata.outages` | counter | | none | Times the metadata store went out of service after a write failed, until it was opened again with no restart. |
+| `cachedaddy.metadata.outages` | counter | | none | Times the metadata store went out of service: a write failed and it was opened again with no restart (redb), or its server could not be reached (PostgreSQL), counted once per outage however many calls failed. |
 | `cachedaddy.variants` | counter | | `cache`, `ecosystem`, `coding` (`zstd`, `br`, `gzip`) | Coded variants of a compressible document derived and stored. |
 | `cachedaddy.min_age.withheld` | counter | | `cache`, `ecosystem`, `what` (`version`, `artefact`, `listing`), `mode` (`enforce`, `report`) | What a minimum release age held back, or in `report` mode would have. |
 | `cachedaddy.denied` | counter | | `cache`, `ecosystem`, `what` | What a denylist held back, counted as `cachedaddy.min_age.withheld` counts it. |
@@ -97,7 +97,7 @@ The gauges are recorded at the end of every evictor pass. See [eviction](/concep
 | Metric | Type | Unit | Attributes | Meaning |
 |---|---|---|---|---|
 | `cachedaddy.replica.streams` | counter | | `cache`, `ecosystem`, `result` (`complete`, `cut`) | Fetches another replica led, streamed from its internal endpoint while in flight. |
-| `cachedaddy.replica.fallbacks` | counter | | `cache`, `ecosystem`, `reason` (`no_endpoint`, `unreachable`, `refused`, `not_in_flight`) | Fetches another replica led that waited for its commit instead of streaming. |
+| `cachedaddy.replica.fallbacks` | counter | | `cache`, `ecosystem`, `reason` (`no_endpoint`, `unreachable`, `refused`, `not_in_flight`, `lease_ended`) | Fetches another replica led that waited for its commit instead of streaming. |
 | `cachedaddy.replica.refusals` | counter | | `reason` (`malformed`, `signature`, `expired`, `replayed`, `busy`) | Requests the internal listener refused. |
 
 See [replicas](/concepts/replicas).

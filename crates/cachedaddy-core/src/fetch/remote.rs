@@ -200,14 +200,17 @@ impl Inner {
         let route = &job.route;
         let started = Instant::now();
         let fetch = &route.fetch;
-        let remote = peer
-            .open(
+        // The head comes once the holder has upstream's, so it may take as long as upstream
+        // does; but not past the holder's lease (it is released after the commit).
+        let remote = tokio::select! {
+            opened = peer.open(
                 owner,
                 &job.key.cache,
                 &job.key.key,
                 fetch.connect_timeout.0 + fetch.response_timeout.0,
-            )
-            .await?;
+            ) => opened?,
+            () = self.lease_ends(job, owner) => return Err(Fallback::LeaseEnded),
+        };
         let _ = flight.upstream.set(started.elapsed());
         // The holder answered 200 with upstream's head: this fetch is collapsed into its.
         flight.answer(StatusCode::OK);
@@ -271,6 +274,30 @@ impl Inner {
             .streams
             .add(1, &[cache, ecosystem, KeyValue::new("result", result)]);
         Ok(())
+    }
+
+    /// Returns once `owner` no longer holds `job`'s lease: it committed, its fetch failed, or
+    /// its lease lapsed. A lease taken to find that out is given back at once, so the fetch
+    /// task takes it again as usual (and finds the commit, if there is one).
+    async fn lease_ends(&self, job: &Job, owner: &str) {
+        let key = cachedaddy_api::LeaseKey::fetch(job.key.clone());
+        let mut pause = super::HELD_POLL;
+        loop {
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(super::HELD_POLL_MAX);
+            match self.coordinator.acquire(key.clone()).await {
+                Ok(cachedaddy_api::Acquired::Held { owner: holder }) if holder == owner => {}
+                Ok(cachedaddy_api::Acquired::Held { .. }) => return,
+                Ok(cachedaddy_api::Acquired::Granted(lease)) => {
+                    if let Err(error) = self.coordinator.release(lease).await {
+                        warn!(cache = %job.route.name, %error, "cannot release a lease taken while waiting for a replica's answer");
+                    }
+                    return;
+                }
+                // The coordinator unreachable: the holder's answer may still come.
+                Err(_) => {}
+            }
+        }
     }
 
     /// Reads the holder's body into `spool`, holding back the SHA-256 that follows it, and

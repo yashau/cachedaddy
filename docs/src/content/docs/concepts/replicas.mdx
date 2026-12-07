@@ -73,10 +73,13 @@ sidebar:
   client's body (`cachedaddy.verification_failures`). It never commits: the holder does, and
   later requests are hits from the shared stores. If the owner names no endpoint (a replica
   without `[internal]`), cannot be reached (a connection, TLS included, within 2 s, and the answer's head within the
-  cache's `connect_timeout` plus `response_timeout`), refuses (`401`), or has no body in flight (`404`: none, a 304, a
-  failure, a rewritten document, which commits before serving), the fetch falls back to waiting
-  for the commit as above, counted in `cachedaddy.replica.fallbacks` by `reason`
-  (`no_endpoint`, `unreachable`, `refused`, `not_in_flight`). If the holder dies or its fetch
+  cache's `connect_timeout` plus `response_timeout`), refuses (`401`), has no body in flight (`404`: none, a 304, a
+  failure, a rewritten document, which commits before serving), or gives up its lease before its
+  head comes (it committed, failed or died; the waiting side checks the lease while it waits), the
+  fetch falls back to waiting for the commit as above, counted in `cachedaddy.replica.fallbacks` by `reason`
+  (`no_endpoint`, `unreachable`, `refused`, `not_in_flight`, `lease_ended`). Each request opens a
+  new connection, none is kept idle, so a holder whose host has gone silent is found within the
+  2 s connect bound, never on a pooled connection that waits out the head's. If the holder dies or its fetch
   fails mid-stream, the stream breaks off and the waiting clients' bodies are cut, exactly as an
   in-process waiter's are (R17: no retry behind a client's back, no resume from upstream); the
   next request finds the lease released (or lapsed within `lease`) and fetches.
@@ -128,7 +131,8 @@ sidebar:
   body and none was wrong; a byte flipped in each stream by a proxy was refused by every waiting
   replica (`cachedaddy.verification_failures`). A wrong secret falls back as `refused`, a TLS
   name the holder's certificate lacks or a dropped or closed port as `unreachable`, each with its
-  reason in the log; and 300 s of SIGKILLs of holders under 7946 requests gave no wrong body.
+  reason in the log (a dropped port within 2.1 s, also where the waiting replica had talked to
+  the holder just before); and 300 s of SIGKILLs of holders under 7946 requests gave no wrong body.
 
   ```toml
   [internal]

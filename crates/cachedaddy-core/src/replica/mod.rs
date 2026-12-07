@@ -104,6 +104,8 @@ pub(crate) enum Fallback {
     Refused(StatusCode),
     /// The holder has no body in flight for the key.
     NotInFlight,
+    /// The holder's lease ended (committed, failed or lapsed) before it answered.
+    LeaseEnded,
 }
 
 impl Fallback {
@@ -114,6 +116,7 @@ impl Fallback {
             Self::Unreachable(_) => "unreachable",
             Self::Refused(_) => "refused",
             Self::NotInFlight => "not_in_flight",
+            Self::LeaseEnded => "lease_ended",
         }
     }
 }
@@ -125,6 +128,7 @@ impl std::fmt::Display for Fallback {
             Self::Unreachable(error) => write!(f, "cannot reach the holder: {error}"),
             Self::Refused(status) => write!(f, "the holder refused: {status}"),
             Self::NotInFlight => f.write_str("the holder has no body in flight"),
+            Self::LeaseEnded => f.write_str("the holder's lease ended before it answered"),
         }
     }
 }
@@ -178,8 +182,12 @@ impl Peer {
                 .enable_http1()
                 .wrap_connector(http),
         };
+        // No idle connection is kept: a pooled one to a holder that has since gone silent (its
+        // host dropping packets) would hold the request until its timeout, where a new one
+        // fails within the connect bound. A stream is one request per object fetched, so a
+        // handshake each costs little.
         let client = Client::builder(TokioExecutor::new())
-            .pool_idle_timeout(Duration::from_secs(60))
+            .pool_max_idle_per_host(0)
             .pool_timer(TokioTimer::new())
             .timer(TokioTimer::new())
             .build(cachedaddy_tls::Observed::new(
@@ -321,5 +329,76 @@ mod tests {
         let value = checksums_value(&[sha1.clone(), sha256.clone()]);
         assert_eq!(checksums(&value), vec![sha1, sha256]);
         assert_eq!(checksums("nope,"), Vec::new());
+    }
+
+    /// A holder that answers one request on a kept-alive connection and then goes silent on it,
+    /// while new connections are refused (its listener gone): a host whose internal port
+    /// started dropping packets, as a waiting replica holding a pooled connection sees it.
+    async fn silent_after_one() -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            drop(listener);
+            let mut buf = vec![0u8; 8192];
+            let mut seen = Vec::new();
+            while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).await.unwrap();
+                assert!(n > 0, "the first request ended early");
+                seen.extend_from_slice(&buf[..n]);
+            }
+            let body = [b"ok".as_slice(), &[0u8; super::SUFFIX]].concat();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n{}: 2\r\n\r\n",
+                body.len(),
+                super::LENGTH
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(&body).await.unwrap();
+            // Silent from here: whatever comes next is read and never answered.
+            loop {
+                if stream.read(&mut buf).await.unwrap_or(0) == 0 {
+                    break;
+                }
+            }
+        });
+        address
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "sockets and aws-lc's HMAC")]
+    async fn a_silent_holder_falls_back_within_the_connect_bound_whatever_was_pooled() {
+        use http_body_util::BodyExt as _;
+        let internal = crate::settings::Internal {
+            address: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            advertise: None,
+            secret: cachedaddy_api::Secret::new("0123456789abcdef0123456789abcdef"),
+            rotating_secret: None,
+            window: cachedaddy_api::HumanDuration(std::time::Duration::from_secs(30)),
+            allow: Vec::new(),
+            tls: None,
+        };
+        let peer = super::Peer::new(&internal).unwrap();
+        let holder = silent_after_one().await;
+        let owner = format!("http://{holder}");
+        let cache = cachedaddy_api::CacheName::new("files").unwrap();
+        let key = cachedaddy_api::CacheKey::new("a");
+        let wait = std::time::Duration::from_secs(20);
+        let first = peer.open(&owner, &cache, &key, wait).await.unwrap();
+        first.body.collect().await.unwrap();
+        // Time for a pool to take the connection back, had it one.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let started = std::time::Instant::now();
+        let second = peer.open(&owner, &cache, &key, wait).await;
+        assert!(
+            matches!(second, Err(super::Fallback::Unreachable(_))),
+            "{second:?}"
+        );
+        assert!(
+            started.elapsed() < super::CONNECT_TIMEOUT + std::time::Duration::from_secs(1),
+            "fell back after {:?}, not within the connect bound",
+            started.elapsed()
+        );
     }
 }

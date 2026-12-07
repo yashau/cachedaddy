@@ -656,3 +656,68 @@ async fn a_held_artefact_is_never_streamed_from_another_replicas_fetch() {
     a.stop().await;
     b.stop().await;
 }
+
+/// A holder that takes connections on its internal port and never answers (hung, or its port
+/// silently dropping what it sends): once its lease ends, the waiting replica stops waiting for
+/// its head and takes the fetch over, rather than waiting out the connect and response timeouts.
+#[tokio::test]
+async fn a_silent_holder_is_left_once_its_lease_ends() {
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let holder = silent.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = silent.accept().await {
+            held.push(stream);
+        }
+    });
+    let shared = Arc::new(InProcessCoordinator::new());
+    let owners = Arc::new(Mutex::new(HashMap::new()));
+    let fake = Named {
+        shared: Arc::clone(&shared),
+        owners: Arc::clone(&owners),
+        me: format!("http://{holder}"),
+    };
+    let (socket, port) = socket();
+    let b = Harness::with(Setup {
+        coordinator: Some(Arc::new(Named {
+            shared,
+            owners,
+            me: "unused".to_owned(),
+        })),
+        internal: Some(internal(port, SECRET)),
+        internal_socket: Some(socket),
+        ..Setup::default()
+    })
+    .await;
+    let Acquired::Granted(lease) = fake
+        .acquire(LeaseKey::fetch(Harness::key("/i/hello")))
+        .await
+        .unwrap()
+    else {
+        panic!("free");
+    };
+    let started = std::time::Instant::now();
+    let releasing = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        fake.release(lease).await.unwrap();
+    };
+    let waiting = async { super::Reply::read(b.send("GET", "/i/hello", &[]).await).await };
+    let ((), reply) = tokio::join!(releasing, waiting);
+    // The test's connect and response timeouts add up to 7 s.
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "answered after {:?}",
+        started.elapsed()
+    );
+    assert_eq!(reply.status, 200);
+    assert_eq!(
+        b.upstream.count("/hello"),
+        1,
+        "fetched by the waiting replica"
+    );
+    assert_eq!(
+        count(&b, "cachedaddy_replica_fallbacks", "reason=\"lease_ended\""),
+        1
+    );
+    b.stop().await;
+}
