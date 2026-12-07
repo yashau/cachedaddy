@@ -104,7 +104,7 @@ lodash's package document and its tarball, and npm's check for a newer npm went 
 registry too. The tarball's line from the second install:
 
 ```json
-{"timestamp":"2026-12-04T19:06:28.332696Z","level":"INFO","fields":{"message":"request","method":"GET","host":"localhost","path":"/npm/lodash/-/lodash-4.18.1.tgz","status":200,"bytes":315640,"complete":true,"duration_ms":0.22046500000000002,"cache":"npm","result":"hit","key":"/lodash/-/lodash-4.18.1.tgz","fetched_at_ms":1796411187855,"client":"::1","trace_id":"e3c42c77427f6da0632c385cb97bf09c"},"target":"cachedaddy::access"}
+{"timestamp":"2026-12-04T19:06:28.332696Z","level":"INFO","fields":{"message":"request","method":"GET","host":"localhost","path":"/npm/lodash/-/lodash-4.18.1.tgz","status":200,"bytes":315640,"complete":true,"duration_ms":0.22046500000000002,"ttfb_ms":0.171318,"cache":"npm","result":"hit","key":"/lodash/-/lodash-4.18.1.tgz","fetched_at_ms":1796411187855,"client":"::1","trace_id":"e3c42c77427f6da0632c385cb97bf09c"},"target":"cachedaddy::access"}
 ```
 
 Every field of the access line is in [Metrics and access lines](/reference/metrics#access-line).

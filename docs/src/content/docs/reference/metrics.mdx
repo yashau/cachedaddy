@@ -139,6 +139,7 @@ Each request writes one access line, target `cachedaddy::access`, when its respo
 | `bytes` | Body bytes sent. |
 | `complete` | `false` when the body failed or the client left before its end. |
 | `duration_ms` | The whole request, to the body's end, in milliseconds. |
+| `ttfb_ms` | Time to the response head: from the request's arrival until its status and headers were ready to send, in milliseconds; at most `duration_ms`. Absent when the client left before there was a response. |
 | `cache` | The cache's name; empty for an unrouted request. |
 | `result` | What happened; see below. |
 | `upstream_ms` | Time to the upstream response head; absent when upstream was not asked. |

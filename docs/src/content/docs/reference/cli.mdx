@@ -90,7 +90,7 @@ Usage: cachedaddy meta export [OPTIONS] --config <CONFIG>
 | `--config <CONFIG>` | The configuration file; its `[metadata]` names the store. Required. |
 | `--output <OUTPUT>` | The dump to write; `-` or absent is standard output. Never overwrites a file. |
 
-Offline: stop the server first. The counts of what was exported go to standard error.
+For redb, stop the server first (a running server holds the file); a PostgreSQL export is consistent beside running servers. The counts of what was exported go to standard error. The dump holds the ACME account and certificate keys: keep it secret. [Back up, restore and migrate](/guides/backup-and-migration) walks through backups, moves and upgrades with it.
 
 ## meta import
 
@@ -103,7 +103,7 @@ Usage: cachedaddy meta import --config <CONFIG> --input <INPUT>
 | `--config <CONFIG>` | The configuration file; the store is created at the path its `[metadata]` names. Required. |
 | `--input <INPUT>` | The dump to read; `-` is standard input. Required. |
 
-Never overwrites a store. With `meta export`, it moves the metadata between stores, such as from redb to PostgreSQL.
+Never overwrites a store. With `meta export`, it moves the metadata between stores, such as from redb to PostgreSQL ([Back up, restore and migrate](/guides/backup-and-migration)).
 
 ```sh
 cachedaddy meta export --config old.toml --output metadata.dump

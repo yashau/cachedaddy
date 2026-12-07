@@ -66,6 +66,10 @@ impl Record {
         span.record("http.response.body.size", self.bytes);
         span.record("cachedaddy.result", result);
         span.record("cachedaddy.complete", complete);
+        span.record(
+            "cachedaddy.ttfb_ms",
+            self.ttfb.map(|ttfb| ttfb.as_secs_f64() * 1000.0),
+        );
         if let Some(upstream) = upstream_status {
             span.record("cachedaddy.upstream_status", upstream);
         }
@@ -110,6 +114,7 @@ impl Tap for Record {
             .outcome
             .and_then(|outcome| outcome.upstream)
             .map(|upstream| upstream.as_secs_f64() * 1000.0);
+        let ttfb_ms = self.ttfb.map(|ttfb| ttfb.as_secs_f64() * 1000.0);
         // What upstream (or the replica fetching for it) answered, when it was asked.
         let upstream_status = self
             .note
@@ -134,6 +139,7 @@ impl Tap for Record {
             bytes = self.bytes,
             complete,
             duration_ms = elapsed.as_secs_f64() * 1000.0,
+            ttfb_ms,
             cache = cache.unwrap_or(""),
             result,
             upstream_ms,
