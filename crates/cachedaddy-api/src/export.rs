@@ -19,9 +19,12 @@ use crate::{Headers, Result};
 /// new signal and counts it (`cachedaddy.exporter.dropped`); a background task hands the queue to
 /// [`Exporter::encode`] in batches (by size or by time, whichever comes first), sends each
 /// [`Push`] with the exporter's timeout and TLS settings, and asks [`Exporter::accepted`] about
-/// the answer; a batch that fails to encode, cannot be sent or is not accepted is dropped and
-/// counted, never retried, so a slow or dead endpoint costs a queue's worth of memory at most. At
-/// shutdown it collects the metrics once more and sends what is queued, within the grace period.
+/// the answer; a push that could not be sent (no connection, no answer in time) or that
+/// [`Exporter::retryable`] says may succeed later is sent again a few times with backoff, within
+/// a bound per batch, while new signals keep queueing; a batch that fails to encode, or is still
+/// not sent or not accepted, is dropped and counted, so a slow or dead endpoint costs a queue's
+/// worth of memory at most. At shutdown it collects the metrics once more and sends what is
+/// queued, within the grace period.
 /// Its own logs about exporting are never exported, so a failing exporter cannot feed itself.
 ///
 /// **A plugin must:** encode without I/O or blocking; take the signals it ships and ignore the
@@ -42,13 +45,21 @@ pub trait Exporter: Send + Sync + Debug {
     ///
     /// # Errors
     ///
-    /// Why it did not, for the log line; the batch is dropped and counted.
+    /// Why it did not, for the log line; the push is sent again if [`Exporter::retryable`] says
+    /// so, else its batch is dropped and counted.
     fn accepted(&self, answer: &Answer) -> std::result::Result<(), String> {
         if (200..300).contains(&answer.status) {
             Ok(())
         } else {
             Err(format!("answered {}", answer.status))
         }
+    }
+
+    /// Whether a push [`Exporter::accepted`] refused may succeed if sent again: by default a 429
+    /// or a 5xx status. Never a refusal that will be the same next time (400, 401, 403, 413).
+    /// The core honours the answer's `Retry-After` within its bound.
+    fn retryable(&self, answer: &Answer) -> bool {
+        answer.status == 429 || (500..600).contains(&answer.status)
     }
 }
 

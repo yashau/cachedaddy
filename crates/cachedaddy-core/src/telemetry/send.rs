@@ -87,22 +87,22 @@ impl Sender {
     }
 
     /// Posts `push` and reads the answer, all within `timeout`.
-    pub(crate) async fn post(&self, push: Push, timeout: Duration) -> Result<Answer, String> {
+    pub(crate) async fn post(&self, push: Push, timeout: Duration) -> Result<Answer, Unsent> {
         let pool = if push.http2 { &self.h2 } else { &self.any };
         let mut request = Request::new(Full::new(push.body));
         *request.method_mut() = Method::POST;
         *request.uri_mut() = push
             .url
             .parse()
-            .map_err(|_| format!("not a URL: {}", push.url))?;
+            .map_err(|_| Unsent::never(format!("not a URL: {}", push.url)))?;
         let headers = request.headers_mut();
         headers.insert(header::USER_AGENT, HeaderValue::from_static(USER_AGENT));
         for (name, value) in push.headers.iter() {
             let name = HeaderName::from_bytes(name.as_bytes())
-                .map_err(|_| format!("not a header name: {name}"))?;
+                .map_err(|_| Unsent::never(format!("not a header name: {name}")))?;
             // Never echoed: header values may be credentials.
-            let mut value =
-                HeaderValue::from_str(value).map_err(|_| format!("bad value for {name}"))?;
+            let mut value = HeaderValue::from_str(value)
+                .map_err(|_| Unsent::never(format!("bad value for {name}")))?;
             value.set_sensitive(true);
             headers.append(name, value);
         }
@@ -143,9 +143,40 @@ impl Sender {
                 body: Bytes::from(kept),
             })
         };
-        tokio::time::timeout(timeout, exchange)
-            .await
-            .map_err(|_| format!("no answer within {}s", timeout.as_secs_f64()))?
+        match tokio::time::timeout(timeout, exchange).await {
+            Ok(Ok(answer)) => Ok(answer),
+            Ok(Err(error)) => Err(Unsent::transient(error)),
+            Err(_) => Err(Unsent::transient(format!(
+                "no answer within {}s",
+                timeout.as_secs_f64()
+            ))),
+        }
+    }
+}
+
+/// Why a push got no answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Unsent {
+    /// For the log line.
+    pub(crate) error: String,
+    /// Whether sending it again may work: a connection that failed or broke, or no answer in
+    /// time; not a push that cannot be made into a request.
+    pub(crate) transient: bool,
+}
+
+impl Unsent {
+    fn never(error: String) -> Self {
+        Self {
+            error,
+            transient: false,
+        }
+    }
+
+    fn transient(error: String) -> Self {
+        Self {
+            error,
+            transient: true,
+        }
     }
 }
 

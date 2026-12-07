@@ -261,6 +261,28 @@ fn grpc_frames_the_message_and_reads_the_status_from_trailers() {
     );
     assert!(exporter.accepted(&answer(200, &[], &[])).is_err());
     assert!(exporter.accepted(&answer(503, &[], &[])).is_err());
+
+    // Sent again: what may succeed later.
+    for code in ["1", "4", "10", "11", "14", "15"] {
+        assert!(
+            exporter.retryable(&answer(200, &[("grpc-status", code)], &[])),
+            "{code}"
+        );
+    }
+    assert!(exporter.retryable(&answer(200, &[], &[("grpc-status", "14")])));
+    for status in [429, 502, 503, 504] {
+        assert!(exporter.retryable(&answer(status, &[], &[])), "{status}");
+    }
+    // Not: what will fail the same way again.
+    for code in ["3", "7", "8", "12", "16"] {
+        assert!(
+            !exporter.retryable(&answer(200, &[("grpc-status", code)], &[])),
+            "{code}"
+        );
+    }
+    assert!(!exporter.retryable(&answer(200, &[], &[])));
+    assert!(!exporter.retryable(&answer(400, &[], &[])));
+    assert!(!exporter.retryable(&answer(500, &[], &[])));
 }
 
 #[test]
@@ -277,6 +299,13 @@ fn http_answers_other_than_2xx_are_refusals() {
         exporter.accepted(&answer(400)),
         Err("answered 400: bad request".to_owned())
     );
+    // Sent again: a rate limit or a server error; never another refusal.
+    for status in [429, 500, 502, 503, 504] {
+        assert!(exporter.retryable(&answer(status)), "{status}");
+    }
+    for status in [400, 401, 403, 404, 413] {
+        assert!(!exporter.retryable(&answer(status)), "{status}");
+    }
 }
 
 #[test]

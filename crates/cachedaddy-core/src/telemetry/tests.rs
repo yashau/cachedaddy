@@ -1,5 +1,6 @@
 //! The exporters' pipeline against an in-process receiver: what reaches an exporter, with which
 //! trace; drops when a queue is full or a push fails; the flush at shutdown and its deadline.
+//! Retries are in `retries`.
 //!
 //! Each test installs its subscriber for its own thread and runs on a current-thread runtime, so
 //! the workers' tasks see the same subscriber and no test sees another's events.
@@ -27,6 +28,8 @@ use super::{ACCESS, AccessFloor, ExporterSpec, Reason, SPANS, Signal, Telemetry}
 use crate::Metrics;
 use crate::settings::{AccessLines, Export};
 
+mod retries;
+
 /// How the receiver answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Answer {
@@ -34,6 +37,13 @@ pub(crate) enum Answer {
     Take,
     /// This status.
     Refuse(u16),
+    /// This status to the first `times` pushes, with `Retry-After: <retry_after>` if given; then
+    /// 200.
+    Flaky {
+        status: u16,
+        times: usize,
+        retry_after: Option<u64>,
+    },
     /// Never: it reads the request and holds the connection.
     Hang,
 }
@@ -58,13 +68,25 @@ impl Receiver {
                     let service = hyper::service::service_fn(move |_request| {
                         let counted = Arc::clone(&counted);
                         async move {
-                            counted.fetch_add(1, Ordering::SeqCst);
+                            let count = counted.fetch_add(1, Ordering::SeqCst) + 1;
+                            let mut response = http::Response::new(Full::new(Bytes::new()));
                             let status = match answer {
-                                Answer::Take => 200,
                                 Answer::Refuse(status) => status,
+                                Answer::Flaky {
+                                    status,
+                                    times,
+                                    retry_after,
+                                } if count <= times => {
+                                    if let Some(seconds) = retry_after {
+                                        response
+                                            .headers_mut()
+                                            .insert("retry-after", seconds.into());
+                                    }
+                                    status
+                                }
+                                Answer::Take | Answer::Flaky { .. } => 200,
                                 Answer::Hang => std::future::pending().await,
                             };
-                            let mut response = http::Response::new(Full::new(Bytes::new()));
                             *response.status_mut() = http::StatusCode::from_u16(status).unwrap();
                             Ok::<_, Infallible>(response)
                         }
@@ -354,25 +376,8 @@ async fn a_full_queue_drops_and_counts_and_never_waits() {
     telemetry
         .shutdown(Instant::now() + Duration::from_millis(100))
         .await;
-    // The two still queued at the deadline count as dropped at shutdown.
-    assert_eq!(sink.counts.dropped_of(Signal::Logs, Reason::Shutdown), 2);
-}
-
-#[tokio::test]
-async fn a_refused_push_is_dropped_and_counted() {
-    let receiver = Receiver::start(Answer::Refuse(503)).await;
-    let recorder = Recorder::new(&receiver, ALL);
-    let (telemetry, _guard) = install(recorder.clone(), held(64));
-    for i in 0..3 {
-        tracing::error!(i, "failing");
-    }
-    telemetry.shutdown(soon()).await;
-    let sink = telemetry.sink("rec").unwrap();
-    assert_eq!(sink.counts.dropped_of(Signal::Logs, Reason::Failed), 3);
-    assert_eq!(sink.counts.exported_of(Signal::Logs), 0);
-    // The worker's own warning about it is not exported.
-    assert_eq!(recorder.logs().len(), 3);
-    assert!(recorder.logs().iter().all(|log| log.target != super::OWN));
+    // The two still queued at the deadline, and the one being sent, count as dropped at shutdown.
+    assert_eq!(sink.counts.dropped_of(Signal::Logs, Reason::Shutdown), 3);
 }
 
 #[tokio::test]
