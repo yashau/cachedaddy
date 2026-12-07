@@ -114,7 +114,9 @@ value: [*Response headers*](/reference/response-headers).
 The access line (target `cachedaddy::access`) has `method`, `host`, `path` (without the query,
 which may hold tokens), `status`, `bytes` sent, `complete` (false when the body failed or the
 client left; a body that sent its whole `Content-Length` is complete, though hyper's HTTP/1 path
-stops polling it there), `duration_ms`, `cache`, `result` (the handler's `Outcome`: `hit`, `miss`,
+stops polling it there), `duration_ms`, `ttfb_ms` (from the request's arrival until its response
+head was ready, at most `duration_ms`; the rest of `duration_ms` is sending the body; absent when
+the client left before there was a response), `cache`, `result` (the handler's `Outcome`: `hit`, `miss`,
 `revalidated`, `stale`, `coalesced`, `negative`, `pass`, `synthesised`, `filtered` or `withheld` (a minimum release age's), or `error`; for a request
 the router answers itself `no_route`, `not_allowed` (a path no rule of the cache allows, R13),
 `forbidden`, `unauthorized`, `limited` (refused credentials, 429), `rejected` (method, `Host`, request body), `unavailable` or `error`;

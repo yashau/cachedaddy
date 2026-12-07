@@ -119,6 +119,10 @@ async fn a_client_leaving_before_the_head_still_gets_a_line_and_a_point() {
         assert!(line.contains(field), "{field} missing from {line}");
     }
     assert!(!line.contains("\"status\""), "no status was sent: {line}");
+    assert!(
+        !line.contains("ttfb_ms"),
+        "no response head was ready: {line}"
+    );
     let metrics = send(server.admin_address(), &get("localhost", "/metrics")).await;
     let point = metrics
         .body
@@ -236,6 +240,61 @@ async fn a_streamed_body_sent_whole_is_complete_on_http1_and_http2() {
     }
 }
 
+/// Sends `one,` at once and `two` after [`SLOW_GAP`].
+#[derive(Debug)]
+struct SlowTail;
+
+/// How long [`SlowTail`]'s body waits between its two chunks.
+const SLOW_GAP: Duration = Duration::from_millis(200);
+
+impl Handler for SlowTail {
+    fn serve(&self, _: Arc<Route>, _: Request, _: Plan) -> BoxFuture<'static, Result<Response>> {
+        Box::pin(async move {
+            let body = crate::fetch::stream::unfold(0_u8, |sent| async move {
+                match sent {
+                    0 => Some((Ok(Bytes::from_static(b"one,")), 1)),
+                    1 => {
+                        tokio::time::sleep(SLOW_GAP).await;
+                        Some((Ok(Bytes::from_static(b"two")), 2))
+                    }
+                    _ => None,
+                }
+            });
+            let mut response = Response::new(Body::stream(body));
+            response
+                .headers_mut()
+                .insert(header::CONTENT_LENGTH, HeaderValue::from(7u64));
+            Ok(response)
+        })
+    }
+}
+
+/// A number field of an access line.
+fn number(line: &str, name: &str) -> Option<f64> {
+    let line: serde_json::Value = serde_json::from_str(line).unwrap();
+    line["fields"][name].as_f64()
+}
+
+#[tokio::test]
+async fn the_access_line_times_the_response_head_apart_from_the_body() {
+    let (captured, _logging) = capture();
+    let server = start_with(Listener::new(local()), caches(), Arc::new(SlowTail)).await;
+    let address = server.addresses().await[0];
+    let reply = send(address, &get("npm.example.org", "/slow")).await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.body, "one,two");
+    let lines = access_lines(&captured, 1).await;
+    assert_eq!(lines.len(), 1, "{lines:#?}");
+    let line = &lines[0];
+    let ttfb = number(line, "ttfb_ms").unwrap_or_else(|| panic!("no ttfb_ms in {line}"));
+    let duration = number(line, "duration_ms").unwrap();
+    assert!(ttfb >= 0.0 && ttfb <= duration, "{line}");
+    // The head was ready before the body's slow tail, which only the duration includes.
+    let gap = SLOW_GAP.as_secs_f64() * 1000.0;
+    assert!(duration - ttfb >= gap * 0.9, "{line}");
+    assert!(ttfb < gap, "{line}");
+}
+
 #[tokio::test]
 async fn every_request_gets_one_access_line() {
     let captured = Captured::default();
@@ -280,6 +339,7 @@ async fn every_request_gets_one_access_line() {
         &format!("\"bytes\":{}", reply.body.len()),
         "\"complete\":true",
         "\"duration_ms\":",
+        "\"ttfb_ms\":",
         "\"cache\":\"npm\"",
         "\"client\":\"127.0.0.1\"",
         "\"trace_id\":\"4bf92f3577b34da6a3ce929d0e0e4736\"",

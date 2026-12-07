@@ -82,6 +82,9 @@ async fn a_request_is_one_trace_of_request_lookup_fetch_upstream_and_write_spans
     ] {
         assert_eq!(text(first, key), wanted, "{key}");
     }
+    // The access line's `ttfb_ms`, which the access tests time against the body.
+    let ttfb = text(first, "cachedaddy.ttfb_ms");
+    assert!(ttfb.parse::<f64>().is_ok_and(|ms| ms > 0.0), "{ttfb:?}");
     assert_eq!(text(second, "cachedaddy.result"), "hit");
     assert_ne!(second.trace_id, first.trace_id);
     assert_eq!(second.parent_id, None);

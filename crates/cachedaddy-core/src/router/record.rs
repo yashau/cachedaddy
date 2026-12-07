@@ -55,6 +55,7 @@ impl Tap for Record {
             .outcome
             .and_then(|outcome| outcome.upstream)
             .map(|upstream| upstream.as_secs_f64() * 1000.0);
+        let ttfb_ms = self.ttfb.map(|ttfb| ttfb.as_secs_f64() * 1000.0);
         let served = self.note.served.as_ref();
         let key = served.map(|served| served.key.as_str());
         let fetched_at_ms = served.and_then(|served| unix_ms(served.fetched_at?));
@@ -70,6 +71,7 @@ impl Tap for Record {
             span.record("http.response.body.size", self.bytes);
             span.record("cachedaddy.result", result);
             span.record("cachedaddy.complete", complete);
+            span.record("cachedaddy.ttfb_ms", ttfb_ms);
             match self.status {
                 Some(status) if status >= 500 => {
                     span.record("error.type", status.to_string());
@@ -92,6 +94,7 @@ impl Tap for Record {
             bytes = self.bytes,
             complete,
             duration_ms = elapsed.as_secs_f64() * 1000.0,
+            ttfb_ms,
             cache = cache.unwrap_or(""),
             result,
             upstream_ms,
