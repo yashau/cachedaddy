@@ -93,15 +93,28 @@ machine.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/perf-dark.svg">
-  <img src="docs/assets/perf-light.svg" alt="Warm hits over plain HTTP, throughput per CPU-second, nginx at 100% and cachedaddy as a share of it: 1000 MB file 88% with 1 stream and 88% with 32; a CI-shaped mix of sizes 80%; 10 KiB files 73% with 1 client and 72% with 32; the target is 80%" width="580">
+  <img src="docs/assets/perf-light.svg" alt="Warm hits over plain HTTP, throughput per CPU-second, nginx at 100% and cachedaddy as a share of it: 1000 MB file 79% with 1 stream and 76% with 32; a CI-shaped mix of sizes 68%; 10 KiB files 71% with 1 client and 69% with 32; the target is 80%" width="580">
 </picture>
 
-Large files and the CI-shaped mix meet the 80% target; small files don't yet.¹ Method and raw
-numbers: [Serving a hit](docs/src/content/docs/concepts/request-path.mdx).
+No case meets the 80% target yet: large files come closest, at 79% and 76%, and the CI-shaped
+mix and small files are at 68 to 71%.¹ Against nginx doing a cache's work, as a caching proxy
+with a JSON access line per request to the journal, cachedaddy uses about as much CPU per hit:
 
-<sub>¹ nginx sends a static file. On every hit cachedaddy also routes the request to its cache
-and protocol, looks the entry up and checks its freshness, pins it and records the read for
-eviction, and writes a metric point and a JSON access line.</sub>
+| Warm hits, plain HTTP, per CPU-second | nginx caching proxy, as % of nginx static | cachedaddy, as % of the nginx caching proxy |
+|---|---|---|
+| 1000 MB file, 1 stream | 80% | 98% |
+| 1000 MB file, 32 streams | 79% | 95% |
+| CI-shaped mix of sizes, 32 clients | 76% | 88% |
+| 10 KiB files, 1 client | 68% | 104% |
+| 10 KiB files, 32 clients | 72% | 96% |
+
+Averages of three runs on the [reference setup](tests/load/README.md#reference-setup-for-the-nginx-comparison).
+Method, what each server does per hit, and raw numbers:
+[Performance](docs/src/content/docs/concepts/performance.mdx).
+
+<sub>¹ nginx sends a static file, with its access log off. On every hit cachedaddy also routes the
+request to its cache and protocol, looks the entry up and checks its freshness, pins it and
+records the read for eviction, and writes a metric point and a JSON access line.</sub>
 
 ## 📈 Built for ops
 

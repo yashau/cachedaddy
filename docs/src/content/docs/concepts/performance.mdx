@@ -11,8 +11,8 @@ import perfDark from "../../../../assets/perf-dark.svg";
 Warm hits over plain HTTP, as throughput per CPU-second, with nginx serving the same file on
 the same machine at 100%. The target is 80%; the method and the raw numbers follow.
 
-<img src={perfLight.src} class="dark:hidden" width="580" alt="Warm hits over plain HTTP, throughput per CPU-second, nginx at 100% and cachedaddy as a share of it: 1000 MB file 88% with 1 stream and 88% with 32; a CI-shaped mix of sizes 80%; 10 KiB files 73% with 1 client and 72% with 32; the target is 80%" />
-<img src={perfDark.src} class="hidden dark:block" width="580" alt="Warm hits over plain HTTP, throughput per CPU-second, nginx at 100% and cachedaddy as a share of it: 1000 MB file 88% with 1 stream and 88% with 32; a CI-shaped mix of sizes 80%; 10 KiB files 73% with 1 client and 72% with 32; the target is 80%" />
+<img src={perfLight.src} class="dark:hidden" width="580" alt="Warm hits over plain HTTP, throughput per CPU-second, nginx at 100% and cachedaddy as a share of it: 1000 MB file 79% with 1 stream and 76% with 32; a CI-shaped mix of sizes 68%; 10 KiB files 71% with 1 client and 69% with 32; the target is 80%" />
+<img src={perfDark.src} class="hidden dark:block" width="580" alt="Warm hits over plain HTTP, throughput per CPU-second, nginx at 100% and cachedaddy as a share of it: 1000 MB file 79% with 1 stream and 76% with 32; a CI-shaped mix of sizes 68%; 10 KiB files 71% with 1 client and 69% with 32; the target is 80%" />
 
 **Serving a hit.** Nothing is hashed or checked again: an object was verified once, before its
 commit, and the store keeps it under that digest. A store whose objects are local files hands
@@ -94,23 +94,60 @@ exchange*). Small files are
 the open gap: the request's own work (routing, the lookup, the access line's JSON, the metric
 point) costs about as much again as the kernel's, the access line alone a fifth of it.
 
-The latest comparison (at 1406b4c, [tests/load/ab.sh](https://github.com/yashau/cachedaddy/blob/main/tests/load/ab.sh)): cachedaddy and nginx
-each pinned to the same 4 CPUs of one host, ten alternating rounds (two runs of five), medians;
-per CPU-second of the server, plain HTTP. The README's chart shows the ratio of the medians,
-rounded down; the last column is the range of the rounds' own ratios, which shows how much a
-single round moves:
+The latest comparison (at 98f75ec, [tests/load/ab.sh](https://github.com/yashau/cachedaddy/blob/main/tests/load/ab.sh)) was taken on the
+[reference setup](https://github.com/yashau/cachedaddy/blob/main/tests/load/README.md#reference-setup-for-the-nginx-comparison):
+two 8-vCPU virtual machines on one otherwise quiet host, a virtual CPU model of x86-64-v3 with
+the crypto extensions, each server pinned to the same 4 CPUs, plain HTTP, warm hits. It is three
+runs, each with a fresh server and five alternating rounds; per run, the ratio of the servers'
+medians per CPU-second. The README's chart shows the average of the three runs' ratios, rounded
+down. The throughput columns are the runs' medians averaged; `runs` is the range of the three
+runs' ratios, and `rounds` that of the fifteen single rounds, which shows how much one round moves:
 
-| Warm hits, plain HTTP | cachedaddy | nginx | cachedaddy / nginx | rounds |
-|---|---|---|---|---|
-| 1000 MB file, 1 stream | 21,306 MB | 24,138 MB | 88.3% | 77-97% |
-| 1000 MB file, 32 streams | 19,541 MB | 22,020 MB | 88.7% | 84-96% |
-| a mix of sizes shaped like CI traffic (`mix-plain-N`), 32 clients | 13,149 MB | 16,298 MB | 80.7% | 71-89% |
-| 10 KiB file, 1 client | 27,108 requests | 36,692 requests | 73.9% | 63-97% |
-| 10 KiB file, 32 clients | 29,996 requests | 41,341 requests | 72.6% | 65-77% |
+| Warm hits, plain HTTP | cachedaddy | nginx | cachedaddy / nginx | runs | rounds |
+|---|---|---|---|---|---|
+| 1000 MB file, 1 stream | 22,415 MB | 28,344 MB | 79.1% | 74.5-81.4% | 63-94% |
+| 1000 MB file, 32 streams | 16,859 MB | 22,212 MB | 76.0% | 72.5-78.2% | 67-86% |
+| a mix of sizes shaped like CI traffic (`mix-plain-N`), 32 clients | 11,857 MB | 17,411 MB | 68.2% | 64.5-71.9% | 61-77% |
+| 10 KiB file, 1 client | 29,558 requests | 41,381 requests | 71.5% | 68.9-75.0% | 58-82% |
+| 10 KiB file, 32 clients | 22,535 requests | 32,361 requests | 69.6% | 68.8-70.2% | 64-74% |
 
-Large files and the mix meet the 80% target; small files do not yet. TLS was left out of this
-comparison: on that CPU model nginx's OpenSSL takes a slow AES-GCM path, so a lead there says more
-about the CPU than about either server.
+No case meets the 80% target on this setup yet. These numbers are lower than an earlier chart's
+(88% for large files, 80% for the mix): the commit that chart was taken at measures the same as
+this one on these hosts, so the difference is the hosts that chart was measured on, which were
+not recorded. The reference setup exists so that the next comparison is taken on the same ones.
+Every response was a 200, and no access line was dropped (`cachedaddy.log.dropped`). TLS is left
+out: on this CPU model nginx's OpenSSL takes a slow AES-GCM path, so a lead there says more about
+the CPU than about either server.
+
+nginx above sends a static file with its access log off: the ceiling, and the basis of the
+target. Beside it, nginx as a caching reverse proxy in front of the same origin
+(`nginx-cache`: `proxy_cache` on the same disk as cachedaddy's store, every measured response a
+cache HIT, a JSON access line per request to the journal as cachedaddy writes its own), and the
+same proxy with its access log off:
+
+| Warm hits, plain HTTP | nginx caching proxy | its share of nginx static | cachedaddy / nginx caching proxy | without the proxy's access log: its share of static | cachedaddy / it |
+|---|---|---|---|---|---|
+| 1000 MB file, 1 stream | 22,736 MB | 80.2% (78.4-81.3) | 98.6% (91.7-103.8) | 85.4% | 92.6% |
+| 1000 MB file, 32 streams | 17,689 MB | 79.7% (77.6-82.2) | 95.3% (93.4-97.4) | 79.2% | 95.9% |
+| mix, 32 clients | 13,344 MB | 76.7% (74.7-79.5) | 88.9% (85.0-91.2) | 78.8% | 86.6% |
+| 10 KiB file, 1 client | 28,273 requests | 68.4% (66.1-69.6) | 104.5% (101.6-107.8) | 87.6% | 81.7% |
+| 10 KiB file, 32 clients | 23,451 requests | 72.5% (72.0-73.2) | 96.1% (95.5-97.1) | 87.7% | 79.6% |
+
+Averages of the three runs, their range in brackets. What each does per warm hit:
+
+- **nginx caching proxy:** parses the request, hashes its cache key and looks it up in shared
+  memory, opens the cached file (its open-file cache is off, as by default), sends the stored
+  head and the body with `sendfile`, and writes the access line. Nothing is checked against a
+  digest, there is no per-response metric, and recency is an update of the entry in shared memory.
+- **cachedaddy:** parses the request, routes it to its cache and protocol, looks the entry up and
+  checks its freshness, pins it and records the read for eviction, sends the head and the body
+  with `sendfile` from a file it keeps open, records a metric point, and writes the access line.
+  Nothing is checked against a digest either: an object is verified once, when it is stored.
+
+Both write every line to the journal, cachedaddy through standard output and nginx through
+syslog, and the journal kept about 87% of cachedaddy's lines and 77% of nginx's: it discards a
+unit's lines past its rate limit (10,000 per 30 seconds by default) after the server has paid for
+them. cachedaddy dropped none of its own.
 
 Where a small hit's CPU goes, from a profile of every process on the 4 CPUs (`profile.sh` with
 `LOAD_PROFILE_CPUS`), 32 clients of warm 10 KiB hits: nginx about 23 µs per request (8 in user
