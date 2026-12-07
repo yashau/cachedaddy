@@ -88,9 +88,12 @@ Usage: cachedaddy meta export [OPTIONS] --config <CONFIG>
 | Flag | Meaning |
 |---|---|
 | `--config <CONFIG>` | The configuration file; its `[metadata]` names the store. Required. |
-| `--output <OUTPUT>` | The dump to write; `-` or absent is standard output. Never overwrites a file. |
+| `--output <OUTPUT>` | The dump to write; `-` or absent is standard output. Never overwrites a file, and creates it mode 0600 (its owner's alone, whatever the umask): the dump holds the ACME keys. |
 
 Offline: stop the server first. The counts of what was exported go to standard error.
+
+Both `meta` commands open the store with the configuration's secrets, as `serve` does: a
+PostgreSQL `password` or `url`, written inline or read from its `_file`.
 
 ## meta import
 

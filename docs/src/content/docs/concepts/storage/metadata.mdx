@@ -194,9 +194,11 @@ export, upgrade, import. Schema changes within a backend are migrations run at s
 (PostgreSQL's, above).
 
 `cachedaddy meta export --config <path> [--output <file>|-]` writes the store `[metadata]` names
-(standard output by default; a file is never overwritten, and one an export fails to finish is
-removed), and `cachedaddy meta import --config <path> --input <file>|-` reads a dump into a new
-store and refuses one that exists. They are generic over the backend: the `MetadataStore` trait
+(standard output by default; a file is never overwritten, is created mode 0600 on Unix whatever
+the umask, since the dump holds the ACME keys, and is removed if the export fails to finish), and
+`cachedaddy meta import --config <path> --input <file>|-` reads a dump into a new store and
+refuses one that exists. Both open the store from `[metadata]` as written, with its secrets (a
+PostgreSQL `password` or `url`, inline or from a `_file`), as `serve` does. They are generic over the backend: the `MetadataStore` trait
 does not carry the dump; each backend crate provides `export` and `import` beside its store, and
 the binary dispatches on `type`; another `type` fails with "export/import not implemented for
 &lt;type>". For redb both are offline, with the server stopped (a running server holds the file's

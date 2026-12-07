@@ -80,7 +80,7 @@ enum MetaCommand {
         /// The configuration file.
         #[arg(long)]
         config: PathBuf,
-        /// The dump to write; `-` or absent is standard output.
+        /// The dump to write; `-` or absent is standard output. A file is created mode 0600.
         #[arg(long)]
         output: Option<PathBuf>,
     },
@@ -171,11 +171,12 @@ fn meta_command(command: MetaCommand) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let backend = &loaded.config.metadata;
+    // As written, with its secrets: `config.metadata` has them redacted.
+    let section = &loaded.plugins.metadata_section;
     let (done, result) = if import {
-        ("imported", meta::import_from(backend, &target))
+        ("imported", meta::import_from(section, &target))
     } else {
-        ("exported", meta::export_to(backend, &target))
+        ("exported", meta::export_to(section, &target))
     };
     match result {
         Ok(counts) => {
