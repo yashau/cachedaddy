@@ -66,7 +66,9 @@ spool is also what waiting clients read). Then:
   ([*Short of room*](/concepts/eviction/overview)). A file a day old is removed.
   Its probe checks that the objects directory is there; its room is the filesystem's
   (`statvfs`: its size, and what an unprivileged process can still write), so the spool and the
-  metadata store on the same disk count too.
+  metadata store on the same disk count too. Its filesystem errors name what it tried and the
+  path, such as `blob store: cannot create /var/lib/cachedaddy/blobs/tmp: Permission denied (os
+  error 13)` when the server's user cannot write the directory, at startup and after.
 - **S3-compatible** (`cachedaddy-blob-s3`, `type = "s3"`): see [*S3 blob store*](/concepts/storage/s3).
 
 Both keep an object under the same key, so a filesystem store's `sha256/` directory copied into a

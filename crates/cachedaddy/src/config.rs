@@ -534,6 +534,12 @@ impl Plugins {
 pub struct MetadataSection(Table);
 
 impl MetadataSection {
+    /// `[metadata]` as written: its `type` and the plugin's keys.
+    #[must_use]
+    pub fn new(table: Table) -> Self {
+        Self(table)
+    }
+
     /// A builder for the store, from `registry`; its `_file` secrets are read again.
     ///
     /// # Errors
@@ -549,6 +555,31 @@ impl MetadataSection {
                     .map(ToString::to_string)
                     .collect::<Vec<_>>()
                     .join("; ")
+            })
+    }
+
+    /// The store's `type`.
+    #[must_use]
+    pub fn type_name(&self) -> &str {
+        self.0
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    }
+
+    /// The plugin's settings as its factory reads them, `_file` secrets read again: the secrets
+    /// themselves, where [`Config::metadata`] has them redacted. For a command that opens the
+    /// store without its builder, as `meta export` and `meta import` do.
+    ///
+    /// # Errors
+    ///
+    /// If the settings no longer deserialise as `T` (a secret file gone), with why.
+    pub fn settings<T: DeserializeOwned>(&self) -> Result<T, String> {
+        let (_, settings) = split(self.0.clone(), &["type"]);
+        serde_path_to_error::deserialize(Files::new(Value::Table(settings), &mut Vec::new()))
+            .map_err(|error| match error.path().to_string().as_str() {
+                "." => error.inner().message().to_owned(),
+                path => format!("{path}: {}", error.inner().message()),
             })
     }
 }

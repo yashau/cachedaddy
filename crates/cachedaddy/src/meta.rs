@@ -6,12 +6,16 @@
 //! backend without one is refused with "export/import not implemented for <type>". redb's are
 //! offline (a running server holds the file's lock); PostgreSQL's export reads one snapshot, so it
 //! may run beside servers, and its import needs a store that holds nothing.
+//!
+//! The store is opened from `[metadata]` as written ([`MetadataSection`]), with its secrets (a
+//! password, a `url`, either from a `_file`), as `serve` opens it: the loaded configuration's
+//! settings have them redacted.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
-use cachedaddy::config::Backend;
+use cachedaddy::config::MetadataSection;
 
 /// What a dump held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,24 +77,20 @@ enum Store {
     Postgres(Box<cachedaddy_meta_pg::Config>),
 }
 
-#[cfg(any(feature = "meta-redb", feature = "meta-pg"))]
-fn settings<T: serde::de::DeserializeOwned>(backend: &Backend) -> Result<T, Error> {
-    backend
-        .settings
-        .clone()
-        .try_into()
-        .map_err(|error: toml::de::Error| Error::Settings(error.message().to_owned()))
-}
-
 impl Store {
-    fn of(backend: &Backend) -> Result<Self, Error> {
-        match backend.type_name.as_str() {
+    fn of(section: &MetadataSection) -> Result<Self, Error> {
+        match section.type_name() {
             #[cfg(feature = "meta-redb")]
             "redb" => Ok(Self::Redb(
-                settings::<cachedaddy_meta_redb::Config>(backend)?.path,
+                section
+                    .settings::<cachedaddy_meta_redb::Config>()
+                    .map_err(Error::Settings)?
+                    .path,
             )),
             #[cfg(feature = "meta-pg")]
-            "postgres" => Ok(Self::Postgres(Box::new(settings(backend)?))),
+            "postgres" => Ok(Self::Postgres(Box::new(
+                section.settings().map_err(Error::Settings)?,
+            ))),
             other => Err(Error::NotImplemented(other.to_owned())),
         }
     }
@@ -150,24 +150,26 @@ fn block_on<T>(work: impl Future<Output = T>) -> Result<T, Error> {
 }
 
 /// Writes the store as a dump to `out`. Blocking.
-pub fn export(backend: &Backend, out: impl Write) -> Result<Counts, Error> {
-    Store::of(backend)?.export(out)
+pub fn export(section: &MetadataSection, out: impl Write) -> Result<Counts, Error> {
+    Store::of(section)?.export(out)
 }
 
 /// Reads a dump into a new store; an existing one is never overwritten. Blocking.
-pub fn import(backend: &Backend, input: impl BufRead) -> Result<Counts, Error> {
-    Store::of(backend)?.import(input)
+pub fn import(section: &MetadataSection, input: impl BufRead) -> Result<Counts, Error> {
+    Store::of(section)?.import(input)
 }
 
 /// Exports to a file or standard output. A file is made new (an existing one is never
-/// overwritten) and removed again if the export fails, so a dump on disk is a whole one.
-pub fn export_to(backend: &Backend, target: &Target) -> Result<Counts, Error> {
+/// overwritten), readable and writable by its owner alone (mode 0600 on Unix, whatever the umask:
+/// the dump holds the ACME keys), and removed again if the export fails, so a dump on disk is a
+/// whole one.
+pub fn export_to(section: &MetadataSection, target: &Target) -> Result<Counts, Error> {
     // Refuse before touching the output: an unsupported backend leaves no empty file.
-    Store::of(backend)?;
+    Store::of(section)?;
     match target {
         Target::Stdio => {
             let mut stdout = io::stdout().lock();
-            let counts = export(backend, &mut stdout)?;
+            let counts = export(section, &mut stdout)?;
             stdout.flush().map_err(|source| Error::File {
                 path: PathBuf::from("<stdout>"),
                 source,
@@ -179,12 +181,12 @@ pub fn export_to(backend: &Backend, target: &Target) -> Result<Counts, Error> {
                 path: path.clone(),
                 source,
             };
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
-                .map_err(file_error)?;
-            let result = export(backend, &mut file)
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            let mut file = options.open(path).map_err(file_error)?;
+            let result = export(section, &mut file)
                 .and_then(|counts| file.sync_all().map(|()| counts).map_err(file_error));
             drop(file);
             if result.is_err() {
@@ -196,16 +198,16 @@ pub fn export_to(backend: &Backend, target: &Target) -> Result<Counts, Error> {
 }
 
 /// Imports from a file or standard input.
-pub fn import_from(backend: &Backend, target: &Target) -> Result<Counts, Error> {
-    Store::of(backend)?;
+pub fn import_from(section: &MetadataSection, target: &Target) -> Result<Counts, Error> {
+    Store::of(section)?;
     match target {
-        Target::Stdio => import(backend, io::stdin().lock()),
+        Target::Stdio => import(section, io::stdin().lock()),
         Target::File(path) => {
             let file = File::open(path).map_err(|source| Error::File {
                 path: path.clone(),
                 source,
             })?;
-            import(backend, BufReader::new(file))
+            import(section, BufReader::new(file))
         }
     }
 }
@@ -223,12 +225,9 @@ mod tests {
 
     use super::*;
 
-    fn backend(type_name: &str, path: &Path) -> Backend {
-        let settings = format!("path = {:?}", path.to_str().unwrap());
-        Backend {
-            type_name: type_name.to_owned(),
-            settings: settings.parse().unwrap(),
-        }
+    fn backend(type_name: &str, path: &Path) -> MetadataSection {
+        let section = format!("type = {type_name:?}\npath = {:?}", path.to_str().unwrap());
+        MetadataSection::new(section.parse().unwrap())
     }
 
     fn key(cache: &str, key: &str) -> EntryKey {
@@ -330,6 +329,21 @@ mod tests {
         );
     }
 
+    /// It holds the ACME keys: no one but its owner reads it, under the usual umask (022) too.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dump_file_is_its_owners_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("from.redb");
+        populate(&from).await;
+        let dump = dir.path().join("dump.jsonl");
+        export_to(&backend("redb", &from), &Target::File(dump.clone())).unwrap();
+        let mode = fs::metadata(&dump).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "the dump's mode is {mode:04o}");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_import_refuses_to_overwrite_a_store() {
         let dir = tempfile::tempdir().unwrap();
@@ -389,11 +403,81 @@ mod tests {
         );
     }
 
+    /// `[metadata]` as `cachedaddy meta` reads it: from a configuration file, loaded, whose
+    /// `[metadata]` is `metadata`.
+    #[cfg(all(feature = "meta-pg", feature = "blob-fs", unix))]
+    fn loaded(dir: &Path, metadata: &str) -> MetadataSection {
+        let mut config = toml::Table::new();
+        let blob = format!(
+            "type = \"fs\"\npath = {:?}",
+            dir.join("blobs").to_str().unwrap()
+        );
+        config.insert(
+            "blob".to_owned(),
+            blob.parse::<toml::Table>().unwrap().into(),
+        );
+        config.insert(
+            "metadata".to_owned(),
+            metadata.parse::<toml::Table>().unwrap().into(),
+        );
+        let path = dir.join("config.toml");
+        fs::write(&path, config.to_string()).unwrap();
+        let registry = cachedaddy::registry::Registry::compiled_in();
+        cachedaddy::config::load(&path, std::iter::empty(), &registry)
+            .unwrap()
+            .plugins
+            .metadata_section
+    }
+
+    /// A file holding `secret`, readable by its owner alone (as a secret file must be).
+    #[cfg(all(feature = "meta-pg", feature = "blob-fs", unix))]
+    fn secret_file(path: &Path, secret: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        fs::write(path, format!("{secret}\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    /// PostgreSQL is opened with the configuration's secrets, a password from a file and a `url`
+    /// alike, not the redacted ones the loaded configuration shows.
+    #[cfg(all(feature = "meta-pg", feature = "blob-fs", unix))]
+    #[test]
+    fn postgres_is_opened_with_the_configurations_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let password = dir.path().join("password");
+        secret_file(&password, "s3cret");
+        let section = loaded(
+            dir.path(),
+            &format!(
+                "type = \"postgres\"\nhost = \"db.example.org\"\npassword_file = {:?}",
+                password.to_str().unwrap()
+            ),
+        );
+        let Ok(Store::Postgres(config)) = Store::of(&section) else {
+            panic!("not opened as PostgreSQL");
+        };
+        assert_eq!(
+            config.password.as_ref().map(cachedaddy_api::Secret::expose),
+            Some("s3cret")
+        );
+        let url = "postgres://cachedaddy:s3cret@db.example.org/cache";
+        let dir = tempfile::tempdir().unwrap();
+        let section = loaded(dir.path(), &format!("type = \"postgres\"\nurl = {url:?}"));
+        let Ok(Store::Postgres(config)) = Store::of(&section) else {
+            panic!("not opened as PostgreSQL");
+        };
+        assert_eq!(
+            config.url.as_ref().map(cachedaddy_api::Secret::expose),
+            Some(url)
+        );
+    }
+
     /// Through the commands: redb exported to a file, imported into PostgreSQL (`type =
-    /// "postgres"`), exported from it and imported into a new redb store, which then answers as
-    /// the first did; the PostgreSQL store, now holding entries, refuses a second import. Needs a
-    /// server, as `cachedaddy_meta_pg::testing` says.
-    #[cfg(feature = "meta-pg")]
+    /// "postgres"`, loaded from a configuration file with the password in a `password_file`
+    /// where the environment gives one), exported from it and imported into a new redb store,
+    /// which then answers as the first did; the PostgreSQL store, now holding entries, refuses a
+    /// second import. Needs a server, as `cachedaddy_meta_pg::testing` says.
+    #[cfg(all(feature = "meta-pg", feature = "blob-fs", unix))]
     #[test]
     fn a_dump_moves_from_redb_to_postgres_and_back() {
         use cachedaddy_meta_pg::testing::{Scratch, skip};
@@ -407,13 +491,18 @@ mod tests {
         let from = dir.path().join("from.redb");
         runtime().block_on(populate(&from));
         let scratch = Scratch::new();
-        let pg = Backend {
-            type_name: "postgres".to_owned(),
-            settings: match toml::Value::try_from(scratch.connection()).unwrap() {
-                toml::Value::Table(table) => table,
-                other => panic!("{other:?}"),
-            },
+        let toml::Value::Table(mut settings) = toml::Value::try_from(scratch.connection()).unwrap()
+        else {
+            panic!("the connection is not a table");
         };
+        settings.insert("type".to_owned(), "postgres".into());
+        // A wrong password fails the login even where the environment holds the right one.
+        if let Ok(password) = std::env::var("PGPASSWORD") {
+            let file = dir.path().join("pg-password");
+            secret_file(&file, &password);
+            settings.insert("password_file".to_owned(), file.to_str().unwrap().into());
+        }
+        let pg = loaded(dir.path(), &settings.to_string());
         let first = dir.path().join("first.jsonl");
         assert_eq!(
             export_to(&backend("redb", &from), &Target::File(first.clone())).unwrap(),
