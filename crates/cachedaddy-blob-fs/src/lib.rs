@@ -136,8 +136,8 @@ impl FsBlobStore {
         blocking(move || {
             let objects = root.join("sha256");
             let tmp_root = root.join("tmp");
-            fs::create_dir_all(&objects)?;
-            fs::create_dir_all(&tmp_root)?;
+            fs::create_dir_all(&objects).map_err(at("create", &objects))?;
+            fs::create_dir_all(&tmp_root).map_err(at("create", &tmp_root))?;
             sweep(&tmp_root)?;
             let (tmp, lock) = claim_tmp(&tmp_root)?;
             let id = tmp
@@ -185,7 +185,8 @@ impl FsBlobStore {
             .write(true)
             .create_new(true)
             .open(temp.path())
-            .await?;
+            .await
+            .map_err(at("create", temp.path()))?;
         let mut received = 0u64;
         while let Some(chunk) = next(&mut body).await {
             let chunk = chunk?;
@@ -202,8 +203,8 @@ impl FsBlobStore {
                 "the body of {digest:?} ended after {received} of {size} bytes"
             )));
         }
-        file.flush().await?;
-        file.sync_all().await?;
+        file.flush().await.map_err(at("write", temp.path()))?;
+        file.sync_all().await.map_err(at("sync", temp.path()))?;
         drop(file);
 
         let from = temp.path().to_owned();
@@ -214,12 +215,13 @@ impl FsBlobStore {
     }
 
     async fn get_inner(&self, digest: Digest, range: ByteRange) -> Result<ByteStream> {
-        let mut file = match tokio::fs::File::open(self.path_of(digest)).await {
+        let path = self.path_of(digest);
+        let mut file = match tokio::fs::File::open(&path).await {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(Error::NotFound),
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(at("open", &path)(error).into()),
         };
-        let size = file.metadata().await?.len();
+        let size = file.metadata().await.map_err(at("stat", &path))?.len();
         let end = range.end.map_or(size, |end| end.min(size));
         if range.start > size || range.end.is_some_and(|end| end < range.start) {
             return Err(Error::Invalid(format!(
@@ -228,7 +230,9 @@ impl FsBlobStore {
         }
         let length = end.saturating_sub(range.start);
         if range.start > 0 {
-            file.seek(SeekFrom::Start(range.start)).await?;
+            file.seek(SeekFrom::Start(range.start))
+                .await
+                .map_err(at("read", &path))?;
         }
         Ok(ByteStream::new(ReaderStream::with_capacity(
             file.take(length),
@@ -320,10 +324,12 @@ impl BlobStore for FsBlobStore {
                 }));
             }
             let path = self.path_of(digest);
-            let opened = tokio::task::spawn_blocking(move || {
-                let file = File::open(path)?;
-                let size = file.metadata()?.len();
-                Ok::<_, io::Error>((file, size))
+            let (path, opened) = tokio::task::spawn_blocking(move || {
+                let opened = File::open(&path).and_then(|file| {
+                    let size = file.metadata()?.len();
+                    Ok((file, size))
+                });
+                (path, opened)
             })
             .await
             .map_err(io::Error::other)?;
@@ -334,7 +340,7 @@ impl BlobStore for FsBlobStore {
                     Ok(Some(LocalBlob { file, size }))
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Err(Error::NotFound),
-                Err(error) => Err(error.into()),
+                Err(error) => Err(at("open", &path)(error).into()),
             }
         })
     }
@@ -342,8 +348,11 @@ impl BlobStore for FsBlobStore {
     fn delete(&self, digest: Digest) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             self.forget(digest);
-            match tokio::fs::remove_file(self.path_of(digest)).await {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
+            let path = self.path_of(digest);
+            match tokio::fs::remove_file(&path).await {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                    Err(at("remove", &path)(error).into())
+                }
                 _ => Ok(()),
             }
         })
@@ -364,7 +373,11 @@ impl BlobStore for FsBlobStore {
     /// The objects directory is there and is a directory.
     fn probe(&self) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
-            if tokio::fs::metadata(&self.objects).await?.is_dir() {
+            if tokio::fs::metadata(&self.objects)
+                .await
+                .map_err(at("stat", &self.objects))?
+                .is_dir()
+            {
                 Ok(())
             } else {
                 Err(Error::Invalid(format!(
@@ -381,11 +394,12 @@ impl BlobStore for FsBlobStore {
     fn space(&self) -> BoxFuture<'_, Result<Option<Space>>> {
         let objects = self.objects.clone();
         Box::pin(blocking(move || {
-            let stat = rustix::fs::statvfs(&objects)?;
+            let stat_error = |error: rustix::io::Errno| at("stat", &objects)(error.into());
+            let stat = rustix::fs::statvfs(&objects).map_err(stat_error)?;
             Ok(Some(Space {
                 total: stat.f_blocks.saturating_mul(stat.f_frsize),
                 available: stat.f_bavail.saturating_mul(stat.f_frsize),
-                device: Some(rustix::fs::stat(&objects)?.st_dev),
+                device: Some(rustix::fs::stat(&objects).map_err(stat_error)?.st_dev),
             }))
         }))
     }
@@ -409,7 +423,7 @@ async fn size_of(path: &Path) -> Result<Option<u64>> {
         Ok(metadata) if metadata.is_file() => Ok(Some(metadata.len())),
         Ok(_) => Err(Error::Invalid(format!("{} is not a file", path.display()))),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
+        Err(error) => Err(at("stat", path)(error).into()),
     }
 }
 
@@ -420,9 +434,9 @@ fn commit(from: &Path, to: &Path, objects: &Path) -> io::Result<()> {
     let grandparent = parent.parent().expect("an object path has two parents");
     let created = !parent.exists();
     if created {
-        fs::create_dir_all(parent)?;
+        fs::create_dir_all(parent).map_err(at("create", parent))?;
     }
-    fs::rename(from, to)?;
+    fs::rename(from, to).map_err(at("move a file into", parent))?;
     sync_dir(parent)?;
     if created {
         sync_dir(grandparent)?;
@@ -432,7 +446,9 @@ fn commit(from: &Path, to: &Path, objects: &Path) -> io::Result<()> {
 }
 
 fn sync_dir(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
+    File::open(dir)
+        .and_then(|file| file.sync_all())
+        .map_err(at("sync", dir))
 }
 
 /// A temporary file removed when dropped, unless kept: a failed or cancelled put leaves nothing.
@@ -463,24 +479,26 @@ impl Drop for TempFile {
 /// Removes every temporary directory under `tmp_root` that no open store holds: those whose
 /// `<id>.lock` can be locked, and those with no lock file at all (a sweep that crashed half way).
 fn sweep(tmp_root: &Path) -> io::Result<()> {
-    for dir_entry in fs::read_dir(tmp_root)? {
-        let dir_entry = dir_entry?;
+    for dir_entry in fs::read_dir(tmp_root).map_err(at("read", tmp_root))? {
+        let dir_entry = dir_entry.map_err(at("read", tmp_root))?;
         let path = dir_entry.path();
         if path.extension().is_some_and(|ext| ext == "lock") {
             let lock = match File::options().write(true).open(&path) {
                 Ok(lock) => lock,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
+                Err(error) => return Err(at("open", &path)(error)),
             };
             match lock.try_lock() {
                 Ok(()) => {
                     remove_dir_files(&path.with_extension(""))?;
-                    fs::remove_file(&path)?;
+                    fs::remove_file(&path).map_err(at("remove", &path))?;
                 }
                 Err(TryLockError::WouldBlock) => {}
-                Err(TryLockError::Error(error)) => return Err(error),
+                Err(TryLockError::Error(error)) => return Err(at("lock", &path)(error)),
             }
-        } else if dir_entry.file_type()?.is_dir() && !path.with_extension("lock").exists() {
+        } else if dir_entry.file_type().map_err(at("stat", &path))?.is_dir()
+            && !path.with_extension("lock").exists()
+        {
             remove_dir_files(&path)?;
         }
     }
@@ -492,12 +510,13 @@ fn remove_dir_files(dir: &Path) -> io::Result<()> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
+        Err(error) => return Err(at("read", dir)(error)),
     };
     for entry in entries {
-        fs::remove_file(entry?.path())?;
+        let path = entry.map_err(at("read", dir))?.path();
+        fs::remove_file(&path).map_err(at("remove", &path))?;
     }
-    fs::remove_dir(dir)
+    fs::remove_dir(dir).map_err(at("remove", dir))
 }
 
 /// Creates this store's temporary directory under `tmp_root`, locked against sweeps.
@@ -525,16 +544,16 @@ fn claim_tmp(tmp_root: &Path) -> io::Result<(PathBuf, (PathBuf, File))> {
         {
             Ok(lock) => lock,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
+            Err(error) => return Err(at("create", &lock_path)(error)),
         };
         match lock.try_lock() {
             Ok(()) if lock_path.exists() => {
                 let dir = tmp_root.join(&id);
-                fs::create_dir(&dir)?;
+                fs::create_dir(&dir).map_err(at("create", &dir))?;
                 return Ok((dir, (lock_path, lock)));
             }
             Ok(()) | Err(TryLockError::WouldBlock) => {}
-            Err(TryLockError::Error(error)) => return Err(error),
+            Err(TryLockError::Error(error)) => return Err(at("lock", &lock_path)(error)),
         }
     }
 }
@@ -587,11 +606,11 @@ fn sorted_names(dir: &Path) -> io::Result<Vec<String>> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error),
+        Err(error) => return Err(at("read", dir)(error)),
     };
     let mut names = Vec::new();
     for entry in entries {
-        if let Ok(name) = entry?.file_name().into_string() {
+        if let Ok(name) = entry.map_err(at("read", dir))?.file_name().into_string() {
             names.push(name);
         }
     }
@@ -611,6 +630,48 @@ impl Stream for Listing {
 
 async fn next(body: &mut ByteStream) -> Option<io::Result<api::Bytes>> {
     std::future::poll_fn(|cx| Pin::new(&mut *body).poll_next(cx)).await
+}
+
+/// An I/O error with the operation that failed and its path, as the store's errors say them
+/// (`blob store: cannot create /srv/blobs/tmp: Permission denied (os error 13)`). It keeps its
+/// cause's kind, and the cause is its source, so a full disk is still told apart.
+#[derive(Debug)]
+struct At {
+    op: &'static str,
+    path: PathBuf,
+    cause: io::Error,
+}
+
+impl fmt::Display for At {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "blob store: cannot {} {}: {}",
+            self.op,
+            self.path.display(),
+            self.cause
+        )
+    }
+}
+
+impl std::error::Error for At {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
+/// Turns an error of `op` (a verb: `create`, `read`) on `path` into one that says both ([`At`]).
+pub(crate) fn at(op: &'static str, path: &Path) -> impl FnOnce(io::Error) -> io::Error {
+    move |cause| {
+        io::Error::new(
+            cause.kind(),
+            At {
+                op,
+                path: path.to_owned(),
+                cause,
+            },
+        )
+    }
 }
 
 /// Runs blocking filesystem work off the async threads.

@@ -202,6 +202,35 @@ async fn the_probe_needs_the_objects_directory() {
     assert!(store.probe().await.is_err(), "the objects path is a file");
 }
 
+/// An open that fails says what it tried and where, keeping the cause and its kind. A file in a
+/// directory's place fails as root too, where a directory's mode would not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_that_fails_names_the_path_and_what_it_tried() {
+    for (name, contents) in [("tmp", "tmp/"), ("readers", "readers/")] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("blobs");
+        fs::create_dir_all(root.join("sha256")).unwrap();
+        fs::write(root.join(name), contents).unwrap();
+        let error = FsBlobStore::open(root.clone()).await.unwrap_err();
+        let shown = error.to_string();
+        let expected = format!("blob store: cannot create {}: ", root.join(name).display());
+        assert!(shown.starts_with(&expected), "{name}: {shown}");
+        let cachedaddy_api::Error::Io(io) = &error else {
+            panic!("{name}: not an I/O error: {error:?}");
+        };
+        let cause = std::error::Error::source(io).expect("the cause is kept");
+        assert!(shown.ends_with(&cause.to_string()), "{name}: {shown}");
+        assert_eq!(
+            io.kind(),
+            cause
+                .downcast_ref::<std::io::Error>()
+                .expect("an I/O error")
+                .kind(),
+            "{name}: the kind is the cause's"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_hot_object_is_opened_once_and_forgotten_when_deleted() {
     let dir = tempfile::tempdir().unwrap();

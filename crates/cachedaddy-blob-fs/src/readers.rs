@@ -26,6 +26,8 @@ use std::time::{Duration, SystemTime};
 
 use tokio::task::JoinHandle;
 
+use crate::at;
+
 /// How often an open store touches its file in `readers/`.
 pub(crate) const HEARTBEAT: Duration = Duration::from_secs(10);
 
@@ -105,11 +107,11 @@ impl Shown {
     /// `id`. Blocking.
     pub(crate) fn show(root: &Path, id: &str) -> io::Result<Self> {
         let dir = root.join("readers");
-        fs::create_dir_all(&dir)?;
+        fs::create_dir_all(&dir).map_err(at("create", &dir))?;
         let kernel = kernel();
         let file = dir.join(format!("{kernel}.{id}"));
-        File::create(&file)?;
-        let local = local(&dir)?;
+        File::create(&file).map_err(at("create", &file))?;
+        let local = local(&dir).map_err(at("stat", &dir))?;
         Ok(Self {
             dir,
             file,
@@ -146,16 +148,16 @@ impl Shown {
         let counted = silent.saturating_add(HEARTBEAT * 3);
         let now = SystemTime::now();
         let mut one = true;
-        for entry in fs::read_dir(&self.dir)? {
-            let entry = entry?;
+        for entry in fs::read_dir(&self.dir).map_err(at("read", &self.dir))? {
+            let entry = entry.map_err(at("read", &self.dir))?;
             let name = entry.file_name();
             let Some((kernel, _)) = name.to_str().and_then(|name| name.split_once('.')) else {
                 continue;
             };
             let modified = match entry.metadata() {
-                Ok(metadata) => metadata.modified()?,
+                Ok(metadata) => metadata.modified().map_err(at("stat", &entry.path()))?,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
+                Err(error) => return Err(at("stat", &entry.path())(error)),
             };
             // A time ahead of this clock counts as now.
             let age = now.duration_since(modified).unwrap_or_default();
