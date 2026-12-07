@@ -243,6 +243,9 @@ async fn answer(
         "/identifiers?url=https%3A%2F%2Fexample.org%2Fmona%2FLinkedList" => {
             json(r#"{"identifiers":["mona.LinkedList"]}"#.to_owned(), "")
         }
+        // A client probing layouts asks for a path that reads as a release with a version the
+        // registry rejects.
+        "/api/registry/LinkedList" => problem(400, "LinkedList is not a valid version"),
         _ => problem(404, "not found"),
     }
 }
@@ -698,6 +701,19 @@ async fn lookups_availability_and_errors_answer_as_a_registry_does() {
     // Remembered: asked upstream once.
     assert_eq!(cache.get("/mona/NoSuchPackage", "json").await.status, 404);
     assert_eq!(cache.upstream("/mona/NoSuchPackage").len(), 1);
+
+    // A probe the registry rejects with 400: its own answer, never a 502, and not remembered.
+    for asked in 1..=2 {
+        let probe = cache.get("/api/registry/LinkedList", "json").await;
+        assert_eq!(probe.status, 400, "{probe:?}");
+        assert_eq!(probe.header("content-type"), "application/problem+json");
+        assert_eq!(probe.header("content-version"), "1");
+        assert_eq!(
+            probe.text(),
+            r#"{"detail":"LinkedList is not a valid version"}"#
+        );
+        assert_eq!(cache.upstream("/api/registry/LinkedList").len(), asked);
+    }
 
     let before = cache.registry.total();
     let publish = cache.send("PUT", "/mona/LinkedList/1.2.0", "json").await;

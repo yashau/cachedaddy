@@ -25,7 +25,8 @@
 #   extras    with curl: the API version, release URLs and an alternate manifest's Link field
 #             naming the cache, another API version refused,
 #             a write refused, a swift-version manifest, a release's checksum equal to its archive
-#             through the cache and directly, availability, a missing package, a login answered.
+#             through the cache and directly, availability, a missing package, a login answered,
+#             layout probes the registry rejects answered with its 4xx.
 #   login     /swift-auth: a resolve without credentials is refused, `swift package-registry
 #             login` with a wrong token fails, with the run's token (Bearer) and as a user and
 #             password (Basic) succeeds and saves it in the run's netrc file, and the resolve then
@@ -576,6 +577,14 @@ for _ in 1 2 3; do
   [ "$code" = 404 ] || { echo "  a missing package: $code"; fail=1; }
 done
 echo "  a missing package: 404 three times"
+# A client probing layouts asks for paths that read as a release whose version the registry
+# rejects: the registry's own 4xx, never a 5xx.
+for probe in "api/registry/${package#*/}" "swift/$package"; do
+  code=$(curl -sS -o probe -w '%{http_code}' -H "$json" "$cache/$probe")
+  echo "  probe /$probe: $code, $(head -c 200 probe)"
+  case $code in 4??) ;; *) fail=1 ;; esac
+done
+rm -f probe
 exit "$fail"
 EOF
     check $? "swift: API version and links, checksums through the cache and directly, refusals, a login, a missing package"

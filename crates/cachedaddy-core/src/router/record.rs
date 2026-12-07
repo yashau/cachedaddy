@@ -31,6 +31,65 @@ impl Drop for Record {
     }
 }
 
+impl Record {
+    /// Why the cache answered a 5xx, for the access line's `error`: what the response noted, or
+    /// for upstream's own 5xx passed on, that upstream answered it.
+    fn cause(&self, upstream_status: Option<u16>) -> Option<std::borrow::Cow<'_, str>> {
+        if let Some(error) = self.note.error.as_deref() {
+            return Some(std::borrow::Cow::Borrowed(error));
+        }
+        let status = self.status.filter(|status| *status >= 500)?;
+        let upstream = upstream_status.filter(|upstream| *upstream == status)?;
+        let upstream = http::StatusCode::from_u16(upstream).ok()?;
+        Some(format!("upstream answered {upstream}").into())
+    }
+
+    /// Records the request's outcome on its span, when an exporter takes spans.
+    fn trace(
+        &self,
+        cache: Option<&str>,
+        result: &str,
+        complete: bool,
+        upstream_status: Option<u16>,
+        error: Option<&str>,
+    ) {
+        let span = &self.span;
+        if span.is_disabled() {
+            return;
+        }
+        let method = method_attribute(self.method.as_str());
+        match cache {
+            Some(cache) => span.record("otel.name", format!("{method} {cache}")),
+            None => span.record("otel.name", method),
+        };
+        span.record("http.response.status_code", self.status);
+        span.record("http.response.body.size", self.bytes);
+        span.record("cachedaddy.result", result);
+        span.record("cachedaddy.complete", complete);
+        span.record(
+            "cachedaddy.ttfb_ms",
+            self.ttfb.map(|ttfb| ttfb.as_secs_f64() * 1000.0),
+        );
+        if let Some(upstream) = upstream_status {
+            span.record("cachedaddy.upstream_status", upstream);
+        }
+        match self.status {
+            Some(status) if status >= 500 => {
+                span.record("error.type", status.to_string());
+                match error {
+                    Some(error) => span.record("otel.status_message", error),
+                    None => span.record("otel.status_message", format!("answered {status}")),
+                };
+            }
+            Some(_) => {}
+            None => {
+                span.record("error.type", CLIENT_GONE);
+                span.record("otel.status_message", "the client left before the response");
+            }
+        }
+    }
+}
+
 impl Tap for Record {
     fn sent(&mut self, len: usize) {
         self.bytes += len as u64;
@@ -56,34 +115,20 @@ impl Tap for Record {
             .and_then(|outcome| outcome.upstream)
             .map(|upstream| upstream.as_secs_f64() * 1000.0);
         let ttfb_ms = self.ttfb.map(|ttfb| ttfb.as_secs_f64() * 1000.0);
+        // What upstream (or the replica fetching for it) answered, when it was asked.
+        let upstream_status = self
+            .note
+            .forward
+            .and_then(|forward| forward.status)
+            .map(|status| status.as_u16());
+        let error = self.cause(upstream_status);
+        let error = error.as_deref();
         let served = self.note.served.as_ref();
         let key = served.map(|served| served.key.as_str());
         let fetched_at_ms = served.and_then(|served| unix_ms(served.fetched_at?));
         let stale_fetched_at_ms = served.and_then(|served| unix_ms(served.stale_fetched_at?));
+        self.trace(cache, result, complete, upstream_status, error);
         let span = &self.span;
-        if !span.is_disabled() {
-            let method = method_attribute(self.method.as_str());
-            match cache {
-                Some(cache) => span.record("otel.name", format!("{method} {cache}")),
-                None => span.record("otel.name", method),
-            };
-            span.record("http.response.status_code", self.status);
-            span.record("http.response.body.size", self.bytes);
-            span.record("cachedaddy.result", result);
-            span.record("cachedaddy.complete", complete);
-            span.record("cachedaddy.ttfb_ms", ttfb_ms);
-            match self.status {
-                Some(status) if status >= 500 => {
-                    span.record("error.type", status.to_string());
-                    span.record("otel.status_message", format!("answered {status}"));
-                }
-                Some(_) => {}
-                None => {
-                    span.record("error.type", CLIENT_GONE);
-                    span.record("otel.status_message", "the client left before the response");
-                }
-            }
-        }
         let entered = span.enter();
         info!(
             target: "cachedaddy::access",
@@ -98,6 +143,8 @@ impl Tap for Record {
             cache = cache.unwrap_or(""),
             result,
             upstream_ms,
+            upstream_status,
+            error,
             key,
             fetched_at_ms,
             stale_fetched_at_ms,

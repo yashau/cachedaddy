@@ -431,6 +431,9 @@ fn refusal(status: StatusCode, result: &'static str, message: &'static str) -> R
         result,
         upstream: None,
     });
+    if status.is_server_error() {
+        response.body_mut().note_mut().error = Some(message.into());
+    }
     response
 }
 

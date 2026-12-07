@@ -111,6 +111,7 @@ impl Service for Router {
             cachedaddy.result = Empty,
             cachedaddy.complete = Empty,
             cachedaddy.ttfb_ms = Empty,
+            cachedaddy.upstream_status = Empty,
         );
         let mut record = Record {
             method: parts.method.clone(),
@@ -182,11 +183,16 @@ fn base_url(scheme: &str, authority: &Authority, prefix: &str) -> String {
     url
 }
 
-/// A plain-text response the router gives itself, with `result` for its access line.
+/// A plain-text response the router gives itself, with `result` for its access line; a 5xx's
+/// message is the line's `error` too.
 fn plain(status: StatusCode, result: &'static str, message: impl Into<String>) -> Response {
     let mut message = message.into();
+    let error = status
+        .is_server_error()
+        .then(|| std::sync::Arc::<str>::from(message.as_str()));
     message.push('\n');
     let mut response = Response::new(Body::full(message));
+    response.body_mut().note_mut().error = error;
     *response.status_mut() = status;
     response.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -694,11 +700,15 @@ fn failure(route: &Route, error: &Error, not_found: &'static str, record: &Recor
         ),
         Error::Io(_) | Error::Other(_) => {
             error!(cache = %route.name, trace_id = %record.trace_id, %error, "request failed");
-            plain(
+            let mut response = plain(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "error",
                 "internal server error",
-            )
+            );
+            // The client is told nothing of it; the access line says what it was.
+            response.body_mut().note_mut().error =
+                Some(format!("internal server error: {error}").into());
+            response
         }
     }
 }

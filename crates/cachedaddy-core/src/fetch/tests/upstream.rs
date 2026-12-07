@@ -127,6 +127,14 @@ pub(super) async fn upstream_answer(
         }
         ["explained-at-length"] => text(404, &[("content-type", "text/html")], &"x".repeat(5000)),
         ["gone"] => text(410, &[], "gone"),
+        // `/rejected/<status>`: a request upstream rejects with that status, explained as a
+        // registry's problem details; `/rejected-bare/<status>` with nothing to say.
+        ["rejected", status] => text(
+            status.parse().unwrap(),
+            &[("content-type", "application/problem+json")],
+            &format!("{{\"detail\":\"rejected with {status}\"}}"),
+        ),
+        ["rejected-bare", status] => text(status.parse().unwrap(), &[], ""),
         ["redirect", n] => {
             let n: u32 = n.parse().unwrap();
             if n == 0 {

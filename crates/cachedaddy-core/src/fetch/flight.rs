@@ -77,7 +77,8 @@ pub(crate) enum Settled {
     Stale(Entry),
     /// Answer with this status and message: a remembered 404 or 410, or a failure.
     Status(StatusCode, Arc<str>),
-    /// Answer with this status and upstream's own body: a 404 or 410 it explained.
+    /// Answer with this status and upstream's own body: a 404, a 410 or another 4xx it
+    /// explained.
     Missing(StatusCode, Arc<super::memory::Missing>),
     /// Every upstream is held until this time ([`super::hold`]) and no stale copy could be
     /// served: answer 503 with a `Retry-After` of what is left, and this message.

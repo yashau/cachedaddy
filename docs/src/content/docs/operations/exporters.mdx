@@ -66,7 +66,7 @@ client's sampled flag wins.
 
 | Span | Attributes |
 |---|---|
-| request (`GET npm`: the method and the cache) | `http.request.method`, `url.path` (no query), `url.scheme`, `server.address`, `client.address`, `network.protocol.version`, `http.response.status_code`, `http.response.body.size`, `error.type` (5xx, `client_gone`), `cachedaddy.cache`, `cachedaddy.ecosystem`, `cachedaddy.class` (`immutable`, `mutable`, `synthesised`, `pass-through`, `write`, `dependent`), `cachedaddy.result` (the access line's `result`: `hit`, `miss`, `stale`, `coalesced`...), `cachedaddy.complete`, `cachedaddy.ttfb_ms` (the access line's `ttfb_ms`) |
+| request (`GET npm`: the method and the cache) | `http.request.method`, `url.path` (no query), `url.scheme`, `server.address`, `client.address`, `network.protocol.version`, `http.response.status_code`, `http.response.body.size`, `error.type` (5xx, `client_gone`), `cachedaddy.cache`, `cachedaddy.ecosystem`, `cachedaddy.class` (`immutable`, `mutable`, `synthesised`, `pass-through`, `write`, `dependent`), `cachedaddy.result` (the access line's `result`: `hit`, `miss`, `stale`, `coalesced`...), `cachedaddy.complete`, `cachedaddy.ttfb_ms` (the access line's `ttfb_ms`), `cachedaddy.upstream_status` (the access line's `upstream_status`); a 5xx's status message is the access line's `error` |
 | `lookup` | `cachedaddy.cache`, `cachedaddy.found` (`entry`, `negative`, `none`) |
 | `fetch` | `cachedaddy.cache`, `cachedaddy.key`, `cachedaddy.revalidation` |
 | upstream (`GET`) | `http.request.method`, `url.full` (no query: signed URLs carry signatures), `server.address`, `server.port`, `http.response.status_code`, `error.type`, `cachedaddy.cache` |
