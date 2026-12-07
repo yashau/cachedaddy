@@ -96,7 +96,7 @@ The replicas example below uses both.
 
 The chart's probes use the admin listener (port 9464, never on the client Service):
 `/startupz` until every listener is bound, `/livez` while the process runs, and `/readyz` while
-it serves and its blob store answers. On termination the pod sleeps `preStopSleepSeconds` (5 s)
+it serves and its blob and metadata stores answer. On termination the pod sleeps `preStopSleepSeconds` (5 s)
 so endpoints drop it, then drains for up to `config.shutdown.grace` (30 s). The termination grace
 period is derived from those two, so you rarely set it yourself.
 

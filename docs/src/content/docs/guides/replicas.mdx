@@ -144,7 +144,7 @@ Filesystem blobs and redb are single-node stores: two processes must never share
 
 7. **Put the load balancer in front.** Send client traffic to port 8080 on each replica, and
    health-check `GET /readyz` on the admin port, 9464: it answers 503 while a replica drains or
-   cannot reach its blob store. The load balancer must pass the `Host` the client sent, port
+   cannot reach its blob store or PostgreSQL, and 200 again on its own once it can. The load balancer must pass the `Host` the client sent, port
    included (nginx: `proxy_set_header Host $http_host;`), since caches are routed by host, and
    set `X-Forwarded-For` and `X-Forwarded-Proto`. No session affinity is needed, not even for
    the Actions cache's uploads. See [behind a reverse proxy](/deployment/reverse-proxy).

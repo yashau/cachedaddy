@@ -256,6 +256,19 @@ pub trait MetadataStore: EvictionView {
         false
     }
 
+    /// Whether the store answers, for `/readyz`: a cheap request that needs its server reachable
+    /// and changes nothing. The core bounds it with a timeout and reads
+    /// [`MetadataStore::condition`] after it, so a store that tracks its condition from its
+    /// calls updates it here too. The default answers at once (a local file answers while it is
+    /// open; its condition says when it is not).
+    ///
+    /// # Errors
+    ///
+    /// Why the store cannot serve now.
+    fn probe(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
     /// How the store is doing, for `/readyz` and `/metrics`: whether it answers calls, and the
     /// writes its disk refused. Cheap (no I/O): it is read on every probe and scrape. The
     /// default is a store always in service that never refuses a write.
@@ -268,12 +281,13 @@ pub trait MetadataStore: EvictionView {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MetadataCondition {
     /// Whether it answers calls. `false` while it is out of service: a write failed in a way
-    /// that stops every later one (a local file on a full disk), and it is being opened again.
+    /// that stops every later one (a local file on a full disk) and it is being opened again,
+    /// or its server cannot be reached (until a call or a probe reaches it again).
     pub in_service: bool,
     /// Writes refused, since the start, for want of room on the store's disk, each failing
     /// alone and changing nothing while the store stayed in service.
     pub writes_refused: u64,
-    /// The times, since the start, the store went out of service after a write failed.
+    /// The times, since the start, the store went out of service.
     pub outages: u64,
 }
 
