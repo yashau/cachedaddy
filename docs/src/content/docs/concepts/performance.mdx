@@ -121,6 +121,22 @@ and into its caller's state; memmove was 4% of the server's samples). A warm 10 
 from 39,231 to 38,653 instructions under Cachegrind; the ten rounds after it are within their
 spread of those before it.
 
+A request's future is allocated whole, once, and the C library's allocator keeps freed blocks of
+up to 1,032 bytes in a per-thread cache; a larger block goes to its shared arena, several hundred
+instructions each way. The router's future was 2,536 bytes: an `async fn` copies its by-value
+parameters into locals of its own, so the request's parts were held three times, and the plan,
+the body and the futures of paths a hit never takes (credentials, uploads, request bodies, the
+documents) were held inline. The arrival is now held once and borrowed, those paths are boxed,
+and the plan is never held across an await: 880 bytes. With the record boxed once rather than
+moved, the trace id held inline rather than in a heap string, the access line's message recorded
+as a plain string rather than formatted, the `Cache-Control` value keeping its own buffer, and
+the HTTP protocol's plan keyed by its normal path itself rather than a copy, a warm 10 KiB hit
+went from about 40,300 to 38,500 instructions (4.5%). Twenty alternating rounds on the lab VMs
+put the throughput per CPU-second within the rounds' spread of the build before it: at this
+size the difference is under the noise of a run. The fetcher's future (2,712 bytes) has the same
+parameter copies; holding them once took it to 1,992 bytes, still past the cache, and measured
+no fewer instructions, so it was not kept.
+
 [tests/load/pinned.sh](https://github.com/yashau/cachedaddy/blob/main/tests/load/pinned.sh) measures small hits on one host, nginx and
 cachedaddy each a unit pinned to the same 4 CPUs and the curl clients on others, rounds
 alternating, with the instructions and cycles per request from `perf stat`. On a 32-CPU build VM
