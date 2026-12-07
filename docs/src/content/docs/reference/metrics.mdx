@@ -97,7 +97,7 @@ The gauges are recorded at the end of every evictor pass. See [eviction](/concep
 | Metric | Type | Unit | Attributes | Meaning |
 |---|---|---|---|---|
 | `cachedaddy.replica.streams` | counter | | `cache`, `ecosystem`, `result` (`complete`, `cut`) | Fetches another replica led, streamed from its internal endpoint while in flight. |
-| `cachedaddy.replica.fallbacks` | counter | | `cache`, `ecosystem`, `reason` (`no_endpoint`, `unreachable`, `refused`, `not_in_flight`) | Fetches another replica led that waited for its commit instead of streaming. |
+| `cachedaddy.replica.fallbacks` | counter | | `cache`, `ecosystem`, `reason` (`no_endpoint`, `unreachable`, `refused`, `not_in_flight`, `lease_ended`) | Fetches another replica led that waited for its commit instead of streaming. |
 | `cachedaddy.replica.refusals` | counter | | `reason` (`malformed`, `signature`, `expired`, `replayed`, `busy`) | Requests the internal listener refused. |
 
 See [replicas](/concepts/replicas).

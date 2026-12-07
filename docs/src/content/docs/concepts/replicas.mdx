@@ -73,10 +73,13 @@ sidebar:
   client's body (`cachedaddy.verification_failures`). It never commits: the holder does, and
   later requests are hits from the shared stores. If the owner names no endpoint (a replica
   without `[internal]`), cannot be reached (a connection, TLS included, within 2 s, and the answer's head within the
-  cache's `connect_timeout` plus `response_timeout`), refuses (`401`), or has no body in flight (`404`: none, a 304, a
-  failure, a rewritten document, which commits before serving), the fetch falls back to waiting
-  for the commit as above, counted in `cachedaddy.replica.fallbacks` by `reason`
-  (`no_endpoint`, `unreachable`, `refused`, `not_in_flight`). If the holder dies or its fetch
+  cache's `connect_timeout` plus `response_timeout`), refuses (`401`), has no body in flight (`404`: none, a 304, a
+  failure, a rewritten document, which commits before serving), or gives up its lease before its
+  head comes (it committed, failed or died; the waiting side checks the lease while it waits), the
+  fetch falls back to waiting for the commit as above, counted in `cachedaddy.replica.fallbacks` by `reason`
+  (`no_endpoint`, `unreachable`, `refused`, `not_in_flight`, `lease_ended`). Each request opens a
+  new connection, none is kept idle, so a holder whose host has gone silent is found within the
+  2 s connect bound, never on a pooled connection that waits out the head's. If the holder dies or its fetch
   fails mid-stream, the stream breaks off and the waiting clients' bodies are cut, exactly as an
   in-process waiter's are (R17: no retry behind a client's back, no resume from upstream); the
   next request finds the lease released (or lapsed within `lease`) and fetches.
