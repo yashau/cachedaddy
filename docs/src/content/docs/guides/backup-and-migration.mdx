@@ -38,10 +38,10 @@ refers to. If some are missing all the same, the restored server finds them at s
 
 ## Back up a server
 
-**The dump holds secrets.** Its state documents are the ACME account key and every certificate
-with its private key, and `meta export` creates the file with your umask's mode
-([#117](https://github.com/yashau/cachedaddy/issues/117)). Write it into a directory only the
-service's user can read, and keep the backup as secret as the configuration's secret files.
+**The backup holds secrets.** The dump's state documents are the ACME account key and every
+certificate with its private key (`meta export` creates the file mode 0600, readable by the
+service's user alone), and the copy of `/etc/cachedaddy` holds the configuration's secret files.
+Keep the backup in a directory only the service's user can read, and as secret as those files.
 
 ```sh
 sudo install -d -m 0700 -o cachedaddy -g cachedaddy /var/backups/cachedaddy
@@ -94,16 +94,16 @@ The backup is three files. Copy them off the machine:
 ```text
 -rw-r--r-- 1 root       root       788480 Dec  7 14:49 blobs.tar
 -rw-r--r-- 1 root       root        10240 Dec  7 14:49 etc.tar
--rw-r--r-- 1 cachedaddy cachedaddy  14595 Dec  7 14:49 metadata.dump
+-rw------- 1 cachedaddy cachedaddy  14595 Dec  7 14:49 metadata.dump
 ```
 
 ### PostgreSQL and S3
 
-Nothing stops. Export while the servers run (`PGPASSWORD` comes from the service's environment
-file, see [the next section](#move-a-server-to-postgresql-and-s3)):
+Nothing stops. Export while the servers run; the command connects with the configuration's
+password, as `serve` does (see [the next section](#move-a-server-to-postgresql-and-s3)):
 
 ```sh
-sudo -u cachedaddy sh -c 'set -a; . /etc/cachedaddy/env; exec cachedaddy meta export --config /etc/cachedaddy/config.toml --output /var/backups/cachedaddy/metadata.dump'
+sudo -u cachedaddy cachedaddy meta export --config /etc/cachedaddy/config.toml --output /var/backups/cachedaddy/metadata.dump
 ```
 
 ```text
@@ -134,7 +134,8 @@ PostgreSQL, see the note after the steps):
 
    Unpack the `blobs` directory itself, not only what is in it: a directory `tar` creates for
    a deeper path belongs to root, and the server cannot open a store it cannot write
-   (`blob failed to start: Permission denied (os error 13)`).
+   (`blob failed to start: blob store: cannot create /var/lib/cachedaddy/blobs/tmp: Permission
+   denied (os error 13)`).
 
 2. **Import the metadata** as the service's user. The store is created at the path
    `[metadata]` names, which must not hold one:
@@ -211,8 +212,8 @@ A single server on redb and the filesystem moves to the shared stores that
 are left behind and fetched again as clients ask: see [*Or start fresh*](#or-start-fresh).
 
 1. **Write the new configuration** beside the old one: the same file with `[blob]` and
-   `[metadata]` replaced. The database password goes in the service's environment, so the
-   `meta` commands read it the same way:
+   `[metadata]` replaced. The database password goes in a file the configuration names, which
+   `serve` and the `meta` commands read alike:
 
    ```toml
    [blob]
@@ -229,16 +230,12 @@ are left behind and fetched again as clients ask: see [*Or start fresh*](#or-sta
    user = "cachedaddy"
    database = "cachedaddy"
    ca_file = "/etc/cachedaddy/db-ca.pem"
+   password_file = "/etc/cachedaddy/db-password"
    ```
 
    ```sh
-   printf 'PGPASSWORD=%s\n' "$DB_PASSWORD" | sudo install -m 0640 -o root -g cachedaddy /dev/stdin /etc/cachedaddy/env
+   printf '%s\n' "$DB_PASSWORD" | sudo install -m 0440 -o root -g cachedaddy /dev/stdin /etc/cachedaddy/db-password
    ```
-
-   Add `EnvironmentFile=/etc/cachedaddy/env` to the unit's `[Service]` section and run
-   `sudo systemctl daemon-reload`. `meta export` and `meta import` take the password only from
-   the environment for now: a `password` or `password_file` in `[metadata]` is not passed to them
-   ([#119](https://github.com/yashau/cachedaddy/issues/119)), while `serve` reads either.
 
 2. **Stop the server and export** with the old configuration:
 
@@ -255,7 +252,7 @@ are left behind and fetched again as clients ask: see [*Or start fresh*](#or-sta
    and fills them in one transaction:
 
    ```sh
-   sudo -u cachedaddy sh -c 'set -a; . /etc/cachedaddy/env; exec cachedaddy meta import --config /etc/cachedaddy/config.new.toml --input /var/backups/cachedaddy/to-postgres.dump'
+   sudo -u cachedaddy cachedaddy meta import --config /etc/cachedaddy/config.new.toml --input /var/backups/cachedaddy/to-postgres.dump
    ```
 
    ```text
