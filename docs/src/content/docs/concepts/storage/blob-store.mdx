@@ -70,3 +70,7 @@ spool is also what waiting clients read). Then:
   path, such as `blob store: cannot create /var/lib/cachedaddy/blobs/tmp: Permission denied (os
   error 13)` when the server's user cannot write the directory, at startup and after.
 - **S3-compatible** (`cachedaddy-blob-s3`, `type = "s3"`): see [*S3 blob store*](/concepts/storage/s3).
+
+Both keep an object under the same key, so a filesystem store's `sha256/` directory copied into a
+bucket under the S3 store's prefix is that store's content: see
+[Move a server to PostgreSQL and S3](/guides/backup-and-migration#move-a-server-to-postgresql-and-s3).

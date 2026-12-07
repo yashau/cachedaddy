@@ -1,0 +1,472 @@
+---
+title: "Back up, restore and migrate"
+description: "Back up a server and restore it, move from redb and local disk to PostgreSQL and S3, upgrade across a store version change, and move to a new host."
+sidebar:
+  order: 12
+---
+
+A cachedaddy server keeps three things worth saving: its **metadata** (entries, eviction state,
+stats history and its ACME account and certificates), its **blobs** (the cached bytes) and its
+**configuration** with the secret files it names. This page backs them up and restores them, then
+uses the same tools to move a server to PostgreSQL and S3, across a store version change and to
+another host.
+
+The metadata moves as a dump: `cachedaddy meta export` writes the store `[metadata]` names as one
+portable file, and `cachedaddy meta import` reads it into a new store of any backend
+([*Format upgrades*](/concepts/storage/metadata)). The dump does not carry the blobs: they are
+files (or objects) already, copied with ordinary tools.
+
+The examples use the paths of [Run cachedaddy with systemd](/guides/systemd): the configuration
+in `/etc/cachedaddy`, the data in `/var/lib/cachedaddy`, the service `cachedaddy` running as the
+user `cachedaddy`, and an npm cache at `cache.example.org`. Every command and output is from a
+run on test machines, with only the names changed.
+
+## What is safe live, and what needs the server stopped
+
+| Task | redb and filesystem blobs | PostgreSQL and S3 |
+|---|---|---|
+| Export the metadata | Stopped: the server holds the file's lock, and the export says `metadata.redb is open in another process` | Live: one read-only, repeatable-read transaction, consistent beside running servers |
+| Import the metadata | Stopped, into a path with no store: an import never overwrites one | Into an empty schema, before any server uses it: an import refuses a schema holding data |
+| Copy the blobs | Stopped, with the export, so the two match | Live, after the export (below) |
+| Copy the configuration and secret files | Any time | Any time |
+
+A blob is written before any entry refers to it, and a blob evicted after the export is kept as
+an orphan for `[eviction] orphan_grace` (10 minutes by default) before it is deleted. So exporting
+first and then copying the blobs within that time gives a copy that holds every blob the dump
+refers to. If some are missing all the same, the restored server finds them at start (see
+[*What the reconciliation at start does*](#what-the-reconciliation-at-start-does)).
+
+## Back up a server
+
+**The dump holds secrets.** Its state documents are the ACME account key and every certificate
+with its private key, and `meta export` creates the file with your umask's mode
+([#117](https://github.com/yashau/cachedaddy/issues/117)). Write it into a directory only the
+service's user can read, and keep the backup as secret as the configuration's secret files.
+
+```sh
+sudo install -d -m 0700 -o cachedaddy -g cachedaddy /var/backups/cachedaddy
+```
+
+### redb and filesystem blobs
+
+1. **Stop the server.** A running server holds the redb file, and the export refuses it:
+
+   ```sh
+   sudo -u cachedaddy cachedaddy meta export --config /etc/cachedaddy/config.toml --output /var/backups/cachedaddy/metadata.dump
+   ```
+
+   ```text
+   cannot export: unavailable: /var/lib/cachedaddy/metadata.redb is open in another process
+   ```
+
+   ```sh
+   sudo systemctl stop cachedaddy
+   ```
+
+2. **Export the metadata.** The counts go to standard error:
+
+   ```sh
+   sudo -u cachedaddy cachedaddy meta export --config /etc/cachedaddy/config.toml --output /var/backups/cachedaddy/metadata.dump
+   ```
+
+   ```text
+   exported 11 blobs, 11 entries, 2 state documents and 8 stats rows
+   ```
+
+   The two state documents are this server's ACME account and its certificate.
+
+3. **Archive the blob store and the configuration.** Take the store's whole directory, so a
+   restore recreates it with its owner:
+
+   ```sh
+   sudo tar -C /var/lib/cachedaddy -cf /var/backups/cachedaddy/blobs.tar blobs
+   sudo tar -C /etc -cf /var/backups/cachedaddy/etc.tar cachedaddy
+   ```
+
+   `/etc/cachedaddy` holds `config.toml` and the secret files it names (here a TSIG key for
+   ACME). Save the unit file too, and any environment file it reads, if they are not in
+   your configuration management already.
+
+4. **Start the server again:** `sudo systemctl start cachedaddy`.
+
+The backup is three files. Copy them off the machine:
+
+```text
+-rw-r--r-- 1 root       root       788480 Dec  7 14:49 blobs.tar
+-rw-r--r-- 1 root       root        10240 Dec  7 14:49 etc.tar
+-rw-r--r-- 1 cachedaddy cachedaddy  14595 Dec  7 14:49 metadata.dump
+```
+
+### PostgreSQL and S3
+
+Nothing stops. Export while the servers run (`PGPASSWORD` comes from the service's environment
+file, see [the next section](#move-a-server-to-postgresql-and-s3)):
+
+```sh
+sudo -u cachedaddy sh -c 'set -a; . /etc/cachedaddy/env; exec cachedaddy meta export --config /etc/cachedaddy/config.toml --output /var/backups/cachedaddy/metadata.dump'
+```
+
+```text
+exported 12 blobs, 11 entries, 2 state documents and 8 stats rows
+```
+
+Then copy the bucket's objects under the store's prefix, with any S3 tool (here rclone, with a
+remote named `s3`), or rely on the object store's own versioning or replication:
+
+```sh
+rclone copy s3:cachedaddy/cache/sha256 /var/backups/cachedaddy/blobs/sha256
+```
+
+The configuration is the same on every replica: back it up once.
+
+## Restore a server
+
+On a machine with the same release installed and the unit in place (for a redb store; with
+PostgreSQL, see the note after the steps):
+
+1. **Put the configuration and the blobs back,** then the data directory's owner:
+
+   ```sh
+   sudo tar -C /etc -xpf /var/backups/cachedaddy/etc.tar
+   sudo install -d -m 0750 -o cachedaddy -g cachedaddy /var/lib/cachedaddy
+   sudo tar -C /var/lib/cachedaddy -xpf /var/backups/cachedaddy/blobs.tar
+   ```
+
+   Unpack the `blobs` directory itself, not only what is in it: a directory `tar` creates for
+   a deeper path belongs to root, and the server cannot open a store it cannot write
+   (`blob failed to start: Permission denied (os error 13)`).
+
+2. **Import the metadata** as the service's user. The store is created at the path
+   `[metadata]` names, which must not hold one:
+
+   ```sh
+   sudo -u cachedaddy cachedaddy meta import --config /etc/cachedaddy/config.toml --input /var/backups/cachedaddy/metadata.dump
+   ```
+
+   ```text
+   imported 11 blobs, 11 entries, 2 state documents and 8 stats rows
+   ```
+
+3. **Check the configuration and start:**
+
+   ```sh
+   sudo -u cachedaddy cachedaddy check-config --config /etc/cachedaddy/config.toml > /dev/null
+   sudo systemctl start cachedaddy
+   ```
+
+For PostgreSQL, import into an empty schema (a new database, or the old schema dropped) before
+any server starts on it, then put the blobs back in the bucket and start the servers.
+
+### Check it works
+
+The server is ready:
+
+```sh
+curl -s http://127.0.0.1:9464/readyz
+```
+
+```text
+ok
+```
+
+A file cached before the backup is a hit, served from the restored blobs:
+
+```sh
+curl -s -o /dev/null -w '%{http_code} %{size_download}\n' -H 'Host: cache.example.org' http://127.0.0.1:8080/npm/lodash/-/lodash-4.17.21.tgz
+journalctl -u cachedaddy -n 1 --output cat | grep -o '"result":"[a-z]*"'
+```
+
+```text
+200 318961
+"result":"hit"
+```
+
+The start found the blobs and the metadata in agreement:
+
+```text
+{"timestamp":"2026-12-07T14:49:51.240520Z","level":"INFO","fields":{"message":"storage reconciled with the metadata store","stray_blobs":0,"missing_blobs":0},"target":"cachedaddy_core::evict"}
+```
+
+And the TLS listener serves the certificate it had before, without ordering a new one. Its
+serial is the one the backed-up server served, and this run of the service logged no order:
+
+```sh
+openssl s_client -connect 127.0.0.1:443 -servername cache.example.org </dev/null 2>/dev/null | openssl x509 -noout -serial -enddate
+journalctl -u cachedaddy --output cat _SYSTEMD_INVOCATION_ID=$(systemctl show -p InvocationID --value cachedaddy) | grep -c 'ordering the certificate'
+```
+
+```text
+serial=285C39055593ECA8
+notAfter=Dec  8 14:48:12 2026 GMT
+0
+```
+
+A restore without the dump (blobs alone) starts as a new server: the blobs are adopted as orphans
+and swept, and every certificate is ordered again, which counts against the CA's rate limits.
+
+## Move a server to PostgreSQL and S3
+
+A single server on redb and the filesystem moves to the shared stores that
+[replicas](/guides/replicas) use. The dump moves the metadata. The blobs either move with it or
+are left behind and fetched again as clients ask: see [*Or start fresh*](#or-start-fresh).
+
+1. **Write the new configuration** beside the old one: the same file with `[blob]` and
+   `[metadata]` replaced. The database password goes in the service's environment, so the
+   `meta` commands read it the same way:
+
+   ```toml
+   [blob]
+   type = "s3"
+   endpoint = "https://s3.example.org"
+   bucket = "cachedaddy"
+   prefix = "cache/"
+   access_key_id = "AKIAEXAMPLE"
+   secret_access_key_file = "/etc/cachedaddy/s3-secret-key"
+
+   [metadata]
+   type = "postgres"
+   host = "db.example.org"
+   user = "cachedaddy"
+   database = "cachedaddy"
+   ca_file = "/etc/cachedaddy/db-ca.pem"
+   ```
+
+   ```sh
+   printf 'PGPASSWORD=%s\n' "$DB_PASSWORD" | sudo install -m 0640 -o root -g cachedaddy /dev/stdin /etc/cachedaddy/env
+   ```
+
+   Add `EnvironmentFile=/etc/cachedaddy/env` to the unit's `[Service]` section and run
+   `sudo systemctl daemon-reload`. `meta export` and `meta import` take the password only from
+   the environment for now: a `password` or `password_file` in `[metadata]` is not passed to them
+   ([#119](https://github.com/yashau/cachedaddy/issues/119)), while `serve` reads either.
+
+2. **Stop the server and export** with the old configuration:
+
+   ```sh
+   sudo systemctl stop cachedaddy
+   sudo -u cachedaddy cachedaddy meta export --config /etc/cachedaddy/config.toml --output /var/backups/cachedaddy/to-postgres.dump
+   ```
+
+   ```text
+   exported 11 blobs, 11 entries, 2 state documents and 8 stats rows
+   ```
+
+3. **Import into PostgreSQL** with the new one. The import creates the schema and its tables
+   and fills them in one transaction:
+
+   ```sh
+   sudo -u cachedaddy sh -c 'set -a; . /etc/cachedaddy/env; exec cachedaddy meta import --config /etc/cachedaddy/config.new.toml --input /var/backups/cachedaddy/to-postgres.dump'
+   ```
+
+   ```text
+   imported 11 blobs, 11 entries, 2 state documents and 8 stats rows
+   ```
+
+   Run twice, the second import is refused, and the store is left as the first made it:
+
+   ```text
+   cannot import: invalid: the metadata store in schema cachedaddy exists and holds blobs, entries, state or stats: an import makes a new store, so import into an empty schema
+   ```
+
+4. **Copy the blobs into the bucket** under the store's layout. Both stores keep an object at
+   `sha256/<2 hex>/<2 hex>/<64 hex>`, the S3 store after its `prefix`
+   ([*Blob store*](/concepts/storage/blob-store)), so the filesystem's `sha256` directory
+   copies across as it is. Copy only `sha256/`, not the store's `tmp/` or `readers/`:
+
+   ```sh
+   rclone copy /var/lib/cachedaddy/blobs/sha256 s3:cachedaddy/cache/sha256
+   rclone size s3:cachedaddy/cache/sha256
+   ```
+
+   ```text
+   Total objects: 11
+   Total size: 738.459 KiB (756182 Byte)
+   ```
+
+5. **Switch the configuration and start:**
+
+   ```sh
+   sudo mv /etc/cachedaddy/config.toml /etc/cachedaddy/config.redb.toml
+   sudo mv /etc/cachedaddy/config.new.toml /etc/cachedaddy/config.toml
+   sudo systemctl start cachedaddy
+   ```
+
+   The server opens the new stores, serves what it had as hits, and the certificate it had
+   before (the same serial as in [*Check it works*](#check-it-works)), from PostgreSQL:
+
+   ```text
+   {"timestamp":"2026-12-07T14:52:57.935942Z","level":"INFO","fields":{"message":"blob store ready","type":"s3"},"target":"cachedaddy::startup"}
+   {"timestamp":"2026-12-07T14:52:57.935945Z","level":"INFO","fields":{"message":"metadata store ready","type":"postgres"},"target":"cachedaddy::startup"}
+   {"timestamp":"2026-12-07T14:52:58.089142Z","level":"INFO","fields":{"message":"storage reconciled with the metadata store","stray_blobs":0,"missing_blobs":0},"target":"cachedaddy_core::evict"}
+   ```
+
+Keep `/var/lib/cachedaddy` and the redb configuration until you are satisfied, then delete them
+by exact path. To add replicas now, follow [Run several replicas](/guides/replicas) from its
+step 3.
+
+### What the reconciliation at start does
+
+Each start compares the blob store with the metadata, in the background while it serves
+([*Startup reconciliation*](/concepts/eviction/purge)):
+
+- **A missing blob**, one the metadata refers to with no object in the store, is evicted with
+  every entry that refers to it. The next request for those entries is a miss and fetches them
+  again.
+- **A stray blob**, an object no record names, is adopted as an orphan and deleted after
+  `orphan_grace`, unless an entry comes to refer to it first.
+
+So a copy that missed objects, or a bucket holding objects from an earlier attempt, costs
+refetches and nothing else. With one object left out of the copy and one stray put in, the next
+start logged:
+
+```text
+{"timestamp":"2026-12-07T14:53:08.248692Z","level":"INFO","fields":{"message":"storage reconciled with the metadata store","stray_blobs":1,"missing_blobs":1},"target":"cachedaddy_core::evict"}
+```
+
+and counted them in `cachedaddy_reconciled_total` ([metrics](/reference/metrics)):
+
+```text
+cachedaddy_reconciled_total{result="missing-blob",otel_scope_name="cachedaddy"} 1
+cachedaddy_reconciled_total{result="stray-blob",otel_scope_name="cachedaddy"} 1
+```
+
+The file whose blob was missing came back as a `miss`, fetched from upstream again.
+
+### Or start fresh
+
+Skip steps 2 to 4: start on an empty schema and an empty bucket (or prefix), and the cache fills
+from upstream as clients ask. Starting fresh is simpler when:
+
+- the blob store is large and the bucket far away, so copying it takes longer than the cache
+  takes to refill what clients still use;
+- you do not need the stats history;
+- the server has no ACME certificates, or ordering them again is fine. A fresh store has none
+  and orders each again at start, which counts against the CA's rate limits.
+
+The old filesystem blobs are then simply deleted with the old data directory.
+
+## Upgrade across a store version change
+
+A redb store records its schema version (what cachedaddy keeps in it) and its format version (the
+major version of redb, whose file format changes between majors). A build reads only its own
+versions and refuses any other at open, so an upgrade that changes either goes through a dump:
+export with the old build, import with the new. PostgreSQL needs none of this: its schema changes
+are migrations the server runs at start.
+
+**Check first.** With the server stopped, ask the new build to read the store. An export to
+standard output, thrown away, reads the whole store and writes nothing:
+
+```sh
+sudo systemctl stop cachedaddy
+sudo -u cachedaddy /usr/local/bin/cachedaddy.new meta export --config /etc/cachedaddy/config.toml > /dev/null
+```
+
+If it prints `exported ...`, install the new binary and start: nothing else is needed. If the
+store's version changed, it is refused:
+
+```text
+cannot export: invalid: /var/lib/cachedaddy/metadata.redb has metadata schema version 4 and redb format version 5, and this build reads schema version 5 and format version 5: export it with the build that wrote it (`cachedaddy meta export`), then import the dump with this one (`cachedaddy meta import`)
+```
+
+A server started on such a store without the steps below fails the same way, and the old store is
+left as it was:
+
+```text
+{"timestamp":"2026-12-07T14:53:32.220431Z","level":"ERROR","fields":{"message":"cannot start","error":"metadata failed to start: invalid: /var/lib/cachedaddy/metadata.redb has metadata schema version 4 and redb format version 5, and this build reads schema version 5 and format version 5: export it with the build that wrote it (`cachedaddy meta export`), then import the dump with this one (`cachedaddy meta import`)"},"target":"cachedaddy::startup"}
+```
+
+The run here upgraded a store of schema version 4; a redb major changes the format version
+instead, with the same message and the same steps:
+
+1. **Export with the old build,** still installed as `/usr/local/bin/cachedaddy`:
+
+   ```sh
+   sudo -u cachedaddy /usr/local/bin/cachedaddy meta export --config /etc/cachedaddy/config.toml --output /var/backups/cachedaddy/upgrade.dump
+   ```
+
+   ```text
+   exported 6 blobs, 6 entries, 0 state documents and 6 stats rows
+   ```
+
+2. **Move the old store aside** (keep it until the new one serves) and **install the new build:**
+
+   ```sh
+   sudo -u cachedaddy mv /var/lib/cachedaddy/metadata.redb /var/lib/cachedaddy/metadata.redb.old
+   sudo install -m 0755 /usr/local/bin/cachedaddy.new /usr/local/bin/cachedaddy
+   ```
+
+3. **Import with the new build and start.** The blobs stay where they are:
+
+   ```sh
+   sudo -u cachedaddy /usr/local/bin/cachedaddy meta import --config /etc/cachedaddy/config.toml --input /var/backups/cachedaddy/upgrade.dump
+   sudo systemctl start cachedaddy
+   ```
+
+   ```text
+   imported 6 blobs, 6 entries, 0 state documents and 6 stats rows
+   ```
+
+The server is ready, reconciles with no stray or missing blob, and serves what it had as hits.
+If the new build misbehaves, go back: stop it, put `metadata.redb.old` back at its path, and run
+the old binary.
+
+## Move to a new host
+
+The restore above, on another machine, with the blob store copied over the network. Install the
+same release and the unit on the new host first.
+
+1. **On the old host, stop and export:**
+
+   ```sh
+   sudo systemctl stop cachedaddy
+   sudo -u cachedaddy cachedaddy meta export --config /etc/cachedaddy/config.toml --output /var/backups/cachedaddy/move.dump
+   ```
+
+   ```text
+   exported 11 blobs, 11 entries, 2 state documents and 8 stats rows
+   ```
+
+2. **Copy the configuration, the blobs and the dump** to the new host, as root at both ends so
+   owners and modes come across (the directories made first on the new host, owned by
+   `cachedaddy`):
+
+   ```sh
+   ssh admin@new.example.org 'sudo install -d -m 0750 -o cachedaddy -g cachedaddy /var/lib/cachedaddy /var/backups/cachedaddy'
+   sudo rsync -a --stats --rsync-path="sudo rsync" /etc/cachedaddy/ admin@new.example.org:/etc/cachedaddy/
+   sudo rsync -a --stats --rsync-path="sudo rsync" /var/lib/cachedaddy/blobs/ admin@new.example.org:/var/lib/cachedaddy/blobs/
+   sudo rsync -a --rsync-path="sudo rsync" /var/backups/cachedaddy/move.dump admin@new.example.org:/var/backups/cachedaddy/
+   ```
+
+   For the blobs, `--stats` ends with:
+
+   ```text
+   Number of regular files transferred: 11
+   Total transferred file size: 756,182 bytes
+   ```
+
+3. **On the new host, import and start:**
+
+   ```sh
+   sudo -u cachedaddy cachedaddy meta import --config /etc/cachedaddy/config.toml --input /var/backups/cachedaddy/move.dump
+   sudo systemctl start cachedaddy
+   ```
+
+   ```text
+   imported 11 blobs, 11 entries, 2 state documents and 8 stats rows
+   ```
+
+4. **Check it** as in [*Check it works*](#check-it-works): on the new host `/readyz` answered
+   `ok`, the lodash tarball was a hit, and the TLS listener served serial `285C39055593ECA8`, the
+   old host's certificate, with no new order. Then point the DNS names or the load balancer at
+   the new host.
+
+With PostgreSQL and S3 a host move is only a new server with the same configuration: nothing
+local is kept but the spool.
+
+## Next
+
+- [Metadata store](/concepts/storage/metadata): the dump's format and what export and import
+  check.
+- [CLI reference](/reference/cli): `meta export` and `meta import`.
+- [Run several replicas](/guides/replicas): after moving to PostgreSQL and S3.
+- [Purge, reconciliation and a full disk](/concepts/eviction/purge): the reconciliation in detail.
