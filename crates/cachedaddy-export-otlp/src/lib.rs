@@ -436,6 +436,24 @@ impl Exporter for Otlp {
             }
         }
     }
+
+    /// Over HTTP a 429 or 5xx; over gRPC the codes OTLP lists as retryable (`CANCELLED`,
+    /// `DEADLINE_EXCEEDED`, `ABORTED`, `OUT_OF_RANGE`, `UNAVAILABLE`, `DATA_LOSS`), or an HTTP
+    /// status gRPC maps to `UNAVAILABLE` (429, 502, 503, 504). `RESOURCE_EXHAUSTED` is retryable
+    /// only with retry information, which is not read, so it is not retried.
+    fn retryable(&self, answer: &Answer) -> bool {
+        match self.protocol {
+            Protocol::HttpProtobuf => answer.status == 429 || (500..600).contains(&answer.status),
+            Protocol::Grpc if answer.status != 200 => matches!(answer.status, 429 | 502..=504),
+            Protocol::Grpc => matches!(
+                answer
+                    .trailers
+                    .get("grpc-status")
+                    .or_else(|| answer.headers.get("grpc-status")),
+                Some("1" | "4" | "10" | "11" | "14" | "15")
+            ),
+        }
+    }
 }
 
 #[cfg(test)]
