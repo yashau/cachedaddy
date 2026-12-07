@@ -58,7 +58,8 @@
 # results.jsonl, one object per run: round, case, server, requests, bytes, seconds, cpu_seconds,
 # mb_per_cpu_s, req_per_cpu_s, steal_pct, client_cpu_pct, p50_ms, p99_ms (responses under 1 MiB),
 # not_200, cs_per_req (the server's context switches per request, voluntary and not, from its
-# unit's threads).
+# unit's threads), log_dropped (the JSON lines a build's stdout writer dropped during the run,
+# `[log] overflow = "drop"`, the default; 0 for nginx).
 # Remote snippets are single-quoted on purpose: they expand on the hosts.
 # shellcheck disable=SC2016
 
@@ -259,7 +260,7 @@ client_run() { # <case> <plain port> <tls port>: every client at once, combined
   # requests and bytes summed, seconds the longest, client CPU the busiest, p50 the median and p99
   # the highest of the clients', not-200 summed.
   cat "$LOAD_RUN"/client.* | sort -k5 -n | awk '{ n += $1; b += $2; if ($3 > s) s = $3; if ($4 > c) c = $4; p50[NR] = $5 + 0; if ($6 > p99) p99 = $6; bad += $7 }
-    END { printf "%d %d %.3f %s %s %s %d\n", n, b, s, c, p50[int((NR + 1) / 2)], p99, bad }'
+    END { printf "%d %d %.3f %s %s %s %d\n", n, b, s, c + 0, p50[int((NR + 1) / 2)] + 0, p99 + 0, bad }'
   rm -f "$LOAD_RUN"/client.*
 }
 client_run1() {
@@ -325,12 +326,19 @@ rm -f out.* urls.* times
 EOF
 }
 
-# The unit's cgroup CPU in µs, and the host's steal and total jiffies.
+# The unit's cgroup CPU in µs, the host's steal and total jiffies, the unit's context switches
+# and, for a cachedaddy build, the JSON lines its stdout writer has dropped so far
+# (`cachedaddy_log_dropped_total` from its admin listener; 0 for nginx).
 server_cpu() { # <unit>
-  on_server "$1" <<'EOF'
+  on_server "$1" "$DIR" <<'EOF'
 cg=/sys/fs/cgroup$(systemctl show -p ControlGroup --value "$1")
 cs=$(for p in $(cat "$cg/cgroup.procs"); do cat /proc/"$p"/task/*/status 2>/dev/null; done | awk '/ctxt_switches/ { n += $2 } END { print n + 0 }')
-echo "$(awk '/^usage_usec/ { print $2 }' "$cg/cpu.stat") $(awk '/^cpu / { print $9, $2 + $3 + $4 + $5 + $6 + $7 + $8 + $9 }' /proc/stat) $cs"
+dropped=0 config=$HOME/$2/$1/config.toml
+if [ -f "$config" ]; then
+  admin=$(sed -n 's/^address = "\(127\.0\.0\.1:[0-9]*\)"$/\1/p' "$config")
+  dropped=$(curl -fsS "http://$admin/metrics" | awk '/^cachedaddy_log_dropped_total[{ ]/ { n += $NF } END { print n + 0 }')
+fi
+echo "$(awk '/^usage_usec/ { print $2 }' "$cg/cpu.stat") $(awk '/^cpu / { print $9, $2 + $3 + $4 + $5 + $6 + $7 + $8 + $9 }' /proc/stat) $cs $dropped"
 EOF
 }
 
@@ -361,12 +369,12 @@ measure() { # <round> <case> <label> <plain> <tls> <unit>
   background stop "$tls"
   echo "$round $case $label $line $before $after" >>"$LOAD_RUN/runs.txt"
   result "$(awk '{
-    n = $4; b = $5; s = $6; cpu = ($15 - $11) / 1e6; if (cpu <= 0) cpu = 1e-6
-    steal = ($17 - $13) > 0 ? 100 * ($16 - $12) / ($17 - $13) : 0; cs = n > 0 ? ($18 - $14) / n : 0
+    n = $4; b = $5; s = $6; cpu = ($16 - $11) / 1e6; if (cpu <= 0) cpu = 1e-6
+    steal = ($18 - $13) > 0 ? 100 * ($17 - $12) / ($18 - $13) : 0; cs = n > 0 ? ($19 - $14) / n : 0
     printf "{\"round\":%d,\"case\":\"%s\",\"server\":\"%s\",\"requests\":%d,\"bytes\":%d,\"seconds\":%s,\"cpu_seconds\":%.3f,", $1, $2, $3, n, b, s, cpu
-    printf "\"mb_per_cpu_s\":%.1f,\"req_per_cpu_s\":%.0f,\"steal_pct\":%.2f,\"client_cpu_pct\":%s,\"p50_ms\":%s,\"p99_ms\":%s,\"not_200\":%d,\"cs_per_req\":%.3f}", b / 1e6 / cpu, n / cpu, steal, $7, $8, $9, $10, cs
+    printf "\"mb_per_cpu_s\":%.1f,\"req_per_cpu_s\":%.0f,\"steal_pct\":%.2f,\"client_cpu_pct\":%s,\"p50_ms\":%s,\"p99_ms\":%s,\"not_200\":%d,\"cs_per_req\":%.3f,\"log_dropped\":%d}", b / 1e6 / cpu, n / cpu, steal, $7, $8, $9, $10, cs, $20 - $15
   }' <<<"$round $case $label $line $before $after")"
-  log "$(jq -r '"round \(.round) \(.case | . + " " * (14 - length)) \(.server | . + " " * (10 - length)) \(.bytes / 1e6 / .seconds | floor | tostring | " " * (6 - length) + .) MB/s \(.requests / .seconds | floor | tostring | " " * (6 - length) + .) req/s \(.cpu_seconds / .seconds * 100 | floor / 100) cores \(.mb_per_cpu_s | floor | tostring | " " * (6 - length) + .) MB/cpu-s \(.req_per_cpu_s | tostring | " " * (7 - length) + .) req/cpu-s  p99 \(.p99_ms) ms  steal \(.steal_pct) %  client \(.client_cpu_pct) %\(if .not_200 > 0 then "  \(.not_200) not 200" else "" end)"' <<<"$(tail -1 "$LOAD_RUN/results.jsonl")")"
+  log "$(jq -r '"round \(.round) \(.case | . + " " * (14 - length)) \(.server | . + " " * (10 - length)) \(.bytes / 1e6 / .seconds | floor | tostring | " " * (6 - length) + .) MB/s \(.requests / .seconds | floor | tostring | " " * (6 - length) + .) req/s \(.cpu_seconds / .seconds * 100 | floor / 100) cores \(.mb_per_cpu_s | floor | tostring | " " * (6 - length) + .) MB/cpu-s \(.req_per_cpu_s | tostring | " " * (7 - length) + .) req/cpu-s  p99 \(.p99_ms) ms  steal \(.steal_pct) %  client \(.client_cpu_pct) %\(if .not_200 > 0 then "  \(.not_200) not 200" else "" end)\(if .log_dropped > 0 then "  \(.log_dropped) log lines dropped" else "" end)"' <<<"$(tail -1 "$LOAD_RUN/results.jsonl")")"
   check "$(jq -r 'if .not_200 == 0 then 0 else 1 end' <<<"$(tail -1 "$LOAD_RUN/results.jsonl")")" "ab: round $round $case $label: every answer 200"
 }
 
@@ -391,8 +399,9 @@ compare() {
     group_by([.case, .server]) | map({case: .[0].case, server: .[0].server,
       mbs: (map(.bytes / 1e6 / .seconds) | median), rps: (map(.requests / .seconds) | median),
       mbc: (map(.mb_per_cpu_s) | median), rpc: (map(.req_per_cpu_s) | median),
-      p99: (map(.p99_ms) | median), steal: (map(.steal_pct) | median)})
-    | .[] | "\(.case | . + " " * (14 - length)) \(.server | . + " " * (10 - length)) \(.mbs | floor | tostring | " " * (6 - length) + .) MB/s \(.rps | floor | tostring | " " * (6 - length) + .) req/s \(.mbc | floor | tostring | " " * (6 - length) + .) MB/cpu-s \(.rpc | floor | tostring | " " * (7 - length) + .) req/cpu-s  p99 \(.p99) ms  steal \(.steal * 100 | floor / 100) %"' "$LOAD_RUN/results.jsonl")"
+      p99: (map(.p99_ms) | median), steal: (map(.steal_pct) | median),
+      dropped: (map(.log_dropped // 0) | add)})
+    | .[] | "\(.case | . + " " * (14 - length)) \(.server | . + " " * (10 - length)) \(.mbs | floor | tostring | " " * (6 - length) + .) MB/s \(.rps | floor | tostring | " " * (6 - length) + .) req/s \(.mbc | floor | tostring | " " * (6 - length) + .) MB/cpu-s \(.rpc | floor | tostring | " " * (7 - length) + .) req/cpu-s  p99 \(.p99) ms  steal \(.steal * 100 | floor / 100) %\(if .dropped > 0 then "  \(.dropped) log lines dropped in all" else "" end)"' "$LOAD_RUN/results.jsonl")"
 }
 
 stop() {
