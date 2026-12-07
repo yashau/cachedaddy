@@ -279,3 +279,23 @@ fn a_route_counts_into_each_metrics_it_is_used_with() {
     assert_eq!(hits(&one).as_deref(), Some("3"));
     assert_eq!(hits(&two).as_deref(), Some("5"));
 }
+
+#[test]
+fn the_log_lines_dropped_are_read_when_collected() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let metrics = Metrics::new().unwrap();
+    let dropped = Arc::new(AtomicU64::new(0));
+    let count = Arc::clone(&dropped);
+    metrics.observe_log_dropped(move || count.load(Ordering::Relaxed));
+    let value = || {
+        metrics
+            .render()
+            .unwrap()
+            .lines()
+            .find(|line| line.starts_with("cachedaddy_log_dropped_total{"))
+            .and_then(|line| line.rsplit(' ').next().map(str::to_owned))
+    };
+    assert_eq!(value().as_deref(), Some("0"));
+    dropped.store(42, Ordering::Relaxed);
+    assert_eq!(value().as_deref(), Some("42"));
+}

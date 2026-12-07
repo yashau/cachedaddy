@@ -50,7 +50,9 @@ pub fn restart_only_changes(running: &Config, reloaded: &Config) -> Vec<&'static
             a.name == b.name && a.type_name == b.type_name && a.settings == b.settings
         });
     let changed = [
-        running.log.format != reloaded.log.format || running.log.access != reloaded.log.access,
+        running.log.format != reloaded.log.format
+            || running.log.access != reloaded.log.access
+            || running.log.overflow != reloaded.log.overflow,
         running.limits != reloaded.limits,
         running.internal != reloaded.internal,
         running.outbound != reloaded.outbound,

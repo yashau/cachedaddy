@@ -624,6 +624,18 @@ impl Metrics {
             .build();
     }
 
+    /// Reads `dropped`, the log lines stdout's writer dropped because its reader fell behind,
+    /// when the metrics are collected.
+    pub fn observe_log_dropped(&self, dropped: impl Fn() -> u64 + Send + Sync + 'static) {
+        self.meter
+            .u64_observable_counter("cachedaddy.log.dropped")
+            .with_description(
+                "Log lines dropped, never written, because standard output's reader fell behind.",
+            )
+            .with_callback(move |observer| observer.observe(dropped(), &[]))
+            .build();
+    }
+
     /// Everything, in the Prometheus text format.
     ///
     /// # Errors

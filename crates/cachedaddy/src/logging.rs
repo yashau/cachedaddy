@@ -12,13 +12,13 @@ use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 use tracing_subscriber::{EnvFilter, Layer as _, reload};
 
-use crate::config::LogFormat;
+use crate::config::{LogFormat, LogOverflow};
 
 mod json;
 mod out;
 
-pub use out::Flush;
 use out::Stdout;
+pub use out::{Dropped, Flush};
 
 /// Installs the process's log subscriber: `format` to stdout, filtered by `level` (a mode, or
 /// `tracing` filter directives; see [`log_level::filter`]) and, unless `access`, without the
@@ -29,7 +29,8 @@ use out::Stdout;
 /// whose lines stay as they are. Panics are logged too, as error lines (target
 /// `cachedaddy::panic`). Returns the level, to change while the process runs, and for JSON
 /// lines, which reach stdout through a writer thread ([`out`]), the [`Flush`] to keep until the
-/// process is done: dropping it writes what is left.
+/// process is done: dropping it writes what is left. A JSON line that finds the writer's buffer
+/// full does as `overflow` says; a pretty one is written directly, and waits.
 ///
 /// # Errors
 ///
@@ -41,10 +42,11 @@ pub fn init(
     access: bool,
     telemetry: &Telemetry,
     exporters: bool,
+    overflow: LogOverflow,
 ) -> Result<(Arc<LogLevel>, Option<Flush>), String> {
     let (writer, flush) = match format {
         LogFormat::Json => {
-            let (out, flush) = out::Out::stdout().map_err(|error| error.to_string())?;
+            let (out, flush) = out::Out::stdout(overflow).map_err(|error| error.to_string())?;
             (Stdout::Gathered(out), Some(flush))
         }
         LogFormat::Pretty => (Stdout::Direct, None),

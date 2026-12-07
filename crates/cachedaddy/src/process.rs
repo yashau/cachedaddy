@@ -66,13 +66,14 @@ pub(super) fn serve(
         let log = &loaded.config.log;
         let telemetry = Telemetry::new();
         let exporters = !loaded.config.exporter.is_empty();
-        // `_flush` is held to the end: dropping it writes the lines still buffered.
-        let (level, _flush) = match logging::init(
+        // `flush` is held to the end: dropping it writes the lines still buffered.
+        let (level, flush) = match logging::init(
             log_format.unwrap_or(log.format),
             log_level.as_deref().unwrap_or(&log.level),
             log.access,
             &telemetry,
             exporters,
+            log.overflow,
         ) {
             Ok(level) => level,
             Err(error) => {
@@ -83,6 +84,7 @@ pub(super) fn serve(
         let logs = Logs {
             level,
             cli: log_level,
+            dropped: flush.as_ref().map(logging::Flush::dropped),
         };
         let inherited = match inherited {
             Ok(inherited) => inherited,
@@ -324,6 +326,9 @@ async fn run(
         store,
     } = started;
     server.set_log_level(Arc::clone(&logs.level));
+    if let Some(dropped) = logs.dropped.clone() {
+        metrics.observe_log_dropped(move || dropped.count());
+    }
     // Taking over: the old process drains now; if it gave up instead, this one stops.
     let mut stop = None;
     if let Some(handover) = &mut handover

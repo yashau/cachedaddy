@@ -234,7 +234,8 @@ fn a_reload_names_only_the_restart_only_sections_that_changed() {
         changes(&FULL.replace("max_groups = 500", "max_groups = 600"), &[]),
         ["stats"]
     );
-    // Of `[log]`, a reload applies the level; the format and the access lines need a restart.
+    // Of `[log]`, a reload applies the level; the format, the access lines and the overflow need
+    // a restart.
     assert_eq!(
         changes(FULL, &[("CACHEDADDY_LOG__LEVEL", "debug")]),
         Vec::<&str>::new()
@@ -245,6 +246,10 @@ fn a_reload_names_only_the_restart_only_sections_that_changed() {
     );
     assert_eq!(
         changes(FULL, &[("CACHEDADDY_LOG__ACCESS", "false")]),
+        ["log"]
+    );
+    assert_eq!(
+        changes(FULL, &[("CACHEDADDY_LOG__OVERFLOW", "wait")]),
         ["log"]
     );
     assert_eq!(

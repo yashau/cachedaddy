@@ -244,6 +244,7 @@ impl Cache {
                 config.log.access,
                 &telemetry,
                 false,
+                config.log.overflow,
             )
             .expect("logging");
             std::mem::forget(flush);

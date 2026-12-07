@@ -231,10 +231,11 @@ fn log_level_arg(level: &str) -> Result<String, String> {
 }
 
 /// The log level the process runs at, and `serve --log-level`, which wins over `[log] level`
-/// whenever it is read.
+/// whenever it is read; and the count of lines stdout's writer dropped, for JSON lines.
 struct Logs {
     level: Arc<LogLevel>,
     cli: Option<String>,
+    dropped: Option<cachedaddy::logging::Dropped>,
 }
 
 impl Logs {
@@ -277,6 +278,7 @@ mod tests {
         let logs = Logs {
             level: cachedaddy_core::log_level::LogLevel::new("warning", Box::new(|_| Ok(()))),
             cli: log_level,
+            dropped: None,
         };
         // On every reload too.
         assert_eq!(logs.wanted("debug"), "warning");
