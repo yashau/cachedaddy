@@ -231,6 +231,9 @@ pub struct Log {
     /// Whether stdout gets the access lines (target `cachedaddy::access`) the level shows: all
     /// at `info`, failed and 4xx requests' at `warning`, failed ones' at `error`.
     pub access: bool,
+    /// What a JSON line does when stdout's reader has fallen behind and the writer's buffer is
+    /// full: `drop` (the default; counted, and reported once the reader catches up) or `wait`.
+    pub overflow: LogOverflow,
 }
 
 impl Default for Log {
@@ -239,8 +242,19 @@ impl Default for Log {
             format: LogFormat::Json,
             level: "info".to_owned(),
             access: true,
+            overflow: LogOverflow::Drop,
         }
     }
+}
+
+/// What a line does when stdout's reader has fallen behind (the docs, *Observability*).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogOverflow {
+    /// Dropped and counted, never waited for; lines at `error` wait all the same.
+    Drop,
+    /// Waits for room, so a request waits for the reader.
+    Wait,
 }
 
 /// How log lines are written.

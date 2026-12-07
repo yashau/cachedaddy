@@ -39,12 +39,26 @@
 # i listens on LOAD_AB_PORT + 2i (plain) and + 2i + 1 (TLS), its admin on 127.0.0.1:
 # LOAD_AB_ADMIN_PORT + i; nginx on LOAD_AB_NGINX_PORT and + 1, its origin on LOAD_AB_ORIGIN_PORT.
 # LOAD_AB_KX, when set, is every build's listener `key_exchange` (builds that predate the setting
-# refuse it). Everything runs as the SSH user; the host needs systemd, passwordless sudo, curl,
+# refuse it). LOAD_AB_ENV_<label> (the label with any character but letters, digits and `_` as
+# `_`), when set, is space-separated NAME=value pairs in that build's environment, to compare one
+# binary with a setting and without. LOAD_AB_STDOUT, when set, is every build's unit's
+# `StandardOutput=` (`null`, or `append:<file>`): by default the units log to the journal, whose
+# work per access line can cap a fast host's requests/s (the docs, *When stdout's reader falls
+# behind*), so set it when the server rather than the journal is to be measured.
+#
+# Clients (LOAD_AB_CLIENTS): space-separated SSH targets that each run every case's
+# LOAD_AB_STREAMS streams at once, for a server one client host cannot saturate; E2E_CLIENT
+# alone by default. A run's requests and bytes are summed over them, its seconds and client CPU
+# the highest, its p50 the median of theirs and its p99 the highest. LOAD_AB_BG_CLIENT, when set,
+# is an SSH target that during every measured run downloads the large file over TLS from the
+# server measured in LOAD_AB_BG_STREAMS (4) streams again and again: long, CPU-heavy responses
+# beside the case's own, to see how small requests fare next to them. Everything runs as the SSH user; the host needs systemd, passwordless sudo, curl,
 # openssl, apt-get and dpkg; the client curl (with OpenSSL 3.5 or later for the hs-pq case) and
 # mise (tests/e2e/lib.sh: the mix's URL list).
 # results.jsonl, one object per run: round, case, server, requests, bytes, seconds, cpu_seconds,
 # mb_per_cpu_s, req_per_cpu_s, steal_pct, client_cpu_pct, p50_ms, p99_ms (responses under 1 MiB),
-# not_200.
+# not_200, cs_per_req (the server's context switches per request, voluntary and not, from its
+# unit's threads).
 # Remote snippets are single-quoted on purpose: they expand on the hosts.
 # shellcheck disable=SC2016
 
@@ -72,6 +86,10 @@ MIX_REQUESTS=${LOAD_AB_MIX_REQUESTS:-300}
 KX=${LOAD_AB_KX:-}
 CASES=${LOAD_AB_CASES:-big-plain-1 big-plain-N big-aes128-1 big-aes128-N big-aes256-1 big-aes256-N big-chacha-N small-plain-N small-tls-N mix-tls-N}
 NAME=${LOAD_AB_NAME:-ab.load.test}
+# Every client host the load runs from at once (each runs LOAD_AB_STREAMS streams).
+CLIENTS=${LOAD_AB_CLIENTS:-$E2E_CLIENT}
+BG_CLIENT=${LOAD_AB_BG_CLIENT:-}
+BG_STREAMS=${LOAD_AB_BG_STREAMS:-4}
 CLIENT_DIR=${LOAD_AB_CLIENT_DIR:-load-ab}
 
 # The servers measured, as `label plain-port tls-port unit`.
@@ -156,9 +174,10 @@ EOF
     plain=$((PORT + 2 * i)) tls=$((PORT + 2 * i + 1)) admin=127.0.0.1:$((ADMIN_PORT + i))
     i=$((i + 1))
     on_server "$UNIT-$label" "$DIR" "${entry#*=}" "$NAME" "$plain" "$tls" "$admin" "$ORIGIN_PORT" \
-      "$SERVER_CPUS" "$KX" <<'EOF' | tee -a "$LOAD_RUN/setup.txt"
+      "$SERVER_CPUS" "$KX" "$(v=LOAD_AB_ENV_${label//[^A-Za-z0-9_]/_}; echo "${!v:-}")" "${LOAD_AB_STDOUT:-}" <<'EOF' | tee -a "$LOAD_RUN/setup.txt"
 set -eu
-unit=$1 dir=$HOME/$2 binary=$HOME/$3 name=$4 plain=$5 tls=$6 admin=$7 origin=$8 cpus=$9 kx=${10}
+unit=$1 dir=$HOME/$2 binary=$HOME/$3 name=$4 plain=$5 tls=$6 admin=$7 origin=$8 cpus=$9 kx=${10} envs=${11} stdout=${12}
+setenv=(); for e in $envs; do setenv+=(--setenv="$e"); done
 data=$dir/$unit
 mkdir -p "$data/spool"
 kx_line=""; if [ -n "$kx" ]; then kx_line=", key_exchange = \"$kx\""; fi
@@ -202,7 +221,7 @@ type = "redb"
 path = "$data/metadata.redb"
 TOML
 echo "$unit: $("$binary" version 2>&1 | head -1)"
-sudo systemd-run --quiet --unit="$unit" -p User="$(id -un)" -p LimitNOFILE=65536 \
+sudo systemd-run --quiet --unit="$unit" -p User="$(id -un)" -p LimitNOFILE=65536 "${setenv[@]}" ${stdout:+-p StandardOutput=$stdout} \
   -p CPUAffinity="$cpus" "$binary" serve --config "$data/config.toml"
 for _ in $(seq 1 100); do curl -fsS "http://$admin/readyz" >/dev/null 2>&1 && break; sleep 0.1; done
 curl -fsS "http://$admin/readyz" >/dev/null
@@ -210,7 +229,10 @@ EOF
   done
   local ca
   ca=$(on_server "$DIR" <<<'cat "$HOME/$1/tls/ca.pem"')
-  on_client "$CLIENT_DIR" "$ca" <<<'mkdir -p "$HOME/$1"; printf "%s\n" "$2" > "$HOME/$1/ca.pem"'
+  local c
+  for c in $CLIENTS $BG_CLIENT; do
+    E2E_CLIENT=$c on_client "$CLIENT_DIR" "$ca" <<<'mkdir -p "$HOME/$1"; printf "%s\n" "$2" > "$HOME/$1/ca.pem"'
+  done
   local want got file label plain tls unit
   want=$(on_server "$DIR" <<<'cd "$HOME/$1/files" && sha256sum -- *.bin | sort -k2')
   while read -r label plain tls unit; do
@@ -227,7 +249,20 @@ EOF
 
 # One measured run of `case` against a server's ports; prints
 # "<requests> <bytes> <seconds> <client cpu %> <p50 ms> <p99 ms> <not 200>".
-client_run() { # <case> <plain port> <tls port>
+client_run() { # <case> <plain port> <tls port>: every client at once, combined
+  local c i=0 pids=()
+  for c in $CLIENTS; do
+    E2E_CLIENT=$c client_run1 "$@" >"$LOAD_RUN/client.$i" &
+    pids+=($!); i=$((i + 1))
+  done
+  wait "${pids[@]}"
+  # requests and bytes summed, seconds the longest, client CPU the busiest, p50 the median and p99
+  # the highest of the clients', not-200 summed.
+  cat "$LOAD_RUN"/client.* | sort -k5 -n | awk '{ n += $1; b += $2; if ($3 > s) s = $3; if ($4 > c) c = $4; p50[NR] = $5 + 0; if ($6 > p99) p99 = $6; bad += $7 }
+    END { printf "%d %d %.3f %s %s %s %d\n", n, b, s, c, p50[int((NR + 1) / 2)], p99, bad }'
+  rm -f "$LOAD_RUN"/client.*
+}
+client_run1() {
   on_client "$1" "$2" "$3" "$CLIENT_DIR" "$NAME" "$E2E_SERVER_ADDR" "$STREAMS" "$SMALL_REQUESTS" \
     "$HS_REQUESTS" "$MIX_REQUESTS" <<'EOF'
 set -eu
@@ -294,22 +329,42 @@ EOF
 server_cpu() { # <unit>
   on_server "$1" <<'EOF'
 cg=/sys/fs/cgroup$(systemctl show -p ControlGroup --value "$1")
-echo "$(awk '/^usage_usec/ { print $2 }' "$cg/cpu.stat") $(awk '/^cpu / { print $9, $2 + $3 + $4 + $5 + $6 + $7 + $8 + $9 }' /proc/stat)"
+cs=$(for p in $(cat "$cg/cgroup.procs"); do cat /proc/"$p"/task/*/status 2>/dev/null; done | awk '/ctxt_switches/ { n += $2 } END { print n + 0 }')
+echo "$(awk '/^usage_usec/ { print $2 }' "$cg/cpu.stat") $(awk '/^cpu / { print $9, $2 + $3 + $4 + $5 + $6 + $7 + $8 + $9 }' /proc/stat) $cs"
+EOF
+}
+
+# During every run, LOAD_AB_BG_STREAMS streams on LOAD_AB_BG_CLIENT download the large file over
+# TLS again and again from the server measured (see the header).
+background() { # start|stop <tls port>
+  [ -n "$BG_CLIENT" ] || return 0
+  E2E_CLIENT=$BG_CLIENT on_client "$1" "$2" "$CLIENT_DIR" "$NAME" "$E2E_SERVER_ADDR" "$BG_STREAMS" <<'EOF'
+set -eu
+what=$1 tls=$2 dir=$HOME/$3 name=$4 addr=$5 n=$6
+cd "$dir"
+if [ "$what" = stop ]; then touch bg.stop; while pgrep -f bg-loop >/dev/null; do sleep 0.1; done; rm -f bg.stop; exit 0; fi
+rm -f bg.stop
+for _ in $(seq "$n"); do
+  nohup bash -c 'while [ ! -e bg.stop ]; do curl -sS --http1.1 --cacert ca.pem --resolve "$1:$2:$3" -o /dev/null "https://$1:$2/files/big.bin"; done' bg-loop "$name" "$tls" "$addr" >/dev/null 2>&1 &
+done
+sleep 1
 EOF
 }
 
 measure() { # <round> <case> <label> <plain> <tls> <unit>
   local round=$1 case=$2 label=$3 plain=$4 tls=$5 unit=$6 before after line
+  background start "$tls"
   client_run "$case" "$plain" "$tls" >/dev/null # unmeasured: page cache, sessions, allocator
   before=$(server_cpu "$unit")
   line=$(client_run "$case" "$plain" "$tls")
   after=$(server_cpu "$unit")
+  background stop "$tls"
   echo "$round $case $label $line $before $after" >>"$LOAD_RUN/runs.txt"
   result "$(awk '{
-    n = $4; b = $5; s = $6; cpu = ($14 - $11) / 1e6; if (cpu <= 0) cpu = 1e-6
-    steal = ($16 - $13) > 0 ? 100 * ($15 - $12) / ($16 - $13) : 0
+    n = $4; b = $5; s = $6; cpu = ($15 - $11) / 1e6; if (cpu <= 0) cpu = 1e-6
+    steal = ($17 - $13) > 0 ? 100 * ($16 - $12) / ($17 - $13) : 0; cs = n > 0 ? ($18 - $14) / n : 0
     printf "{\"round\":%d,\"case\":\"%s\",\"server\":\"%s\",\"requests\":%d,\"bytes\":%d,\"seconds\":%s,\"cpu_seconds\":%.3f,", $1, $2, $3, n, b, s, cpu
-    printf "\"mb_per_cpu_s\":%.1f,\"req_per_cpu_s\":%.0f,\"steal_pct\":%.2f,\"client_cpu_pct\":%s,\"p50_ms\":%s,\"p99_ms\":%s,\"not_200\":%d}", b / 1e6 / cpu, n / cpu, steal, $7, $8, $9, $10
+    printf "\"mb_per_cpu_s\":%.1f,\"req_per_cpu_s\":%.0f,\"steal_pct\":%.2f,\"client_cpu_pct\":%s,\"p50_ms\":%s,\"p99_ms\":%s,\"not_200\":%d,\"cs_per_req\":%.3f}", b / 1e6 / cpu, n / cpu, steal, $7, $8, $9, $10, cs
   }' <<<"$round $case $label $line $before $after")"
   log "$(jq -r '"round \(.round) \(.case | . + " " * (14 - length)) \(.server | . + " " * (10 - length)) \(.bytes / 1e6 / .seconds | floor | tostring | " " * (6 - length) + .) MB/s \(.requests / .seconds | floor | tostring | " " * (6 - length) + .) req/s \(.cpu_seconds / .seconds * 100 | floor / 100) cores \(.mb_per_cpu_s | floor | tostring | " " * (6 - length) + .) MB/cpu-s \(.req_per_cpu_s | tostring | " " * (7 - length) + .) req/cpu-s  p99 \(.p99_ms) ms  steal \(.steal_pct) %  client \(.client_cpu_pct) %\(if .not_200 > 0 then "  \(.not_200) not 200" else "" end)"' <<<"$(tail -1 "$LOAD_RUN/results.jsonl")")"
   check "$(jq -r 'if .not_200 == 0 then 0 else 1 end' <<<"$(tail -1 "$LOAD_RUN/results.jsonl")")" "ab: round $round $case $label: every answer 200"
@@ -317,7 +372,8 @@ measure() { # <round> <case> <label> <plain> <tls> <unit>
 
 compare() {
   local round case all count k label plain tls unit
-  sync_repo "$E2E_CLIENT" # the mix's URL list is the repository's Python (lib.sh)
+  local c
+  for c in $CLIENTS; do sync_repo "$c"; done # the mix's URL list is the repository's Python (lib.sh)
   mapfile -t all < <(servers)
   count=${#all[@]}
   : >"$LOAD_RUN/runs.txt"

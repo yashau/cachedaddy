@@ -145,10 +145,27 @@ where
             }
             line.extend_from_slice(b"}\n");
             // As the layer writes its lines: a failed write is not the format's error.
-            let _ = self.out.make_writer().write_all(line);
+            let _ = self.out.make_writer_for(event.metadata()).write_all(line);
             Ok(())
         })
     }
+}
+
+/// The line that reports `n` lines dropped because stdout's reader fell behind ([`super::out`]):
+/// a warning, as this format writes one, with target `cachedaddy::log`.
+pub(super) fn dropped(n: u64) -> Vec<u8> {
+    let since = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let mut line = Vec::with_capacity(192);
+    line.extend_from_slice(b"{\"timestamp\":\"");
+    Stamp::default().write(since, &mut line);
+    line.extend_from_slice(
+        b"\",\"level\":\"WARN\",\"fields\":{\"message\":\"stdout's reader fell behind: log lines were dropped\",\"dropped\":",
+    );
+    line.extend_from_slice(n.to_string().as_bytes());
+    line.extend_from_slice(b"},\"target\":\"cachedaddy::log\"}\n");
+    line
 }
 
 fn level(level: Level) -> &'static str {

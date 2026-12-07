@@ -136,3 +136,49 @@ minimum release age did: `filtered` or `withheld`, and how many versions it held
 [*Minimum release age*](/concepts/min-age)), `principal`
 (who a cache's auth schemes allowed, absent otherwise), `client` (the resolved address) and `trace_id`: the incoming W3C `traceparent`'s trace id when valid, else a
 fresh one.
+
+## When stdout's reader falls behind
+
+Each request writes one access line at `info`, and stdout's reader has to take every one of
+them. Under systemd that reader is the journal, and anything forwarding from it (a syslog daemon,
+say) reads each line again. At tens of thousands of requests per second they can cost more CPU
+than the reader has: on an 8-CPU server serving small warm hits, with journald and a forwarding
+syslog daemon reading stdout, cachedaddy levelled off with CPUs to spare while the two used about
+two cores, and with stdout not read at all the same server answered about a third more requests
+per second.
+
+JSON lines reach stdout through a writer thread with a buffer of 1 MiB (see [*The JSON
+lines*](/operations/log-levels)). What a line does when the reader has fallen so far behind that
+the buffer is full is `[log] overflow`:
+
+- **`drop`** (the default): the line is dropped, never waited for, so serving never waits on
+  logging. Each one is counted in `cachedaddy.log.dropped`
+  ([metrics](/reference/metrics#logs)). Once the reader has caught up (the writer takes a buffer
+  that did not fill), one warning goes out ahead of the next lines, target `cachedaddy::log`, with
+  `dropped`, the lines lost since the last such warning; what is still unreported at shutdown is
+  reported then. Lines at `error` wait for room all the same: they are few, and the one a process
+  stops on is the line most worth keeping. Every other line can be dropped: the access lines (at
+  `info` whatever their status), and the startup and shutdown lines, though those come while
+  nothing else fills the buffer.
+- **`wait`**: every line waits for room, as a direct write to stdout would, and so does the
+  request that logged it. For a deployment that must keep every line and would rather serve more
+  slowly than lose one.
+
+Pretty lines are written directly, without the buffer, and always wait.
+
+A dropped access line is still a request served, counted in the metrics and seen by the
+exporters. To keep the access log's cost down at high rates rather than drop from it:
+
+- **Fewer or no access lines on stdout:** `[log] access = false`, or `level = "warning"`, which
+  keeps the failed and 4xx requests' lines (see [*Log levels*](/operations/log-levels)).
+- **An exporter instead:** a Loki or OTLP exporter ships the access lines it is told to, from a
+  bounded queue that drops and counts rather than waits; `access = "all"` with `access_sample`
+  ships a share of requests, and `access_slow` adds the slow ones (see
+  [*Exporters*](/operations/exporters)). With `[log] access = false`, stdout keeps the server's
+  own lines.
+- **A cheaper reader:** standard output sent to a file (systemd's
+  `StandardOutput=append:/var/log/cachedaddy/out.log`, rotated by the file's own tooling) costs a
+  write per batch, not the journal's work per line. The journal's rate limits
+  (`RateLimitIntervalSec=` and `RateLimitBurst=` in `journald.conf`, or `LogRateLimitIntervalSec=`
+  and `LogRateLimitBurst=` in the unit) cap what it stores, though it still reads every line.
+- **`overflow = "wait"`** only where losing a line costs more than the throughput.

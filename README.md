@@ -130,7 +130,9 @@ eviction, and writes a metric point and a JSON access line.</sub>
   request; each line's `trace_id` and `span_id` are structured metadata, which Grafana links to
   the trace.
 - **The access line** carries `cache`, `result`, `key`, `fetched_at_ms`, `upstream_ms`,
-  `ttfb_ms`, `principal`, `client` and `trace_id`, among others.
+  `ttfb_ms`, `principal`, `client` and `trace_id`, among others. Serving never waits for
+  stdout's reader: a line it has no room for is dropped and counted (`cachedaddy.log.dropped`),
+  unless `[log] overflow = "wait"`.
 - **Every response** says what the cache did in a `Cache-Status` field (RFC 9211):
   `cachedaddy; hit`, or `cachedaddy; fwd=uri-miss; fwd-status=200; stored` and the like, so
   `curl -I` or a test sees a hit without reading counters ([response

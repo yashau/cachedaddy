@@ -155,3 +155,19 @@ fn exporters_choose_their_access_lines_and_stdout_its_own() {
         "{found:#?}"
     );
 }
+
+#[test]
+fn the_log_overflow_drops_by_default_and_can_wait() {
+    use crate::config::LogOverflow;
+    let defaults = loaded(MINIMAL, &[]).config;
+    assert_eq!(defaults.log.overflow, LogOverflow::Drop);
+    // Printed by check-config.
+    let rendered = render(&defaults).unwrap();
+    assert!(rendered.contains("overflow = \"drop\""), "{rendered}");
+    let wait = loaded(&format!("{MINIMAL}\n[log]\noverflow = \"wait\"\n"), &[]).config;
+    assert_eq!(wait.log.overflow, LogOverflow::Wait);
+    let from_env = loaded(MINIMAL, &[("CACHEDADDY_LOG__OVERFLOW", "wait")]).config;
+    assert_eq!(from_env.log.overflow, LogOverflow::Wait);
+    let found = problems(&format!("{MINIMAL}\n[log]\noverflow = \"block\"\n"), &[]);
+    assert!(found.iter().any(|f| f.contains("block")), "{found:#?}");
+}

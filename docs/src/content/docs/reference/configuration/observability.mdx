@@ -9,13 +9,14 @@ This page covers logs, the admin listener, the stats history and the exporters. 
 
 ## log
 
-`[log]`: logs to standard output. A reload applies `level` only; `format` and `access` need a restart.
+`[log]`: logs to standard output. A reload applies `level` only; `format`, `access` and `overflow` need a restart.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `format` | string | `"json"` | `json` (one JSON object per line) or `pretty` (multi-line, for people). `serve --log-format` overrides it. |
 | `level` | string | `"info"` | A mode: `error`, `warning` (or `warn`), `info`, `debug`, or `trace` for developers; `off` also works. Or, an advanced use, `tracing` filter directives such as `info,cachedaddy_core::fetch=debug`, written in visible ASCII without spaces. `serve --log-level` overrides it, also on a reload. |
 | `access` | boolean | `true` | Whether stdout gets the access lines (target `cachedaddy::access`) the level shows: all at `info`, failed and 4xx requests' at `warning`, failed ones' at `error`. |
+| `overflow` | string | `"drop"` | What a JSON line does when stdout's reader has fallen so far behind that the writer's 1 MiB buffer is full: `drop` (dropped, never waited for; counted in `cachedaddy.log.dropped` and reported in a warning once the reader catches up; lines at `error` wait all the same) or `wait` (every line waits, and so does the request that logged it). Pretty lines always wait. See [*When stdout's reader falls behind*](/operations/observability#when-stdouts-reader-falls-behind). |
 
 ## admin
 

@@ -78,7 +78,7 @@ collector that is down for longer than the retries, or slower than the lines arr
 counted but gone. Where every line must be kept (an audit trail, say), ship the logs from
 standard output instead, read by a log shipper that buffers to disk and sends them on. Standard
 output keeps every line only while its writer waits for a reader that falls behind instead of
-dropping lines (`[log] overflow = "wait"`; see [*Observability*](/operations/observability)),
+dropping lines (`[log] overflow = "wait"`; see [*When stdout's reader falls behind*](/operations/observability#when-stdouts-reader-falls-behind)),
 and that has a cost: when the shipper falls behind, requests wait for it. The
 exporters are then for what may be thinned: traces, metrics, and failed requests' lines for
 alerting.

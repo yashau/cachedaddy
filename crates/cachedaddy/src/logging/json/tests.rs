@@ -101,14 +101,34 @@ fn lines(fast: bool) -> Vec<String> {
         events();
     });
     let text = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
-    text.split_inclusive('\n')
-        .map(|line| {
-            let start = line.find("\"timestamp\":\"").unwrap() + 13;
-            let end = start + line[start..].find('"').unwrap();
-            assert_eq!(line[start..end].len(), 27, "{line}");
-            format!("{}{}", &line[..start], &line[end..])
-        })
-        .collect()
+    text.split_inclusive('\n').map(untimed).collect()
+}
+
+/// `line` with its timestamp taken out.
+fn untimed(line: &str) -> String {
+    let start = line.find("\"timestamp\":\"").unwrap() + 13;
+    let end = start + line[start..].find('"').unwrap();
+    assert_eq!(line[start..end].len(), 27, "{line}");
+    format!("{}{}", &line[..start], &line[end..])
+}
+
+#[test]
+fn the_dropped_lines_report_is_a_warning_as_the_format_writes_one() {
+    let buffer = Buffer::default();
+    let layer = tracing_subscriber::fmt::layer()
+        .json()
+        .with_writer(buffer.clone());
+    let subscriber = tracing_subscriber::registry().with(layer);
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::warn!(
+            target: "cachedaddy::log",
+            dropped = 1234_u64,
+            "stdout's reader fell behind: log lines were dropped"
+        );
+    });
+    let reference = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+    let report = String::from_utf8(super::dropped(1234)).unwrap();
+    assert_eq!(untimed(&report), untimed(&reference));
 }
 
 #[test]

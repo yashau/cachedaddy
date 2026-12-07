@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 use tracing_subscriber::fmt::MakeWriter as _;
 
 use super::{Limits, Out};
+use crate::config::LogOverflow;
 
-/// Records each `write` it is given; the first one waits until `go` says so.
+/// Records each `write` it is given; the first one waits until `go` says so (or [`LONG`] passes).
 #[derive(Clone)]
 struct Recorder {
     writes: Arc<Mutex<Vec<Vec<u8>>>>,
@@ -33,7 +34,8 @@ impl Write for Recorder {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let wait = self.go.lock().unwrap().take();
         if let Some(wait) = wait {
-            wait.recv().unwrap();
+            // At most a while: a test that fails while the writer is held still ends.
+            let _ = wait.recv_timeout(LONG);
         }
         self.writes.lock().unwrap().push(bytes.to_vec());
         Ok(bytes.len())
@@ -43,13 +45,54 @@ impl Write for Recorder {
     }
 }
 
+/// Limits under which every line waits for room (`overflow = "wait"`).
 fn limits(bound: usize, batch: usize, gather: Duration) -> Limits {
     Limits {
         bound,
         batch,
         gather,
+        overflow: LogOverflow::Wait,
     }
 }
+
+/// Limits under which a line that finds the buffer full is dropped (`overflow = "drop"`).
+fn dropping(bound: usize, batch: usize, gather: Duration) -> Limits {
+    Limits {
+        overflow: LogOverflow::Drop,
+        ..limits(bound, batch, gather)
+    }
+}
+
+/// Waits until `sink` is held in its first write.
+fn held(sink: &Recorder) {
+    while sink.go.lock().unwrap().is_some() {
+        std::thread::yield_now();
+    }
+}
+
+/// Waits until `sink` has been given `n` writes.
+fn writes(sink: &Recorder, n: usize) {
+    let started = Instant::now();
+    while sink.writes.lock().unwrap().len() < n {
+        assert!(started.elapsed() < LONG, "fewer than {n} writes");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Runs `log` on a thread of its own; the receiver hears when it is done.
+fn on_a_thread(log: impl FnOnce() + Send + 'static) -> mpsc::Receiver<()> {
+    let (done, finished) = mpsc::channel();
+    std::thread::spawn(move || {
+        log();
+        let _ = done.send(());
+    });
+    finished
+}
+
+/// How long a thread that should not wait is given to finish; one that should wait is watched
+/// for [`SHORT`].
+const FINISH: Duration = Duration::from_secs(20);
+const SHORT: Duration = Duration::from_millis(300);
 
 const LONG: Duration = Duration::from_secs(30);
 
@@ -194,4 +237,130 @@ fn a_batch_goes_out_without_waiting_out_the_gathering() {
         assert!(started.elapsed() < LONG / 2, "nothing written");
         std::thread::sleep(Duration::from_millis(1));
     }
+}
+
+/// "line 00\n" to "line {n - 1}\n", eight bytes each.
+fn short(n: usize) -> String {
+    (0..n)
+        .map(|n| format!("line {n:02}\n"))
+        .collect::<Vec<_>>()
+        .concat()
+}
+
+/// An `Out` with a 64-byte buffer whose sink holds its first write, once given "first\n".
+fn behind(limits: Limits) -> (Recorder, mpsc::Sender<()>, Out, super::Flush) {
+    let (sink, go) = Recorder::new();
+    let (direct, _) = Recorder::new();
+    let (out, flush) = Out::new(Box::new(sink.clone()), Box::new(direct), limits).unwrap();
+    line(&out, "first\n");
+    held(&sink);
+    (sink, go, out, flush)
+}
+
+#[test]
+fn a_reader_that_stops_reading_never_holds_up_logging() {
+    let (sink, go, out, flush) = behind(dropping(64, 1 << 20, Duration::ZERO));
+    let dropped = flush.dropped();
+    // Eight of these fill the buffer; the other 92 find it full.
+    let logging = out.clone();
+    let finished = on_a_thread(move || {
+        for line in short(100).split_inclusive('\n') {
+            self::line(&logging, line);
+        }
+    });
+    finished
+        .recv_timeout(FINISH)
+        .expect("logging waited for the reader");
+    assert_eq!(dropped.count(), 92);
+    go.send(()).unwrap();
+    // "first", then the full buffer: the reader has not caught up yet, so no report.
+    writes(&sink, 2);
+    assert!(!sink.text().contains("dropped"), "{}", sink.text());
+    // Caught up: the next buffer did not fill, and the report goes out ahead of it.
+    line(&out, "after\n");
+    writes(&sink, 4);
+    drop(flush);
+    let text = sink.text();
+    let (before, report) = text.split_once("{\"timestamp\"").unwrap();
+    assert_eq!(before, format!("first\n{}", short(8)));
+    assert!(
+        report.contains("\"level\":\"WARN\"") && report.contains("\"dropped\":92}"),
+        "{report}"
+    );
+    assert!(report.ends_with("}\nafter\n"), "{report}");
+    assert_eq!(text.matches("\"dropped\"").count(), 1, "{text}");
+    assert_eq!(dropped.count(), 92);
+}
+
+#[test]
+fn lines_dropped_and_not_yet_reported_are_reported_at_the_end() {
+    let (sink, go, out, flush) = behind(dropping(64, 1 << 20, Duration::ZERO));
+    for line in short(10).split_inclusive('\n') {
+        self::line(&out, line);
+    }
+    go.send(()).unwrap();
+    drop(flush);
+    let text = sink.text();
+    assert!(
+        text.starts_with("first\n") && text.contains(&short(8)),
+        "{text}"
+    );
+    assert!(text.contains("\"dropped\":2}"), "{text}");
+}
+
+#[test]
+fn a_line_at_error_waits_for_the_reader_while_others_are_dropped() {
+    let (sink, go, out, flush) = behind(dropping(64, 1 << 20, Duration::ZERO));
+    let dropped = flush.dropped();
+    line(&out, &format!("{}\n", "x".repeat(63)));
+    let logging = out.clone();
+    let finished = on_a_thread(move || {
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logging)
+            .with_ansi(false)
+            .without_time()
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!("an info line");
+            tracing::warn!("a warning line");
+            tracing::error!("an error line");
+        });
+    });
+    assert!(
+        finished.recv_timeout(SHORT).is_err(),
+        "the error line did not wait"
+    );
+    assert_eq!(dropped.count(), 2);
+    go.send(()).unwrap();
+    finished
+        .recv_timeout(FINISH)
+        .expect("the error line was never written");
+    drop(flush);
+    let text = sink.text();
+    assert!(text.contains("an error line"), "{text}");
+    assert!(!text.contains("an info line"), "{text}");
+    assert!(!text.contains("a warning line"), "{text}");
+}
+
+#[test]
+fn with_wait_logging_waits_for_the_reader_and_drops_nothing() {
+    let (sink, go, out, flush) = behind(limits(64, 1 << 20, Duration::ZERO));
+    let dropped = flush.dropped();
+    let logging = out.clone();
+    let finished = on_a_thread(move || {
+        for line in short(100).split_inclusive('\n') {
+            self::line(&logging, line);
+        }
+    });
+    assert!(
+        finished.recv_timeout(SHORT).is_err(),
+        "logging did not wait for the reader"
+    );
+    go.send(()).unwrap();
+    finished
+        .recv_timeout(FINISH)
+        .expect("logging never finished");
+    drop(flush);
+    assert_eq!(dropped.count(), 0);
+    assert_eq!(sink.text(), format!("first\n{}", short(100)));
 }
