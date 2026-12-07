@@ -132,6 +132,9 @@ impl Tap for Record {
         let entered = span.enter();
         info!(
             target: "cachedaddy::access",
+            // The message `"request"` after the fields would give, first as it would be, as a
+            // plain string: not formatted through `format_args!` on every line.
+            message = "request",
             method = self.method.as_str(),
             host = self.host.as_deref().unwrap_or(""),
             path = self.path.as_str(),
@@ -152,8 +155,7 @@ impl Tap for Record {
             min_age_held = self.note.min_age.map(|note| note.held),
             principal = self.principal.as_deref(),
             client = addr::AddrText::new(self.client).as_str(),
-            trace_id = self.trace_id.as_str(),
-            "request"
+            trace_id = self.trace_id.as_str()
         );
         drop(entered);
         telemetry::end(span);

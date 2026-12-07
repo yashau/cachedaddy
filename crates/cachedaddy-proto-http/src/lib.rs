@@ -117,23 +117,25 @@ impl Http {
     }
 
     /// The plan by the cache's paths and rules alone, for a request whose path is `normal`.
-    fn plain(&self, request: &Request, normal: &str) -> Result<Plan> {
-        let allowed = self.config.paths.iter().any(|p| p.matches(normal))
-            && !self.config.deny_paths.iter().any(|p| p.matches(normal));
+    fn plain(&self, request: &Request, normal: String) -> Result<Plan> {
+        let allowed = self.config.paths.iter().any(|p| p.matches(&normal))
+            && !self.config.deny_paths.iter().any(|p| p.matches(&normal));
         if !allowed {
             return Err(Error::NotFound);
         }
         let query = request.query.as_deref().filter(|query| !query.is_empty());
+        if self.config.query == QueryMode::Refuse && query.is_some() {
+            return Err(Error::Invalid(
+                "this cache takes no query string".to_owned(),
+            ));
+        }
+        let class = self.class(&normal);
+        let group = self.group(&normal);
         let target = match (self.config.query, query) {
-            (QueryMode::Refuse, Some(_)) => {
-                return Err(Error::Invalid(
-                    "this cache takes no query string".to_owned(),
-                ));
-            }
             (QueryMode::Key, Some(query)) => format!("{normal}?{query}"),
-            _ => normal.to_owned(),
+            // The path itself, not a copy: a plan is made for every hit.
+            _ => normal,
         };
-        let class = self.class(normal);
         // A cached object is always fetched whole with GET (a HEAD that misses fills the cache);
         // a pass-through request goes upstream as the client sent it.
         let method = if class == Class::PassThrough {
@@ -162,7 +164,7 @@ impl Http {
             upstreams,
             expected_digest: None,
             rewrite: self.config.rewrite_links && class != Class::PassThrough,
-            group: self.group(normal),
+            group,
             fresh_after: Vec::new(),
             stats_type: None,
         })
@@ -170,7 +172,7 @@ impl Http {
 
     /// The plan for a request's own path, once its method is checked.
     fn plain_request(&self, request: &Request) -> Result<Plan> {
-        self.plain(request, &path::normalise(&request.path)?)
+        self.plain(request, path::normalise(&request.path)?)
     }
 
     /// The plan of a release's JSON, kept below [`github::JSON_PREFIX`]: mutable for
@@ -218,12 +220,12 @@ impl cachedaddy_api::Protocol for Http {
         }
         let normal = path::normalise(&request.path)?;
         let Some(api) = self.github_api() else {
-            return self.plain(request, &normal);
+            return self.plain(request, normal);
         };
         if normal.starts_with(github::JSON_PREFIX) {
             return self.release_json(api, &normal);
         }
-        let mut plan = self.plain(request, &normal)?;
+        let mut plan = self.plain(request, normal.clone())?;
         // A tagged asset is planned from its release's JSON, which names its digest.
         if plan.class == Class::Immutable && github::asset(&normal).is_some() {
             plan.class = Class::Dependent;
@@ -244,7 +246,7 @@ impl cachedaddy_api::Protocol for Http {
     /// or cannot be read leaves it unverified, as without the JSON.
     fn resolve(&self, request: &Request, dependency: Document) -> Result<Plan> {
         let normal = path::normalise(&request.path)?;
-        let mut plan = self.plain(request, &normal)?;
+        let mut plan = self.plain(request, normal.clone())?;
         if let Some(asset) = github::asset(&normal) {
             plan.expected_digest = github::digest(&dependency.body, &asset.name);
         }

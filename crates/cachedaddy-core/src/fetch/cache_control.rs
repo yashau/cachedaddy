@@ -64,5 +64,6 @@ pub(super) fn cache_control(
     route
         .protocol
         .cache_control(plan, freshness, upstream)
-        .and_then(|value| HeaderValue::from_str(&value).ok())
+        // The string's own buffer, not a copy of it: made for every hit.
+        .and_then(|value| HeaderValue::from_maybe_shared(bytes::Bytes::from(value)).ok())
 }

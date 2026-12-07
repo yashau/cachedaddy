@@ -9,7 +9,7 @@ use crate::telemetry;
 /// when it has a valid one, so the access line and the spans join the caller's trace; else a
 /// new random trace id.
 pub(super) struct TraceContext {
-    pub(super) id: String,
+    pub(super) id: TraceText,
     pub(super) parent: Option<String>,
     pub(super) sampled: Option<bool>,
 }
@@ -38,7 +38,7 @@ pub(super) fn trace_context(headers: &HeaderMap) -> TraceContext {
                 && parent.bytes().any(|b| b != b'0')
                 && hex(flags, 2))
             .then(|| TraceContext {
-                id: id.to_owned(),
+                id: TraceText::of(id),
                 parent: Some(parent.to_owned()),
                 sampled: u8::from_str_radix(flags, 16).ok().map(|f| f & 1 == 1),
             })
@@ -50,24 +50,44 @@ pub(super) fn trace_context(headers: &HeaderMap) -> TraceContext {
     })
 }
 
+/// A trace id's 32 lowercase hex digits, held inline: a request's id costs no allocation.
+#[derive(Clone, Copy)]
+pub(super) struct TraceText([u8; 32]);
+
+impl TraceText {
+    /// `id`, 32 lowercase hex digits (checked by the caller).
+    fn of(id: &str) -> Self {
+        Self(<[u8; 32]>::try_from(id.as_bytes()).unwrap_or([b'0'; 32]))
+    }
+
+    pub(super) fn as_str(&self) -> &str {
+        // Only ASCII hex digits are ever written into it.
+        std::str::from_utf8(&self.0).unwrap_or_default()
+    }
+}
+
+impl std::fmt::Display for TraceText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// `parts` as 32 lowercase hex digits, as `{:016x}{:016x}` writes them.
-fn hex_id(parts: [u64; 2]) -> String {
+fn hex_id(parts: [u64; 2]) -> TraceText {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut id = String::with_capacity(32);
-    for part in parts {
-        for shift in (0..16).rev() {
-            id.push(char::from(
-                HEX[usize::try_from(part >> (shift * 4) & 0xf).unwrap_or(0)],
-            ));
+    let mut id = [0; 32];
+    for (digits, part) in id.as_chunks_mut::<16>().0.iter_mut().zip(parts) {
+        for (at, digit) in digits.iter_mut().enumerate() {
+            *digit = HEX[usize::try_from(part >> ((15 - at) * 4) & 0xf).unwrap_or(0)];
         }
     }
-    id
+    TraceText(id)
 }
 
 /// The request's trace id (see [`trace_context`]).
 #[cfg(test)]
 fn trace_id(headers: &HeaderMap) -> String {
-    trace_context(headers).id
+    trace_context(headers).id.as_str().to_owned()
 }
 
 #[cfg(test)]
@@ -83,7 +103,10 @@ mod tests {
             [1, u64::MAX],
             [0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210],
         ] {
-            assert_eq!(hex_id(parts), format!("{:016x}{:016x}", parts[0], parts[1]));
+            assert_eq!(
+                hex_id(parts).as_str(),
+                format!("{:016x}{:016x}", parts[0], parts[1])
+            );
         }
     }
 

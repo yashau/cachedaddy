@@ -241,6 +241,13 @@ fn a_reload_and_the_admin_endpoint_change_the_level_while_it_runs() {
             .all(|line| line.contains(r#""target":"cachedaddy::access""#)),
         "{log}"
     );
+    // An access line's message comes first among its fields, as the documentation shows it.
+    assert!(
+        log.lines()
+            .filter(|line| line.contains(r#""target":"cachedaddy::access""#))
+            .all(|line| line.contains(r#""fields":{"message":"request","method":"#)),
+        "{log}"
+    );
 
     // SIGHUP with `info`: the access lines come back, without a restart.
     served.reload("info");
