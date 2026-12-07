@@ -110,6 +110,7 @@ impl Service for Router {
             cachedaddy.class = Empty,
             cachedaddy.result = Empty,
             cachedaddy.complete = Empty,
+            cachedaddy.ttfb_ms = Empty,
         );
         let mut record = Record {
             method: parts.method.clone(),
@@ -125,6 +126,7 @@ impl Service for Router {
             trace_id: trace.id,
             span,
             started,
+            ttfb: None,
             metrics,
             note: Note::default(),
             group: std::sync::OnceLock::new(),
@@ -759,6 +761,8 @@ struct Record {
     /// The request's span, ended with the line.
     span: Span,
     started: Instant,
+    /// From `started` to the response head the handler returned; `None` while there is none.
+    ttfb: Option<Duration>,
     metrics: Arc<Metrics>,
     /// What the router and the handler said, taken from the response's body.
     note: Note,
@@ -773,9 +777,11 @@ struct Record {
 }
 
 impl Record {
-    /// What the response head says, for the line: its status, length, and what the handler did
-    /// (taken from the body, which needs it no more).
+    /// What the response head says, for the line: when it was ready, its status, length, and
+    /// what the handler did (taken from the body, which needs it no more). Once per response:
+    /// the body's chunks read no clock.
     fn head(&mut self, response: &mut Response) {
+        self.ttfb = Some(self.started.elapsed());
         self.status = Some(response.status().as_u16());
         self.note = std::mem::take(response.body_mut().note_mut());
         self.length = response

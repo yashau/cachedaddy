@@ -171,8 +171,8 @@ journalctl -u cachedaddy -n 20 --output cat | grep left-pad
 ```
 
 ```text
-{"timestamp":"2026-12-04T19:18:29.739460Z","level":"INFO","fields":{"message":"request","method":"GET","host":"npm.cache.example.org","path":"/left-pad","status":200,"bytes":22603,"complete":true,"duration_ms":328.346457,"cache":"npm","result":"miss","upstream_ms":277.20867599999997,"key":"/left-pad#base=http://npm.cache.example.org","fetched_at_ms":1796411909692,"client":"127.0.0.1","trace_id":"a4a9fdd8c89eb048d7fe6b1d682ff428"},"target":"cachedaddy::access"}
-{"timestamp":"2026-12-04T19:18:29.748038Z","level":"INFO","fields":{"message":"request","method":"GET","host":"npm.cache.example.org","path":"/left-pad","status":200,"bytes":22603,"complete":true,"duration_ms":1.46221,"cache":"npm","result":"hit","key":"/left-pad#base=http://npm.cache.example.org","fetched_at_ms":1796411909692,"client":"127.0.0.1","trace_id":"a6a815932e065ba19c2fe89f58eaefd6"},"target":"cachedaddy::access"}
+{"timestamp":"2026-12-04T19:18:29.739460Z","level":"INFO","fields":{"message":"request","method":"GET","host":"npm.cache.example.org","path":"/left-pad","status":200,"bytes":22603,"complete":true,"duration_ms":328.346457,"ttfb_ms":278.911203,"cache":"npm","result":"miss","upstream_ms":277.20867599999997,"key":"/left-pad#base=http://npm.cache.example.org","fetched_at_ms":1796411909692,"client":"127.0.0.1","trace_id":"a4a9fdd8c89eb048d7fe6b1d682ff428"},"target":"cachedaddy::access"}
+{"timestamp":"2026-12-04T19:18:29.748038Z","level":"INFO","fields":{"message":"request","method":"GET","host":"npm.cache.example.org","path":"/left-pad","status":200,"bytes":22603,"complete":true,"duration_ms":1.46221,"ttfb_ms":1.208734,"cache":"npm","result":"hit","key":"/left-pad#base=http://npm.cache.example.org","fetched_at_ms":1796411909692,"client":"127.0.0.1","trace_id":"a6a815932e065ba19c2fe89f58eaefd6"},"target":"cachedaddy::access"}
 ```
 
 The first is replica one's, the second replica two's: the same `fetched_at_ms`, so the same

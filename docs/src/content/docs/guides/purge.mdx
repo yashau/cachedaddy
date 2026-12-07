@@ -143,8 +143,8 @@ journalctl -u cachedaddy --output cat | grep 'lodash-4.18.1.tgz' | tail -n 2
 ```
 
 ```text
-{"timestamp":"2026-12-04T19:08:17.302922Z","level":"INFO","fields":{"message":"request","method":"GET","host":"cache.example.org","path":"/npm/lodash/-/lodash-4.18.1.tgz","status":200,"bytes":315640,"complete":true,"duration_ms":31.106912,"cache":"npm","result":"miss","upstream_ms":20.707555999999997,"key":"/lodash/-/lodash-4.18.1.tgz","client":"127.0.0.1","trace_id":"fd5d5bf08dcf4b8f8919206420da3a44"},"target":"cachedaddy::access"}
-{"timestamp":"2026-12-04T19:08:17.309819Z","level":"INFO","fields":{"message":"request","method":"GET","host":"cache.example.org","path":"/npm/lodash/-/lodash-4.18.1.tgz","status":200,"bytes":315640,"complete":true,"duration_ms":0.205206,"cache":"npm","result":"hit","key":"/lodash/-/lodash-4.18.1.tgz","fetched_at_ms":1796411297302,"client":"127.0.0.1","trace_id":"344bab662e7914ecd0d3d35933380e81"},"target":"cachedaddy::access"}
+{"timestamp":"2026-12-04T19:08:17.302922Z","level":"INFO","fields":{"message":"request","method":"GET","host":"cache.example.org","path":"/npm/lodash/-/lodash-4.18.1.tgz","status":200,"bytes":315640,"complete":true,"duration_ms":31.106912,"ttfb_ms":21.342817,"cache":"npm","result":"miss","upstream_ms":20.707555999999997,"key":"/lodash/-/lodash-4.18.1.tgz","client":"127.0.0.1","trace_id":"fd5d5bf08dcf4b8f8919206420da3a44"},"target":"cachedaddy::access"}
+{"timestamp":"2026-12-04T19:08:17.309819Z","level":"INFO","fields":{"message":"request","method":"GET","host":"cache.example.org","path":"/npm/lodash/-/lodash-4.18.1.tgz","status":200,"bytes":315640,"complete":true,"duration_ms":0.205206,"ttfb_ms":0.161925,"cache":"npm","result":"hit","key":"/lodash/-/lodash-4.18.1.tgz","fetched_at_ms":1796411297302,"client":"127.0.0.1","trace_id":"344bab662e7914ecd0d3d35933380e81"},"target":"cachedaddy::access"}
 ```
 
 The purge itself is in the log too:
