@@ -131,7 +131,8 @@ sidebar:
   body and none was wrong; a byte flipped in each stream by a proxy was refused by every waiting
   replica (`cachedaddy.verification_failures`). A wrong secret falls back as `refused`, a TLS
   name the holder's certificate lacks or a dropped or closed port as `unreachable`, each with its
-  reason in the log; and 300 s of SIGKILLs of holders under 7946 requests gave no wrong body.
+  reason in the log (a dropped port within 2.1 s, also where the waiting replica had talked to
+  the holder just before); and 300 s of SIGKILLs of holders under 7946 requests gave no wrong body.
 
   ```toml
   [internal]
