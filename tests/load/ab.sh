@@ -45,6 +45,17 @@
 # `StandardOutput=` (`null`, or `append:<file>`): by default the units log to the journal, whose
 # work per access line can cap a fast host's requests/s (the docs, *When stdout's reader falls
 # behind*), so set it when the server rather than the journal is to be measured.
+# LOAD_AB_NGINX_CACHE, space-separated, adds nginx as a caching reverse proxy in front of the same
+# origin as contestants, each its own unit on the same CPUs: `nginx-cache` (LOAD_AB_NGINX_PORT + 2
+# and + 3) logs a JSON line per request to the journal through syslog, as cachedaddy's units log
+# theirs to the journal through stdout; `nginx-cache-nolog` (+ 4 and + 5) is the same with the
+# access log off. Their cache (proxy_cache_path, sendfile, the lock and revalidation on, 200s fresh
+# for a week, so every warm request is a hit) is on the same disk as the builds' stores, warmed by
+# setup's fetch like theirs, and every measured response must say HIT (X-Cache-Status, counted by
+# the clients; the journal's own rate limit may drop log lines, so the log cannot be counted).
+# compare ends by reporting, per unit, the access lines the journal kept against the requests
+# answered: its rate limit (journald.conf's RateLimitBurst, 10,000 lines per 30 s per unit by
+# default) discards the rest after the unit has written them, the builds' and nginx-cache's alike.
 #
 # Clients (LOAD_AB_CLIENTS): space-separated SSH targets that each run every case's
 # LOAD_AB_STREAMS streams at once, for a server one client host cannot saturate; E2E_CLIENT
@@ -59,7 +70,8 @@
 # mb_per_cpu_s, req_per_cpu_s, steal_pct, client_cpu_pct, p50_ms, p99_ms (responses under 1 MiB),
 # not_200, cs_per_req (the server's context switches per request, voluntary and not, from its
 # unit's threads), log_dropped (the JSON lines a build's stdout writer dropped during the run,
-# `[log] overflow = "drop"`, the default; 0 for nginx).
+# `[log] overflow = "drop"`, the default; 0 for nginx), cache_hits (responses whose X-Cache-Status
+# was HIT: every one of nginx-cache's).
 # Remote snippets are single-quoted on purpose: they expand on the hosts.
 # shellcheck disable=SC2016
 
@@ -77,6 +89,10 @@ ADMIN_PORT=${LOAD_AB_ADMIN_PORT:-28300}
 NGINX=${LOAD_AB_NGINX:-true}
 NGINX_PORT=${LOAD_AB_NGINX_PORT:-18290}
 ORIGIN_PORT=${LOAD_AB_ORIGIN_PORT:-18299}
+NGINX_CACHE=${LOAD_AB_NGINX_CACHE:-}
+for v in $NGINX_CACHE; do
+  case $v in nginx-cache | nginx-cache-nolog) ;; *) echo "LOAD_AB_NGINX_CACHE: unknown $v (nginx-cache, nginx-cache-nolog)" >&2; exit 1 ;; esac
+done
 SERVER_CPUS=${LOAD_AB_SERVER_CPUS:-0-3}
 STREAMS=${LOAD_AB_STREAMS:-32}
 ROUNDS=${LOAD_AB_ROUNDS:-3}
@@ -97,6 +113,12 @@ CLIENT_DIR=${LOAD_AB_CLIENT_DIR:-load-ab}
 servers() {
   local i=0 entry
   if [ "$NGINX" = true ]; then echo "nginx $NGINX_PORT $((NGINX_PORT + 1)) $UNIT-nginx"; fi
+  for entry in $NGINX_CACHE; do
+    case $entry in
+      nginx-cache) echo "nginx-cache $((NGINX_PORT + 2)) $((NGINX_PORT + 3)) $UNIT-nginx-cache" ;;
+      nginx-cache-nolog) echo "nginx-cache-nolog $((NGINX_PORT + 4)) $((NGINX_PORT + 5)) $UNIT-nginx-cache-nolog" ;;
+    esac
+  done
   for entry in $BUILDS; do
     echo "${entry%%=*} $((PORT + 2 * i)) $((PORT + 2 * i + 1)) $UNIT-${entry%%=*}"
     i=$((i + 1))
@@ -169,6 +191,67 @@ NGINX
 sudo systemd-run --quiet --unit="$unit-nginx" -p User="$(id -un)" -p LimitNOFILE=65536 \
   -p CPUAffinity="$cpus" "$nginx" -p "$dir/nginx" -e "$dir/nginx/error.log" -c "$dir/nginx/nginx.conf"
 EOF
+  local variant plain tls
+  for variant in $NGINX_CACHE; do
+    read -r _ plain tls _ < <(servers | grep "^$variant ")
+    on_server "$UNIT" "$DIR" "$variant" "$plain" "$tls" "$ORIGIN_PORT" "$SERVER_CPUS" <<'EOF' | tee -a "$LOAD_RUN/setup.txt"
+set -eu
+unit=$1 dir=$HOME/$2 variant=$3 plain=$4 tls=$5 origin=$6 cpus=$7
+nginx=$dir/nginx/root/usr/sbin/nginx
+p=$dir/$variant
+mkdir -p "$p/temp" "$p/cache"
+# One JSON line per request to the journal (syslog on /dev/log, which journald reads), with the
+# fields of cachedaddy's access line that nginx has; or none.
+if [ "$variant" = nginx-cache ]; then
+  log='log_format json escape=json '"'"'{"time":"$time_iso8601","method":"$request_method","host":"$host","path":"$uri","status":$status,"bytes":$body_bytes_sent,"request_time":$request_time,"upstream_cache_status":"$upstream_cache_status","upstream_status":"$upstream_status","upstream_response_time":"$upstream_response_time","remote_addr":"$remote_addr"}'"'"';
+    access_log syslog:server=unix:/dev/log,tag=nginx_cache,nohostname json;'
+else
+  log='access_log off;'
+fi
+cat > "$p/nginx.conf" <<NGINX
+worker_processes $(taskset -c "$cpus" nproc);
+pid $p/nginx.pid;
+error_log $p/error.log;
+daemon off;
+events { worker_connections 4096; }
+http {
+    $log
+    sendfile on;
+    tcp_nopush on;
+    keepalive_requests 100000;
+    types { }
+    default_type application/octet-stream;
+    client_body_temp_path $p/temp/body;
+    proxy_temp_path $p/temp/proxy;
+    fastcgi_temp_path $p/temp/fastcgi;
+    uwsgi_temp_path $p/temp/uwsgi;
+    scgi_temp_path $p/temp/scgi;
+    proxy_cache_path $p/cache levels=1:2 keys_zone=ab:16m max_size=20g inactive=7d use_temp_path=off;
+    upstream origin { server 127.0.0.1:$origin; keepalive 16; }
+    server {
+        listen $plain;
+        listen $tls ssl;
+        ssl_protocols TLSv1.2 TLSv1.3;
+        ssl_certificate $dir/tls/cert.pem;
+        ssl_certificate_key $dir/tls/key.pem;
+        location /files/ {
+            proxy_pass http://origin;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_cache ab;
+            proxy_cache_valid 200 7d;
+            proxy_cache_lock on;
+            proxy_cache_revalidate on;
+            add_header X-Cache-Status \$upstream_cache_status always;
+        }
+    }
+}
+NGINX
+sudo systemd-run --quiet --unit="$unit-$variant" -p User="$(id -un)" -p LimitNOFILE=65536 \
+  -p CPUAffinity="$cpus" "$nginx" -p "$p" -e "$p/error.log" -c "$p/nginx.conf"
+echo "$unit-$variant: nginx caching proxy on $plain and $tls"
+EOF
+  done
   local entry label plain tls admin i=0
   for entry in $BUILDS; do
     label=${entry%%=*}
@@ -249,7 +332,7 @@ EOF
 }
 
 # One measured run of `case` against a server's ports; prints
-# "<requests> <bytes> <seconds> <client cpu %> <p50 ms> <p99 ms> <not 200>".
+# "<requests> <bytes> <seconds> <client cpu %> <p50 ms> <p99 ms> <not 200> <X-Cache-Status HIT>".
 client_run() { # <case> <plain port> <tls port>: every client at once, combined
   local c i=0 pids=()
   for c in $CLIENTS; do
@@ -258,9 +341,9 @@ client_run() { # <case> <plain port> <tls port>: every client at once, combined
   done
   wait "${pids[@]}"
   # requests and bytes summed, seconds the longest, client CPU the busiest, p50 the median and p99
-  # the highest of the clients', not-200 summed.
-  cat "$LOAD_RUN"/client.* | sort -k5 -n | awk '{ n += $1; b += $2; if ($3 > s) s = $3; if ($4 > c) c = $4; p50[NR] = $5 + 0; if ($6 > p99) p99 = $6; bad += $7 }
-    END { printf "%d %d %.3f %s %s %s %d\n", n, b, s, c + 0, p50[int((NR + 1) / 2)] + 0, p99 + 0, bad }'
+  # the highest of the clients', not-200 and hits summed.
+  cat "$LOAD_RUN"/client.* | sort -k5 -n | awk '{ n += $1; b += $2; if ($3 > s) s = $3; if ($4 > c) c = $4; p50[NR] = $5 + 0; if ($6 > p99) p99 = $6; bad += $7; hits += $8 }
+    END { printf "%d %d %.3f %s %s %s %d %d\n", n, b, s, c + 0, p50[int((NR + 1) / 2)] + 0, p99 + 0, bad, hits }'
   rm -f "$LOAD_RUN"/client.*
 }
 client_run1() {
@@ -307,9 +390,9 @@ start=$(date +%s.%N)
 for w in $(seq "$streams"); do
   if [ "$files" = hs ]; then
     # A new connection (and handshake) per request: one curl per URL.
-    (while read -r url; do curl -sS "${opts[@]}" -o /dev/null -w '%{size_download} %{http_code} %{time_total}\n' "$url"; done < "urls.$w") > "out.$w" &
+    (while read -r url; do curl -sS "${opts[@]}" -o /dev/null -w '%{size_download} %{http_code} %{time_total} %header{x-cache-status}\n' "$url"; done < "urls.$w") > "out.$w" &
   else
-    curl -sS "${opts[@]}" -w '%{size_download} %{http_code} %{time_total}\n' -K "urls.$w" > "out.$w" &
+    curl -sS "${opts[@]}" -w '%{size_download} %{http_code} %{time_total} %header{x-cache-status}\n' -K "urls.$w" > "out.$w" &
   fi
 done
 wait
@@ -320,8 +403,8 @@ cat out.* | awk '$1 < 1048576 { print $3 }' | sort -n > times
 m=$(wc -l < times)
 pct() { if [ "$m" = 0 ]; then echo 0; else sed -n "$(((m * $1 + 99) / 100))p" times | awk '{ printf "%.2f", $1 * 1000 }'; fi; }
 cat out.* | awk -v s="$start" -v e="$end" -v cpu="$cpu" -v p50="$(pct 50)" -v p99="$(pct 99)" '
-  { bytes += $1; n++; if ($2 != 200) bad++ }
-  END { printf "%d %d %.3f %s %s %s %d\n", n, bytes, e - s, cpu, p50, p99, bad + 0 }'
+  { bytes += $1; n++; if ($2 != 200) bad++; if ($4 == "HIT") hits++ }
+  END { printf "%d %d %.3f %s %s %s %d %d\n", n, bytes, e - s, cpu, p50, p99, bad + 0, hits + 0 }'
 rm -f out.* urls.* times
 EOF
 }
@@ -369,13 +452,18 @@ measure() { # <round> <case> <label> <plain> <tls> <unit>
   background stop "$tls"
   echo "$round $case $label $line $before $after" >>"$LOAD_RUN/runs.txt"
   result "$(awk '{
-    n = $4; b = $5; s = $6; cpu = ($16 - $11) / 1e6; if (cpu <= 0) cpu = 1e-6
-    steal = ($18 - $13) > 0 ? 100 * ($17 - $12) / ($18 - $13) : 0; cs = n > 0 ? ($19 - $14) / n : 0
+    n = $4; b = $5; s = $6; cpu = ($17 - $12) / 1e6; if (cpu <= 0) cpu = 1e-6
+    steal = ($19 - $14) > 0 ? 100 * ($18 - $13) / ($19 - $14) : 0; cs = n > 0 ? ($20 - $15) / n : 0
     printf "{\"round\":%d,\"case\":\"%s\",\"server\":\"%s\",\"requests\":%d,\"bytes\":%d,\"seconds\":%s,\"cpu_seconds\":%.3f,", $1, $2, $3, n, b, s, cpu
-    printf "\"mb_per_cpu_s\":%.1f,\"req_per_cpu_s\":%.0f,\"steal_pct\":%.2f,\"client_cpu_pct\":%s,\"p50_ms\":%s,\"p99_ms\":%s,\"not_200\":%d,\"cs_per_req\":%.3f,\"log_dropped\":%d}", b / 1e6 / cpu, n / cpu, steal, $7, $8, $9, $10, cs, $20 - $15
+    printf "\"mb_per_cpu_s\":%.1f,\"req_per_cpu_s\":%.0f,\"steal_pct\":%.2f,\"client_cpu_pct\":%s,\"p50_ms\":%s,\"p99_ms\":%s,\"not_200\":%d,\"cs_per_req\":%.3f,", b / 1e6 / cpu, n / cpu, steal, $7, $8, $9, $10, cs
+    printf "\"log_dropped\":%d,\"cache_hits\":%d}", $21 - $16, $11
   }' <<<"$round $case $label $line $before $after")"
   log "$(jq -r '"round \(.round) \(.case | . + " " * (14 - length)) \(.server | . + " " * (10 - length)) \(.bytes / 1e6 / .seconds | floor | tostring | " " * (6 - length) + .) MB/s \(.requests / .seconds | floor | tostring | " " * (6 - length) + .) req/s \(.cpu_seconds / .seconds * 100 | floor / 100) cores \(.mb_per_cpu_s | floor | tostring | " " * (6 - length) + .) MB/cpu-s \(.req_per_cpu_s | tostring | " " * (7 - length) + .) req/cpu-s  p99 \(.p99_ms) ms  steal \(.steal_pct) %  client \(.client_cpu_pct) %\(if .not_200 > 0 then "  \(.not_200) not 200" else "" end)\(if .log_dropped > 0 then "  \(.log_dropped) log lines dropped" else "" end)"' <<<"$(tail -1 "$LOAD_RUN/results.jsonl")")"
   check "$(jq -r 'if .not_200 == 0 then 0 else 1 end' <<<"$(tail -1 "$LOAD_RUN/results.jsonl")")" "ab: round $round $case $label: every answer 200"
+  case $label in
+    nginx-cache*) check "$(jq -r 'if .cache_hits == .requests then 0 else 1 end' <<<"$(tail -1 "$LOAD_RUN/results.jsonl")")" \
+      "ab: round $round $case $label: every answer a cache HIT" ;;
+  esac
 }
 
 compare() {
@@ -385,6 +473,8 @@ compare() {
   mapfile -t all < <(servers)
   count=${#all[@]}
   : >"$LOAD_RUN/runs.txt"
+  local since
+  since=$(on_server <<<'date +%s')
   for round in $(seq "$ROUNDS"); do
     for case in $CASES; do
       for k in $(seq 0 $((count - 1))); do
@@ -402,6 +492,19 @@ compare() {
       p99: (map(.p99_ms) | median), steal: (map(.steal_pct) | median),
       dropped: (map(.log_dropped // 0) | add)})
     | .[] | "\(.case | . + " " * (14 - length)) \(.server | . + " " * (10 - length)) \(.mbs | floor | tostring | " " * (6 - length) + .) MB/s \(.rps | floor | tostring | " " * (6 - length) + .) req/s \(.mbc | floor | tostring | " " * (6 - length) + .) MB/cpu-s \(.rpc | floor | tostring | " " * (7 - length) + .) req/cpu-s  p99 \(.p99) ms  steal \(.steal * 100 | floor / 100) %\(if .dropped > 0 then "  \(.dropped) log lines dropped in all" else "" end)"' "$LOAD_RUN/results.jsonl")"
+  # The journal's rate limit (RateLimitIntervalSec and RateLimitBurst in journald.conf) discards a
+  # unit's lines past its burst, after the unit has written them: the lines each unit's journal
+  # kept, against the requests it answered (the measured runs and as many unmeasured).
+  log "== access lines the journal kept, per unit, during compare"
+  local served
+  while read -r label plain tls unit; do
+    served=$(jq -s --arg s "$label" '[.[] | select(.server == $s) | .requests] | add * 2' "$LOAD_RUN/results.jsonl")
+    log "$(on_server "$since" "$unit" "$served" <<'EOF'
+kept=$(sudo journalctl -u "$2" --since "@$1" -o cat --no-pager | grep -c -e '"message":"request"' -e '^{"time"' || true)
+printf '%-28s %9d of about %9d requests (%s %%)\n' "$2" "$kept" "$3" "$(awk -v k="$kept" -v n="$3" 'BEGIN { printf "%.1f", (n > 0 ? 100 * k / n : 0) }')"
+EOF
+    )"
+  done < <(servers)
 }
 
 stop() {
