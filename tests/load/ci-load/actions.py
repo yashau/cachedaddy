@@ -3,7 +3,7 @@
 (CreateCacheEntry, Put Block of 64 MiB each, Put Block List, FinalizeCacheEntryUpload) and restore
 (GetCacheEntryDownloadURL, then GET). The bytes are random, made once per save.
 
-Usage: actions.py save|restore <token> <key> <MiB>
+Usage: actions.py save|restore <token> <key> <MiB>   (save exits 5 when the reservation is refused)
 The cache's base URL is LOAD_ACTIONS_URL (e.g. https://actions.load.example.test:18211/); the CA
 the system trusts verifies it.
 """
@@ -39,7 +39,13 @@ def main():
     mode, token, key, mib = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
     version = "load-v1-%d" % mib
     if mode == "save":
-        upload = call(token, "CreateCacheEntry", {"key": key, "version": version})["signed_upload_url"]
+        reply = call(token, "CreateCacheEntry", {"key": key, "version": version})
+        if not reply.get("ok"):
+            # A reservation refused (the cap on uploads in progress): the toolkit warns, saves
+            # nothing and the job goes on. Exit 5 tells the job to skip its restore.
+            print("reservation refused", key, reply.get("message", ""))
+            sys.exit(5)
+        upload = reply["signed_upload_url"]
         sep = "&" if "?" in upload else "?"
         ids, left, block, i = [], mib << 20, os.urandom(BLOCK), 0
         while left > 0:

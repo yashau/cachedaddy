@@ -735,8 +735,16 @@ description = "policy.sh's throttling upstream: <port> <prefix>=<upstream>..."
 run = "tests/py {{config_root}}/tests/e2e/throttle-proxy.py"
 
 [tasks."e2e:ratelimit-upstream"]
-description = "ratelimit.sh's and shared-budgets.sh's rate-limited upstream: <port>"
+description = "ratelimit.sh's, shared-budgets.sh's and replicas-hosts.sh's rate-limited upstream: <port> [<address>]"
 run = "tests/py {{config_root}}/tests/e2e/ratelimit-upstream.py"
+
+[tasks."e2e:replicas-origin"]
+description = "replicas-hosts.sh's origin: <address> <port> <directory> <rate>"
+run = "tests/py {{config_root}}/tests/e2e/replicas-origin.py"
+
+[tasks."e2e:peer-proxy"]
+description = "replicas-hosts.sh's proxy in front of a replica's internal listener: <port> <host> <port> <rate> <flip>"
+run = "tests/py {{config_root}}/tests/e2e/peer-proxy.py"
 
 [tasks."load:ci-load-mint"]
 description = "ci-load.sh's test token issuer (tests/load/ci-load/mint.py)"

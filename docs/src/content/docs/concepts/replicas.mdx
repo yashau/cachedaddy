@@ -119,6 +119,20 @@ sidebar:
   run to their commits, and stops after them, within what is left of `shutdown.grace` (at least a
   second); a stream still open past that is cut.
 
+  *Tested* on the test VMs (2026-12-07, `tests/e2e/replicas-hosts.sh`): five replicas on three
+  8-vCPU hosts over TLS, sharing RustFS 1.0.6 and PostgreSQL 18.7 on a fourth. One holder and four
+  waiting replicas with four clients each, for a cold 512 MiB object: from an origin sending
+  25 MB/s, every waiting client's first byte came within 0.01 s and its last at 20.5 s (the origin
+  directly: 21.5 s; with `[internal]` off the first byte came at 22.7 s, after the commit, and the
+  last at 24.9 s); from a fast origin (1.2 GB/s directly), 2.9 s and 189 MB/s per client, 3.0 GB/s
+  across the 16 (with `[internal]` off, 4.9 s), the holder at 1.4 CPUs and 1.1 GB/s out on average.
+  Forty objects, small and 128 MiB, each held by one replica and asked of the other four: 200
+  bodies, every one right, 40 upstream fetches. A holder killed mid-stream cut every client's
+  body and none was wrong; a byte flipped in each stream by a proxy was refused by every waiting
+  replica (`cachedaddy.verification_failures`). A wrong secret falls back as `refused`, a TLS
+  name the holder's certificate lacks or a dropped or closed port as `unreachable`, each with its
+  reason in the log; and 300 s of SIGKILLs of holders under 7946 requests gave no wrong body.
+
   ```toml
   [internal]
   address = "0.0.0.0:9465"

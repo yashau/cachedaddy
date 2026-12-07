@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """Unit tests of the Python helper servers the e2e scripts start (auth-logger.py, ipv6-origin.py,
-throttle-proxy.py), in process on 127.0.0.1 with nothing else needed: `mise run test:e2e-helpers`
+throttle-proxy.py, replicas-origin.py, peer-proxy.py), in process on 127.0.0.1 with nothing else needed: `mise run test:e2e-helpers`
 (part of the gate), or `uv run --no-project python -B helpers_test.py` in this directory.
 
 They check that a CR or LF that reaches a field the helper sends (from the target's answer, or a
 redirect target or a control parameter taken from the request) cannot start a field of its own,
-and that valid fields pass unchanged.
+and that valid fields pass unchanged; and that replicas-hosts.sh's origin and peer proxy do what
+its checks rely on (counts, a wrong digest named, one byte flipped with the framing intact).
 """
 
 import http.client
 import importlib.util
+import json
 import os
 import socket
 import tempfile
@@ -149,6 +151,86 @@ class Ipv6Origin(unittest.TestCase):
         self.assertEqual(answer.status, 302)
         self.assertIsNone(answer.getheader("set-cookie"))
         self.assertEqual(answer.getheader("location"), "http://example.org/Set-Cookie: x=1")
+
+
+class ReplicasOrigin(unittest.TestCase):
+    def setUp(self):
+        origin = load("replicas-origin.py", "replicas_origin")
+        origin.Handler.log_message = lambda *args: None
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        with open(os.path.join(directory.name, "outside.bin"), "wb") as f:
+            f.write(b"secret")
+        root = os.path.join(directory.name, "www")
+        os.mkdir(root)
+        with open(os.path.join(root, "x.bin"), "wb") as f:
+            f.write(b"0123456789")
+        os.symlink(os.path.join(directory.name, "outside.bin"), os.path.join(root, "out.bin"))
+        origin.Handler.root, origin.Handler.rate = os.path.realpath(root), 1 << 30
+        origin.COUNTS.clear()
+        server = origin.Server(("127.0.0.1", 0), origin.Handler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.port = serve(server)
+
+    def body(self, path):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        connection.request("GET", path)
+        answer = connection.getresponse()
+        data = answer.read()
+        connection.close()
+        return answer, data
+
+    def test_files_counted_by_path(self):
+        answer, data = self.body("/slow/x.bin")
+        self.assertEqual((answer.status, data), (200, b"0123456789"))
+        self.assertIsNone(answer.getheader("x-checksum-sha256"))
+        self.assertIsNone(answer.getheader("accept-ranges"))
+        self.body("/a/x.bin?q=1")
+        self.body("/a/x.bin")
+        self.assertEqual(self.body("/a/missing.bin")[0].status, 404)
+        self.assertEqual(self.body("/a/..")[0].status, 404)
+        # A link out of the root is not served.
+        self.assertEqual(self.body("/a/out.bin")[0].status, 404)
+        answer, data = self.body("/_counts")
+        self.assertEqual(json.loads(data), {"/slow/x.bin": 1, "/a/x.bin": 2})
+        self.body("/_reset")
+        self.assertEqual(json.loads(self.body("/_counts")[1]), {})
+
+    def test_baddigest_names_a_wrong_sha256(self):
+        answer, data = self.body("/baddigest/x.bin")
+        self.assertEqual(data, b"0123456789")
+        self.assertEqual(answer.getheader("x-checksum-sha256"), "00" * 32)
+
+
+class PeerProxy(unittest.TestCase):
+    def proxy(self, answer, flip):
+        proxy = load("peer-proxy.py", "peer_proxy")
+        proxy.sys.stderr = open(os.devnull, "w")
+        self.addCleanup(proxy.sys.stderr.close)
+        target = RawTarget(answer)
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+        threading.Thread(target=proxy.serve, args=(listener, ("127.0.0.1", target.port), 0, flip),
+                         daemon=True).start()
+        return listener.getsockname()[1]
+
+    def test_flips_one_byte_of_chunked_data_keeping_the_framing(self):
+        answer = (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                  b"4\r\nabcd\r\n3\r\nefg\r\n0\r\n\r\n")
+        connection = http.client.HTTPConnection("127.0.0.1", self.proxy(answer, 5), timeout=10)
+        connection.request("GET", "/x")
+        data = connection.getresponse().read()
+        connection.close()
+        # Offset 5 of the data "abcdefg" is the "f", in the second chunk.
+        self.assertEqual(data, b"abcde" + bytes([ord("f") ^ 0xFF]) + b"g")
+
+    def test_minus_one_changes_nothing(self):
+        answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+        connection = http.client.HTTPConnection("127.0.0.1", self.proxy(answer, -1), timeout=10)
+        connection.request("GET", "/x")
+        self.assertEqual(connection.getresponse().read(), b"ok")
+        connection.close()
 
 
 if __name__ == "__main__":
