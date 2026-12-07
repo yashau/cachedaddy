@@ -159,9 +159,14 @@ class ReplicasOrigin(unittest.TestCase):
         origin.Handler.log_message = lambda *args: None
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        with open(os.path.join(directory.name, "x.bin"), "wb") as f:
+        with open(os.path.join(directory.name, "outside.bin"), "wb") as f:
+            f.write(b"secret")
+        root = os.path.join(directory.name, "www")
+        os.mkdir(root)
+        with open(os.path.join(root, "x.bin"), "wb") as f:
             f.write(b"0123456789")
-        origin.Handler.root, origin.Handler.rate = directory.name, 1 << 30
+        os.symlink(os.path.join(directory.name, "outside.bin"), os.path.join(root, "out.bin"))
+        origin.Handler.root, origin.Handler.rate = os.path.realpath(root), 1 << 30
         origin.COUNTS.clear()
         server = origin.Server(("127.0.0.1", 0), origin.Handler)
         self.addCleanup(server.server_close)
@@ -185,6 +190,8 @@ class ReplicasOrigin(unittest.TestCase):
         self.body("/a/x.bin")
         self.assertEqual(self.body("/a/missing.bin")[0].status, 404)
         self.assertEqual(self.body("/a/..")[0].status, 404)
+        # A link out of the root is not served.
+        self.assertEqual(self.body("/a/out.bin")[0].status, 404)
         answer, data = self.body("/_counts")
         self.assertEqual(json.loads(data), {"/slow/x.bin": 1, "/a/x.bin": 2})
         self.body("/_reset")

@@ -63,8 +63,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         segments = [s for s in path.split("/") if s]
         name = segments[-1] if segments else ""
-        file = os.path.join(self.root, name)
-        if not name or name.startswith(".") or os.sep in name or not os.path.isfile(file):
+        # Only a file directly in the root: its real path must be inside it.
+        file = os.path.realpath(os.path.join(self.root, name))
+        if (
+            not name
+            or name.startswith(".")
+            or not file.startswith(self.root + os.sep)
+            or not os.path.isfile(file)
+        ):
             self.send_response(404)
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -105,7 +111,7 @@ class Server(http.server.ThreadingHTTPServer):
 
 def main():
     address, port, root, rate = sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4])
-    Handler.root, Handler.rate = root, rate
+    Handler.root, Handler.rate = os.path.realpath(root), rate
     Server((address, port), Handler).serve_forever()
 
 
