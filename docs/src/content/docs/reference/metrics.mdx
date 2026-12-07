@@ -126,6 +126,12 @@ These exist only when an `[[exporter]]` is configured.
 | `cachedaddy.exporter.dropped` | counter | | `exporter`, `signal`, `reason` (`queue_full`, `failed`, `shutdown`) | Signals dropped. |
 | `cachedaddy.exporter.access_filtered` | counter | | `exporter` | Access lines an exporter's `access` setting left out. |
 
+## Logs
+
+| Metric | Type | Unit | Attributes | Meaning |
+|---|---|---|---|---|
+| `cachedaddy.log.dropped` | counter | | | JSON log lines dropped, never written, because standard output's reader fell behind and the writer's buffer was full (`[log] overflow = "drop"`, the default). Present with the JSON format only. See [*When stdout's reader falls behind*](/operations/observability#when-stdouts-reader-falls-behind). |
+
 ## Access line
 
 Each request writes one access line, target `cachedaddy::access`, when its response body ends (or when the client leaves). In JSON format its fields are:

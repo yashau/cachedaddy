@@ -69,6 +69,8 @@ wakes it, and it lets more join for up to 10 ms or until 64 KiB wait, then write
 buffer and the one the writer swaps it with each hold 64 KiB from the start, so a line is copied
 into room already there rather than into a buffer reallocated as a gather grows (how many times
 depended on how many lines the clock let a gather take). A line reaches stdout at most 10 ms after
-it is logged. The buffer holds at most 1 MiB: when the reader of stdout falls that far behind,
-logging waits for it, as a direct write would. At exit the buffer is written out before the process
-ends; anything logged after that is written directly. Pretty lines are written directly.
+it is logged. The buffer holds at most 1 MiB: when the reader of stdout falls that far behind, a
+line that finds it full is dropped and counted, never waited for, unless it is at `error` or
+`[log] overflow = "wait"` (see [*When stdout's reader falls behind*](/operations/observability#when-stdouts-reader-falls-behind)).
+At exit the buffer is written out before the process ends; anything logged after that is written
+directly. Pretty lines are written directly, and wait for the reader.

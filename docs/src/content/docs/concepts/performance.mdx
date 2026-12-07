@@ -39,6 +39,17 @@ pin and read lease until it ends:
 The access line and the request's metric point are written once, when the body ends (step 10 of
 [*A request, end to end*](/concepts/request-path)); nothing is counted, logged or allocated per chunk.
 
+**The access line's reader.** The access line costs the server little, but its reader pays for
+every one: at tens of thousands of hits per second, the journal (and a syslog daemon forwarding
+from it) can need more CPU than it has. On an 8-CPU server serving small warm hits with the
+journal reading stdout, cachedaddy levelled off with CPUs to spare, and with stdout not read the
+same server answered about a third more requests per second. So a request never waits for the
+reader: a line that finds the log writer's buffer full is dropped and counted
+(`[log] overflow = "drop"`, the default). A benchmark that compares cachedaddy with another
+server sends its stdout to a file or to nothing, or turns the access lines off, so that it measures
+the server rather than the journal. The options for a busy server are in [*When stdout's reader
+falls behind*](/operations/observability#when-stdouts-reader-falls-behind).
+
 **Hashing.** A hit looks its key and its blob up in several maps: the hot index, the pending
 touches and the pins. Each map's hasher follows from who can choose its keys:
 - *Keys clients can add* (entry keys, from the request's path): SipHash under one random key
