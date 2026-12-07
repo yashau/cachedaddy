@@ -97,6 +97,34 @@ p99 of small responses (under 1 MiB, the Actions cache aside) from the access lo
 judged at `LOAD_TARGET_STEP` (60): median slowdown within 1.2x, under 70 % CPU, small p99 under
 50 ms, more jobs per hour at the next step, and no failed job or 5xx at any step.
 
+With replicas (`LOAD_REPLICAS`, the hosts, and `LOAD_REPLICA_COUNT`), the unit on the server is
+replaced by replicas placed round-robin on those hosts, sharing the S3 store, PostgreSQL metadata
+and the coordinator, and streaming to each other over `[internal]`: `LOAD_STORES` names a file
+with those tables (the secrets in the unit's `LOAD_UNIT_ENV_FILE`, never in the file). Each client
+spreads its connections over the replicas with a local L4 balancer (nginx's stream module), and the
+table's server columns are per replica: the busiest one's CPU and RSS, connections summed.
+`LOAD_BACKENDS` samples the PostgreSQL and S3 host as well. [ci-load/stores.example.toml](ci-load/stores.example.toml)
+is such a file for the lab ([tests/lab](../lab/README.md): `LAB_REPLICAS` for the replica hosts,
+`LAB_CLIENTS` for more clients, which `lab.sh env` prints as `LOAD_CLIENTS`; the internal secret
+and TLS files are those [replicas-hosts.sh](../e2e/replicas-hosts.sh)'s `setup` makes). The Actions
+saves write tens of GB in a few minutes, and what eviction frees stays in the bucket for the
+orphan grace (10 minutes by default): on a small S3 host keep the grace short (the example's
+`1m`), lower `LOAD_MAX_SIZE` and `LOAD_ACTIONS_MAX_SIZE`, and on RustFS set
+`LAB_RUSTFS_TRASH_MINUTES` (its trash keeps deleted objects' bytes for long). With a smaller
+`LOAD_ACTIONS_MAX_SIZE`, some saves are refused by the cap on uploads in progress, as the toolkit
+sees it (the job goes on without its cache). `clean` leaves the objects and the schema; `purge`
+deletes them. Five replicas, then one on the same stores to compare with:
+
+```sh
+eval "$(../lab/lab.sh env)"
+export LOAD_REPLICAS="$E2E_RH_HOSTS" LOAD_STORES=stores.toml LOAD_BACKENDS=$E2E_BACKENDS \
+  LOAD_UNIT_ENV_FILE=/etc/cachedaddy-test/secrets.env LOAD_MAX_SIZE=14GiB \
+  LOAD_ACTIONS_MAX_SIZE=10GiB LOAD_STEPS="1 15 30 60" LOAD_STEP_SECONDS=180
+for n in 5 1; do
+  LOAD_REPLICA_COUNT=$n ./ci-load.sh setup cold steps collect analyse clean purge
+done
+```
+
 Upstreams are the internet, so a step's time includes theirs for whatever expired (npm's metadata,
 image tags): compare runs from the same network. The files fetched are immutable releases and
 long-lived tags (`LOAD_IMAGES`, `LOAD_HTTP_FILES`, `LOAD_APT_PACKAGES` change them).

@@ -6,8 +6,11 @@ per step, appends each to results.jsonl and judges the performance targets (AGEN
 Inputs in the run directory:
   steps.txt            <label> <start epoch> <end epoch> <workers>
   jobs/*.csv           step,client,worker,job,start,end,seconds,exit code (driver.py)
-  samples-server.txt   sample.sh lines with the unit's CPU ticks, RSS and connections
-  samples-<client>.txt sample.sh lines
+  samples-server.txt   sample.sh lines with the unit's CPU ticks, RSS and connections; with
+                       replicas one file per replica, samples-server-r<n>.txt (each pinned to as
+                       many CPUs): the CPU and RSS columns are the busiest replica's, the
+                       connections all of theirs, and each replica's CPU is listed
+  samples-<host>.txt   sample.sh lines of the clients (and the backends host, if sampled)
   access.tsv           epoch, status, bytes, result, cache, duration in ms: one line per request
 
 Usage: analyse.py <run dir> <target step> <server CPUs> <factor> <cpu %> <p99 ms> <small bytes>
@@ -48,9 +51,10 @@ def samples(path):
     return [list(map(float, l.split())) for l in open(path) if len(l.split()) >= 11]
 
 
-server = samples(os.path.join(RUN, "samples-server.txt"))
+servers = {os.path.basename(p)[8:-4]: samples(p)
+           for p in sorted(glob.glob(os.path.join(RUN, "samples-server*.txt")))}
 clients = {os.path.basename(p)[8:-4]: samples(p) for p in glob.glob(os.path.join(RUN, "samples-*.txt"))
-           if not p.endswith("-server.txt")}
+           if not os.path.basename(p).startswith("samples-server")}
 access = []
 if os.path.exists(os.path.join(RUN, "access.tsv")):
     for line in open(os.path.join(RUN, "access.tsv")):
@@ -78,12 +82,16 @@ for label, a, b, workers in steps:
     ok = [r for r in rs if r["rc"] == 0]
     secs = max(b - a, 1)
     ratios = [r["secs"] / base[r["job"]] for r in ok if r["job"] in base and base[r["job"]] > 0]
-    xs = [x for x in server if a <= x[0] <= b]
     cpu = rss = conns = 0.0
-    if len(xs) >= 2:
-        cpu = 100.0 * (xs[-1][11] - xs[0][11]) / HZ / (xs[-1][0] - xs[0][0]) / CPUS
-        rss = max(x[12] for x in xs) / 1024
-        conns = max(x[13] for x in xs)
+    per_server = {}
+    for name, server in servers.items():
+        xs = [x for x in server if a <= x[0] <= b and len(x) >= 14]
+        if len(xs) >= 2:
+            c = 100.0 * (xs[-1][11] - xs[0][11]) / HZ / (xs[-1][0] - xs[0][0]) / CPUS
+            per_server[name] = round(c, 1)
+            cpu = max(cpu, c)
+            rss = max(rss, max(x[12] for x in xs) / 1024)
+            conns += max(x[13] for x in xs)
     acc = [x for x in access if a <= x[0] <= b]
     results = collections.Counter(x[3] for x in acc)
     small = [x[5] for x in acc if x[4] != "actions" and 0 < x[2] < SMALL and x[1] < 400]
@@ -102,6 +110,7 @@ for label, a, b, workers in steps:
         "per_job": {k: round(statistics.median([r["secs"] for r in ok if r["job"] == k]) / base[k], 2)
                     for k in sorted(base) if any(r["job"] == k for r in ok)},
         "clients_cpu_pct": {},
+        "servers_cpu_pct": per_server,
     }
     for name, cs in sorted(clients.items()):
         ys = [y for y in cs if a <= y[0] <= b]
@@ -116,7 +125,9 @@ for label, a, b, workers in steps:
         label, row["jobs"], row["failed"], row["jobs_per_hour"], row["slowdown_p50"], row["slowdown_p90"],
         row["server_cpu_pct"], row["rss_mib"], row["connections"], row["requests_per_s"], row["mb_per_s"],
         row["hit_pct"], row["status_5xx"], row["small_p99_ms"],
-        " ".join("%s:%d%%" % kv for kv in row["clients_cpu_pct"].items())))
+        " ".join("%s:%d%%" % kv for kv in row["clients_cpu_pct"].items())) +
+        ("   replicas " + " ".join("%s:%.0f%%" % (k[7:], v) for k, v in per_server.items())
+         if len(per_server) > 1 else ""))
 
 print()
 checks = []

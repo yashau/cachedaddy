@@ -66,13 +66,19 @@ def command(job, worker, n):
     if job == "http":
         return ENV + "for u in $LOAD_HTTP_FILES; do curl -fsS -o /dev/null $u; done"
     if job == "act":
-        # A fresh 200 MiB entry saved and restored; one in five also a 1.5 GiB one.
+        # A fresh 200 MiB entry saved and restored; one in five also a 1.5 GiB one. A save whose
+        # reservation is refused (exit 5) skips its restore, as a job goes on without its cache.
         key = "load-%s-c%d-w%d-%d-%d" % (STEP, CLIENT, worker, n, int(time.time()))
-        s = "python $LOAD_DIR/actions.py save %s %s 200 && python $LOAD_DIR/actions.py restore %s %s 200" % (
-            token, key, token, key)
+
+        def save_restore(k, mib):
+            # `set -e` is on: the save's status is caught, not left to end the job.
+            return ("{ rc=0; python $LOAD_DIR/actions.py save %s %s %d || rc=$?; "
+                    "if [ $rc = 0 ]; then python $LOAD_DIR/actions.py restore %s %s %d; "
+                    "elif [ $rc != 5 ]; then exit $rc; fi; }" % (token, k, mib, token, k, mib))
+
+        s = save_restore(key, 200)
         if n % 5 == 0:
-            s += " && python $LOAD_DIR/actions.py save %s %s-big 1536" % (token, key)
-            s += " && python $LOAD_DIR/actions.py restore %s %s-big 1536" % (token, key)
+            s += " && " + save_restore(key + "-big", 1536)
         return ENV + s
     raise ValueError(job)
 

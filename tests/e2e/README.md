@@ -135,6 +135,7 @@ upstreams low (the 64-client tests hit the cache, which makes one upstream fetch
 | `meta-disk-full.sh` | the redb metadata store on a disk that fills and gets room again, on its own unit (`cachedaddy-meta-full`, port 18197, admin 18198) with a generic HTTP cache in front of a local origin on the server (port 18196, no internet) and its metadata on a small tmpfs (`E2E_META_SIZE`, default `16m`): fills the tmpfs to the last byte while fetching (the store goes out of service, 503), frees it, and checks with no restart (the same process) that fetches are stored and served again, the files stored before are still hits, and the store logged going out of service and coming back. Needs `E2E_BINARY`, a release build on the server. `meta-disk-full.sh setup run stop` |
 | `disk-full.sh` | the whole cache (blobs, spool, redb metadata) on one small loop-mounted ext4 image (`E2E_DISKFULL_SIZE`, default `256M`) that fills under load and gets room again, on its own unit (`cachedaddy-disk-full`, port 18273, admin 18274) with a generic HTTP cache in front of a local origin on the server (port 18272, no internet) and the evictor's free-space round off: stores a warm set, runs parallel fetchers (half hits, misses paced at `E2E_DISKFULL_MISS_RATE` a second), fills the image to the last byte, holds it full, frees it, and checks that every hit and miss is served while full (misses uncached), every answer is a 200 from a few seconds after it has room, the warm set is still hits, `/readyz` is ready at the end, and the process never changed. Prints each phase's answers, `/readyz` and the `cachedaddy_metadata_*` metrics. Needs `E2E_BINARY`, a release build on the server. `disk-full.sh setup run stop` |
 | `replicas.sh` | two replicas (`cachedaddy-rep1` and `cachedaddy-rep2`, ports 18264 and 18265) sharing an S3 key prefix (`E2E_REP_S3_PREFIX`, default `replicas-e2e/`), PostgreSQL metadata and the PostgreSQL coordinator (schema `E2E_REP_SCHEMA`, default `replicas_e2e`), in front of an origin it starts on the client (no internet): `evict` reads files slowly from replica 2 while replica 1 is pushed past its budget, every download whole and right, the read leases and orphans sampled as it runs; `crash` kills replica 1 during a multipart upload and shows the restarted replica abort it once older than `abort_uploads_after`; `wait` times a client on replica 2 for an object replica 1 is fetching from a slow origin (the baseline for streaming across replicas). The same environment file and TLS checking as `meta-pg.sh` (`E2E_REP_ENV`, `E2E_REP_TLS_NAME`). `replicas.sh origin start evict crash wait clean` |
+| `replicas-hosts.sh` | five replicas (`cachedaddy-rh1` to `-rh5`, ports 18301 to 18305, the internal listeners 18321 to 18325, admin on 28301 to 28305) spread round-robin over the hosts in `E2E_RH_HOSTS` (`lab.sh env` sets it from `LAB_REPLICAS`), sharing an S3 key prefix (`E2E_RH_S3_PREFIX`, default `replicas-hosts/`), PostgreSQL metadata and the coordinator (schema `E2E_RH_SCHEMA`, default `replicas_hosts`), streaming in-flight fetches to each other over TLS (`E2E_RH_TLS=0` for plain HTTP), in front of an origin and a budget fake on the client (no internet but for the real clients): see [Replicas on several hosts](#replicas-on-several-hosts). `replicas-hosts.sh setup clients hit coalesce stream baseline many fallback kill finish verify evict chaos rotate budgets purge outage audit clean` |
 | `ipv6.sh` | IPv6 on three hosts on one segment (server, client, and a backends host with PostgreSQL and S3, `E2E_BACKENDS`), each given a unique local address at run time (`E2E_V6_SERVER`, `E2E_V6_CLIENT`, `E2E_V6_BACKENDS` on `E2E_V6_IFACE`; no IPv6 routing needed): two replicas on `[::]` (`cachedaddy-v6`, `cachedaddy-v6b`, ports 18180 to 18191) with PostgreSQL and S3 by IPv6 address and an origin bound to IPv6 alone (`ipv6-origin.py`); curl, pip and apt by literal, npm by an AAAA-only name, IPv4 through the same socket, an allowlist by IPv6 address; nginx setting `Forwarded` over IPv6; a replica streaming from the other over IPv6; socket activation and a handover on `[::]`; NAT64 with tayga and `fetch.nat64_prefixes`; k3s single-stack IPv6 with the chart (`ipv6-k3s-values.yaml`; the image as an OCI archive on the backends host, `E2E_V6_IMAGE`). `tests/lab/lab.sh ipv6` puts tayga, the pinned k3s installer, the binary and the image on the backends host. The environment file and TLS checking as `replicas.sh` (`E2E_V6_ENV`, `E2E_V6_TLS_NAME`). `ipv6.sh addrs origin backends start clients proxy stream activation nat64 k3s clean unaddrs` |
 | `acme.sh` | ACME with DNS-01, on the lab's ACME host (`lab.sh acme`: BIND 9 with a delegated challenge zone taking TSIG-signed RFC 2136 updates, unbound, and Pebble issuing 5-minute certificates; `E2E_ACME_HOST`, `E2E_ACME_ADDR`, `E2E_ACME_ZONE`): two replicas (`cachedaddy-acme-a` and `-b`, TLS on 18240 and 18241) sharing PostgreSQL metadata and the coordinator keep one certificate for `cache.<zone>` and `*.cache.<zone>` through the `_acme-challenge` CNAME; both serve it, verified against Pebble's root, and the same one (one order); handshakes every 50 ms across renewals, none failing; BIND refusing the updates until a replica logs it, the certificate still served, and a renewal once they are taken again; no challenge record left. The environment file and TLS checking as `replicas.sh` (`E2E_ACME_ENV`, `E2E_ACME_TLS_NAME`). `acme.sh start issue renew refuse clean` |
 | `s3-rgw.sh` | the S3 blob store on a real S3 service (written for Ceph RGW), with real clients, on its own unit (`cachedaddy-rgw`, port 18261, admin `127.0.0.1:28261`, data in `/var/lib/cachedaddy-rgw`), redb metadata: an npm cache, an OCI cache (Docker Hub) and a generic HTTP cache in front of an origin it starts on the client. 16 parallel cold `crane pull`s of one image (one upstream fetch per blob); `npm install` cold and `npm ci` warm; `crane pull`s cold and warm (digests as the registry's); a 1 GiB file over the part size (its object's ETag names the part count); a restart (nothing upstream, the same objects); a SIGKILL during a multipart upload (the incomplete upload it leaves, listed with `ListMultipartUploads`, and the entry fetched again); a budget below what is stored (the objects gone from the bucket, counted by listing); the bucket's lifecycle configuration (`E2E_RGW_LIFECYCLE_PUT=1` puts a rule aborting incomplete uploads under the prefix, reads it back and deletes it, only where the bucket has none). The store is named by `E2E_S3_ENV` on the server (`S3_ENDPOINT`, `S3_BUCKET`, `S3_REGION` or `AWS_REGION`, the keys), read only by the unit's `EnvironmentFile` and curl, under the key prefix `E2E_S3_PREFIX` (default `s3-rgw-test/`), emptied with every upload aborted by its `clean` step. About 1 GB from the internet. `s3-rgw.sh setup parallel npm oci large restart interrupt evict lifecycle clean` |
@@ -1404,6 +1405,49 @@ leftovers per replica fewer, in a small fraction as many `budget_take` calls. `f
 `budget_take` away: each replica warns once and counts alone (more than the budget, at most the
 budget per replica), and together again once it is back. `stopped` stops PostgreSQL: misses are
 answered 503 without asking the upstream.
+
+### Replicas on several hosts
+
+[replicas-hosts.sh](replicas-hosts.sh) runs five replicas on separate hosts (`E2E_RH_HOSTS`, SSH
+targets, and `E2E_RH_ADDRS`, the addresses the others and the client reach them by; replica i on
+host ((i - 1) mod hosts) + 1), with the S3 bucket and PostgreSQL of the backends host
+(`E2E_BACKENDS`, the environment file `E2E_RH_ENV` as for `replicas.sh`). `setup` makes a CA on
+the first host and a certificate for each host (its address and `internal.replicas.test`), the
+internal secrets (the current, the next and a wrong one) and an admin token, copies them host to
+host, and writes the origin's files on the client (about 18 GB): [replicas-origin.py](replicas-origin.py)
+serves each whole, with no validators, and trickles it under a `slow` segment (`E2E_RH_SLOW_RATE`,
+25 MB/s) or names a wrong SHA-256 under `baddigest`. Each step prints what it measured and its
+checks:
+
+- `clients`: npm, pip, cargo, an OCI pull and a plain file, each through one replica and again
+  through another, the second a hit; `hit`: one miss and four hits of the same entry.
+- `coalesce`: two clients on each replica at once for one cold object: the origin asked once, the
+  others streaming it from the holder.
+- `stream` and `baseline`: one holder and four waiting replicas, each with several clients
+  (`E2E_RH_CLIENTS`), from the slow origin and a fast one, beside the origin directly; first byte,
+  total and throughput per client, the holder's CPU and network sampled. `baseline` is the same
+  with `[internal]` off (the waiters wait for the commit).
+- `many`: many objects, small and 128 MiB, each held by one replica and asked of the others: every
+  body right, and the streams and fallbacks counted.
+- `fallback`: a waiting replica that cannot stream: the holder's internal port dropped (with a
+  pooled connection, and again just restarted with none), refused, a wrong secret, a TLS name its
+  certificate lacks, and a control; every client whole, the fallback's reason in the metrics and
+  the log.
+- `kill`: the holder killed mid-stream: every body cut, none wrong, a retry whole. `finish`: the
+  holder commits while the waiters are still streaming through [peer-proxy.py](peer-proxy.py),
+  which slows the stream; every body whole. `verify`: the proxy flips one byte of each stream:
+  each waiting replica refuses the body (`cachedaddy_verification_failures_total`), and an origin
+  naming a wrong digest has nothing committed. These run every replica's internal listener on plain
+  HTTP, since the proxy does not speak TLS.
+- `evict`, `chaos` (replicas, holders among them, killed and restarted under traffic: no wrong
+  body, retries whole, no multipart upload or orphan left), `rotate` (a rolling restart through
+  the three steps of rotating the internal secret, under traffic: no client error, no refusal),
+  `budgets` and `purge` (a shared request budget and a purge across five), `outage` (PostgreSQL
+  and then S3 stopped and started, every replica recovering without a restart), and `audit` (the
+  bucket's keys against the blob records, the leases left, PostgreSQL's connections).
+
+Keys of the steps that must start cold carry a tag of the run (`E2E_RH_RUN`, the time), so a step
+can be run again. `clean` stops every unit and deletes the schema and the key prefix.
 
 ## Purges
 

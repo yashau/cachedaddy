@@ -6,11 +6,12 @@
 # shellcheck disable=SC2016
 set -euo pipefail
 sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get install -y -q --no-install-recommends podman uidmap slirp4netns passt \
-  docker.io maven default-jdk-headless nginx-light >/dev/null
+  docker.io maven default-jdk-headless nginx-light libnginx-mod-stream >/dev/null
 # Docker's daemon runs for the Actions runner's container jobs; actions.sh adds the runner's user to
 # the docker group.
 sudo systemctl enable --now -q docker
-# nginx is installed for tests that start their own (origins, comparisons): never the default site.
+# nginx is installed for tests that start their own (origins, comparisons, ci-load.sh's balancer in
+# front of replicas, with the stream module): never the default site.
 sudo systemctl disable --now -q nginx 2>/dev/null || true
 
 dir=$HOME/.config/cachedaddy-lab

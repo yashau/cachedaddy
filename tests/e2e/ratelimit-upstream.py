@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A fake upstream for the end-to-end tests that reports a rate limit in its answers' fields.
 
-    ratelimit-upstream.py <port>
+    ratelimit-upstream.py <port> [<address>]   (default 127.0.0.1)
 
 Every GET or HEAD of `/<tag>/<family>/<remaining>/<reset>/<anything>` is answered with a small
 body and the rate-limit fields of one family, saying `<remaining>` requests are left and the
@@ -114,7 +114,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 def main():
     port = int(sys.argv[1])
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    address = sys.argv[2] if len(sys.argv) > 2 else "127.0.0.1"
+    server = http.server.ThreadingHTTPServer((address, port), Handler)
     server.serve_forever()
 
 
