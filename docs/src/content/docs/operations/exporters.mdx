@@ -39,20 +39,49 @@ so every exporter runs on one bounded path (R37):
 - **Sending.** One task per exporter and signal takes up to `batch_size` records, or what has
   arrived after `batch_interval`, has the plugin encode them, and posts each push with the core's
   own HTTP client (rustls, the Mozilla roots plus `ca_file`; HTTP/2 by prior knowledge or ALPN
-  when the push asks, as gRPC does), within `timeout`. A batch that fails to encode, cannot be
-  sent, or is not accepted is dropped and counted (`reason="failed"`); there are no retries, so a
-  dead endpoint costs one queue per signal at most (`queue_size` records; two metric collections,
-  since each is cumulative). The first failure is logged, and the recovery; not every batch.
+  when the push asks, as gRPC does), within `timeout`. A batch that fails to encode is dropped
+  and counted (`reason="failed"`). A push that fails in a way that may pass is retried, so a
+  collector restarting for a few seconds does not lose the batches in flight (*Retries*, below). A push still failing
+  then, or refused for good, is dropped and counted (`reason="failed"`), so a dead endpoint costs
+  one queue per signal at most (`queue_size` records; two metric collections, since each is
+  cumulative). The first failure is logged, and the recovery; not every batch.
+- **Retries.** Only what may succeed later is sent again: a push with no answer (no connection,
+  one that broke, nothing within `timeout`) and an answer the exporter calls retryable, which is
+  a 429 or a 5xx (over OTLP's gRPC, the status codes OTLP lists as retryable: `UNAVAILABLE`,
+  `DEADLINE_EXCEEDED`, `ABORTED`, `CANCELLED`, `OUT_OF_RANGE`, `DATA_LOSS`). A refusal that
+  would come back the same (400, 401, 403, 413, any other 4xx) is dropped at once. A push gets
+  4 attempts at most; the waits between them are 1 s, 2 s and 4 s, each jittered down to as
+  little as half so exporters that failed together do not come back together, and never shorter
+  than the answer's `Retry-After` (seconds or a date). No retry ends later than 30 s after its
+  batch's first push: a retry's `timeout` is cut to fit, and one that cannot fit (a `Retry-After`
+  of a minute, say) is not made. These bounds are fixed. While a batch is retried its task sends
+  nothing else, but the layer and the readers still only `try_send`: new records keep queueing,
+  and a full queue still drops and counts them (`reason="queue_full"`), so serving never waits.
+  Each exporter and signal has its own task, so one retrying holds up no other.
+  `cachedaddy.exporter.retried` counts the retries; `failed` counts a push only once they are
+  spent.
 - **Never feeding itself.** The exporters' own logs (target `cachedaddy::export`) and, below
   `WARN`, the HTTP and TLS stacks' (`hyper`, `h2`, `rustls`) are never exported.
-- **Counted.** `cachedaddy.exporter.exported` (by `exporter`, `signal`) and
+- **Counted.** `cachedaddy.exporter.exported` (by `exporter`, `signal`),
   `cachedaddy.exporter.dropped` (by `exporter`, `signal`, `reason`: `queue_full`, `failed`,
-  `shutdown`), and `cachedaddy.exporter.access_filtered` (by `exporter`, for one taking logs: the
-  access lines its `access` left out, by choice rather than loss), on `/metrics` and to every
-  metrics exporter.
+  `shutdown`), `cachedaddy.exporter.retried` (by `exporter`, `signal`: pushes sent again), and
+  `cachedaddy.exporter.access_filtered` (by `exporter`, for one taking logs: the access lines
+  its `access` left out, by choice rather than loss), on `/metrics` and to every metrics
+  exporter.
 - **Shutdown.** After the drain and the last touches, the metrics are collected once more and
   every queue is sent, until the end of `shutdown.grace` from SIGTERM (at least one second);
-  whatever is still queued then is dropped and counted (`reason="shutdown"`).
+  retries stop then too, and whatever is still queued or being sent is dropped and counted
+  (`reason="shutdown"`).
+
+**Getting every line.** An exporter's queue is bounded so that serving never waits on it: a
+collector that is down for longer than the retries, or slower than the lines arrive, loses lines,
+counted but gone. Where every line must be kept (an audit trail, say), ship the logs from
+standard output instead, read by a log shipper that buffers to disk and sends them on. Standard
+output keeps every line only while its writer waits for a reader that falls behind instead of
+dropping lines (`[log] overflow = "wait"`; see [*Observability*](/operations/observability)),
+and that has a cost: when the shipper falls behind, requests wait for it. The
+exporters are then for what may be thinned: traces, metrics, and failed requests' lines for
+alerting.
 
 **Traces.** A request's span (kind server) joins the client's trace when it sent a valid W3C
 `traceparent` (its trace id, its span as parent, its sampled flag), else starts one with the
@@ -154,7 +183,8 @@ the other fields as extra data, the request's trace as its trace context, `relea
 binary installs with logging: each is logged as an error line (target `cachedaddy::panic`, with
 `location`, `thread` and the backtrace), which becomes an unhandled `panic` exception with its
 stack frames, oldest first, `in_app` for cachedaddy's own. `sample_rate` thins errors, never
-panics. A 429 is a failed push like any other (dropped, counted). Not the sentry crate: its
+panics. A 429 is retried like any other retryable answer, after its `Retry-After` when that
+fits within the bound, and dropped and counted when it does not. Not the sentry crate: its
 transport queues 30 envelopes and drops silently past them, with a reqwest, ureq or curl client
 of its own; an envelope is a few lines of JSON.
 

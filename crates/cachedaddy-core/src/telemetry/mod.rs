@@ -6,17 +6,20 @@
 //! - A periodic reader per exporter that takes metrics collects every instrument and queues the
 //!   collection (see `bridge`).
 //! - One task per exporter and signal takes batches from its queue, has the exporter encode them
-//!   and sends the pushes ([`send::Sender`]) within the exporter's timeout. A batch that fails is
-//!   dropped and counted, never retried.
+//!   and sends the pushes ([`send::Sender`]) within the exporter's timeout. A push that may pass
+//!   later is sent again a few times, within a bound per batch (see `retry`); one still failing
+//!   then drops its batch's share, counted. A retrying task holds only its own queue: the layer
+//!   keeps queueing, and the other tasks keep sending.
 //! - `cachedaddy.exporter.exported` and `cachedaddy.exporter.dropped` count what went out and
 //!   what was dropped, by `exporter`, `signal` and (for drops) `reason`: `queue_full`, `failed`
-//!   or `shutdown`.
+//!   or `shutdown`; `cachedaddy.exporter.retried` counts the pushes sent again.
 //! - At shutdown ([`Telemetry::shutdown`]) the metrics are collected once more and every queue
 //!   is sent, until a deadline.
 
 mod bridge;
 mod floor;
 mod layer;
+mod retry;
 mod send;
 
 #[cfg(test)]
@@ -103,9 +106,9 @@ impl Signal {
 pub(crate) enum Reason {
     /// Its queue was full: the endpoint is slower than the signals arrive, or down.
     QueueFull,
-    /// Its batch did not encode, could not be sent, or was not accepted.
+    /// Its batch did not encode, or could not be sent or was not accepted by the last attempt.
     Failed,
-    /// Still queued when the shutdown's deadline came.
+    /// Still queued, or being sent, when the shutdown's deadline came.
     Shutdown,
 }
 
@@ -137,6 +140,9 @@ pub struct ExporterSpec {
 pub(crate) struct Counts {
     exported: [AtomicU64; 3],
     dropped: [[AtomicU64; 3]; 3],
+    retried: [AtomicU64; 3],
+    /// The signals of the batch being sent: dropped if the shutdown's deadline cuts it off.
+    sending: [AtomicU64; 3],
     access_filtered: AtomicU64,
 }
 
@@ -147,6 +153,15 @@ impl Counts {
 
     fn dropped(&self, signal: Signal, reason: Reason, n: usize) {
         self.dropped[signal as usize][reason as usize].fetch_add(n as u64, Ordering::Relaxed);
+    }
+
+    fn retried(&self, signal: Signal) {
+        self.retried[signal as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How many pushes of `signal` were sent again.
+    pub(crate) fn retried_of(&self, signal: Signal) -> u64 {
+        self.retried[signal as usize].load(Ordering::Relaxed)
     }
 
     /// How many signals of `signal` went out.
@@ -468,7 +483,7 @@ impl Telemetry {
             .collect()
     }
 
-    /// Registers `cachedaddy.exporter.exported` and `cachedaddy.exporter.dropped` on `meter`.
+    /// Registers the `cachedaddy.exporter.*` counters on `meter`.
     pub(crate) fn instrument(&self, meter: &Meter) {
         if self.hub.sinks().is_empty() {
             return;
@@ -519,6 +534,26 @@ impl Telemetry {
             .build();
         let hub = Arc::clone(&self.hub);
         meter
+            .u64_observable_counter("cachedaddy.exporter.retried")
+            .with_description("Pushes the exporters sent again after a failure that may pass.")
+            .with_callback(move |observer| {
+                for sink in hub.sinks() {
+                    for signal in Signal::ALL {
+                        if sink.takes_signal(signal) {
+                            observer.observe(
+                                sink.counts.retried_of(signal),
+                                &[
+                                    KeyValue::new("exporter", sink.name.clone()),
+                                    KeyValue::new("signal", signal.as_str()),
+                                ],
+                            );
+                        }
+                    }
+                }
+            })
+            .build();
+        let hub = Arc::clone(&self.hub);
+        meter
             .u64_observable_counter("cachedaddy.exporter.access_filtered")
             .with_description("Access lines an exporter's `access` setting left out.")
             .with_callback(move |observer| {
@@ -545,8 +580,8 @@ impl Telemetry {
     }
 
     /// Sends what is queued and stops the workers, by `deadline`. The caller collects the
-    /// metrics once more first ([`crate::Metrics::flush`]). What is still queued at the deadline
-    /// is dropped and counted.
+    /// metrics once more first ([`crate::Metrics::flush`]). What is still queued at the deadline,
+    /// or being sent (a batch waiting to retry among it), is dropped and counted.
     pub async fn shutdown(&self, deadline: Instant) {
         let (tasks, stop) = {
             let mut workers = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
@@ -558,11 +593,13 @@ impl Telemetry {
         for (sink, signal, mut task) in tasks {
             if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
                 // Counted before the abort drops the queue.
-                let n = match signal {
+                let queued = match signal {
                     Signal::Logs => waiting(sink.logs.as_ref()),
                     Signal::Spans => waiting(sink.spans.as_ref()),
                     Signal::Metrics => waiting(sink.metrics.as_ref()),
                 };
+                let sending = sink.counts.sending[signal as usize].load(Ordering::Relaxed);
+                let n = queued + usize::try_from(sending).unwrap_or(usize::MAX);
                 if n > 0 {
                     sink.counts.dropped(signal, Reason::Shutdown, n);
                 }
@@ -660,14 +697,24 @@ impl Worker {
             }
         };
         drop(batch);
+        let sending = &self.sink.counts.sending[self.signal as usize];
+        sending.store(n as u64, Ordering::Relaxed);
         let total = pushes.len();
         let mut failed = 0;
         let mut last_error = None;
+        let until = Instant::now() + retry::BUDGET;
         for push in pushes {
-            let result = match self.sender.post(push, self.settings.timeout.0).await {
-                Ok(answer) => self.plugin.accepted(&answer),
-                Err(error) => Err(error),
-            };
+            let counts = &self.sink.counts;
+            let retried = || counts.retried(self.signal);
+            let result = retry::deliver(
+                &self.sender,
+                &*self.plugin,
+                push,
+                self.settings.timeout.0,
+                until,
+                retried,
+            )
+            .await;
             if let Err(error) = result {
                 failed += 1;
                 last_error = Some(error);
@@ -679,10 +726,12 @@ impl Worker {
         } else {
             (n * failed).div_ceil(total)
         };
+        // With no await between them, so a shutdown that cuts the task off counts each signal once.
         self.sink.counts.exported(self.signal, n - lost);
         if lost > 0 {
             self.sink.counts.dropped(self.signal, Reason::Failed, lost);
         }
+        sending.store(0, Ordering::Relaxed);
         match last_error {
             Some(error) if !self.failing => {
                 self.failing = true;

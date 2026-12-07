@@ -123,7 +123,8 @@ These exist only when an `[[exporter]]` is configured.
 | Metric | Type | Unit | Attributes | Meaning |
 |---|---|---|---|---|
 | `cachedaddy.exporter.exported` | counter | | `exporter`, `signal` | Signals the exporters sent and their endpoints took. |
-| `cachedaddy.exporter.dropped` | counter | | `exporter`, `signal`, `reason` (`queue_full`, `failed`, `shutdown`) | Signals dropped. |
+| `cachedaddy.exporter.dropped` | counter | | `exporter`, `signal`, `reason` (`queue_full`, `failed`, `shutdown`) | Signals dropped: `failed` once a push's retries are spent, `shutdown` when the deadline cuts a batch off, queued or being sent. |
+| `cachedaddy.exporter.retried` | counter | | `exporter`, `signal` | Pushes sent again after a failure that may pass (no answer, a 429 or a 5xx): each retry counts once. |
 | `cachedaddy.exporter.access_filtered` | counter | | `exporter` | Access lines an exporter's `access` setting left out. |
 
 ## Access line
