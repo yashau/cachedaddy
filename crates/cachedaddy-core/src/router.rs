@@ -113,7 +113,8 @@ impl Service for Router {
             cachedaddy.ttfb_ms = Empty,
             cachedaddy.upstream_status = Empty,
         );
-        let mut record = Record {
+        // Boxed once, here, for the body's tap: the future and the tap hold it without copying it.
+        let record = Box::new(Record {
             method: parts.method.clone(),
             host,
             path: parts.uri.path().to_owned(),
@@ -134,28 +135,41 @@ impl Service for Router {
             stats_type: std::sync::OnceLock::new(),
             principal: None,
             written: false,
+        });
+        let arrival = Arrival {
+            parts,
+            body,
+            authority,
+            scheme: origin.scheme,
+            settings: Arc::clone(&conn.settings),
+            failures,
         };
-        let settings = Arc::clone(&conn.settings);
         let span = record.span.clone();
-        Box::pin(
-            async move {
-                let request = Arrival {
-                    parts,
-                    body,
-                    authority,
-                    scheme: origin.scheme,
-                    settings,
-                    failures,
-                };
-                // Dropped here (the client left before the response head), the record still writes
-                // its line and point.
-                let mut response = serve(&routes, handler.as_ref(), request, &mut record).await;
-                record.head(&mut response);
-                let (parts, body) = response.into_parts();
-                http::Response::from_parts(parts, body.tapped(Box::new(record)))
-            }
-            .instrument(span),
-        )
+        Box::pin(respond(routes, handler, arrival, record).instrument(span))
+    }
+}
+
+/// Serves `arrival` and taps its response's body with `record`, for the line and the point.
+/// The arrival is held here alone, and [`serve`] borrows it: a future holds each of its fields
+/// once, and a hit's future is copied whole into its box.
+#[expect(
+    clippy::manual_async_fn,
+    reason = "an `async fn` copies a `mut` parameter into a local of its own: the future would \
+              hold the arrival twice"
+)]
+fn respond(
+    routes: Arc<RouteTable>,
+    handler: Arc<dyn Handler>,
+    mut arrival: Arrival,
+    mut record: Box<Record>,
+) -> impl Future<Output = Response> {
+    async move {
+        // Dropped here (the client left before the response head), the record still writes its
+        // line and point.
+        let mut response = serve(&routes, handler.as_ref(), &mut arrival, &mut record).await;
+        record.head(&mut response);
+        let (parts, body) = response.into_parts();
+        http::Response::from_parts(parts, body.tapped(record))
     }
 }
 
@@ -212,7 +226,7 @@ fn plain(status: StatusCode, result: &'static str, message: impl Into<String>) -
 async fn serve(
     routes: &RouteTable,
     handler: &dyn Handler,
-    arrival: Arrival,
+    arrival: &mut Arrival,
     record: &mut Record,
 ) -> Response {
     let Arrival {
@@ -223,6 +237,7 @@ async fn serve(
         settings,
         failures,
     } = arrival;
+    let (parts, scheme, settings, failures) = (&*parts, *scheme, &**settings, &**failures);
     let body_timeout = settings.body_timeout;
     if !allowed(&settings.allow, record.client) {
         return plain(
@@ -232,9 +247,9 @@ async fn serve(
         );
     }
     let Some(method) = method(&parts.method) else {
-        return refuse_method(routes, settings.address, &parts, record);
+        return refuse_method(routes, settings.address, parts, record);
     };
-    let Some(authority) = authority else {
+    let Some(authority) = authority.as_ref() else {
         return plain(
             StatusCode::BAD_REQUEST,
             "rejected",
@@ -262,23 +277,24 @@ async fn serve(
             .headers
             .get(header::AUTHORIZATION)
             .map(|value| value.to_str().unwrap_or_default());
-        return crate::docs::serve(crate::docs::Asked {
+        // Boxed: a hit's future holds none of the documents' state.
+        return Box::pin(crate::docs::serve(crate::docs::Asked {
             doc,
             routes,
             listener,
             scheme,
-            authority,
+            authority: authority.clone(),
             client: record.client,
             authorization,
-            limit: (settings.auth_failures, failures.as_ref()),
-        })
+            limit: (settings.auth_failures, failures),
+        }))
         .await;
     }
     // A cache not on this listener is not there: the same 404 as an unknown host or path, so
     // nothing tells a client it exists elsewhere.
     let Some((route, rest)) = routes.route(listener, host, path) else {
         if let Some(location) =
-            redirect::location(routes, &settings, scheme, host, method, &parts.uri)
+            redirect::location(routes, settings, scheme, host, method, &parts.uri)
             && let Some(response) = redirect::redirect(&location)
         {
             return response;
@@ -309,45 +325,54 @@ async fn serve(
             path: rest.to_owned(),
             query: parts.uri.query().map(str::to_owned),
             headers: headers(&parts.headers),
-            base_url: base_url(scheme, &authority, prefix),
+            base_url: base_url(scheme, authority, prefix),
             body: Bytes::new(),
         };
-        let limit = (settings.auth_failures, failures.as_ref());
-        if let Err(denied) = admit(route, &request, record, limit).await {
-            return *denied;
+        // The paths a hit does not take are boxed, so a hit's future holds none of their state:
+        // a cache without auth schemes admits every request (as `authenticate` would), an upload
+        // is streamed, and a request with a body reads it.
+        if !route.auth.is_empty() {
+            let limit = (settings.auth_failures, failures);
+            if let Err(denied) = Box::pin(admit(route, &request, record, limit)).await {
+                return *denied;
+            }
         }
         let record = &*record;
-        // An upload's body is streamed to the handler, any size, never read whole.
-        if route.protocol.streams_body(&request) {
-            return upload(
-                route,
-                handler,
-                request,
-                streamed(body, body_timeout),
-                record,
-            )
-            .await;
-        }
-        request.body =
-            match read_body(body, &parts.headers, route.max_request_body, body_timeout).await {
+        // In a block of its own, so the body is not held while the handler serves.
+        {
+            let body = std::mem::replace(body, RequestBody::Empty);
+            // An upload's body is streamed to the handler, any size, never read whole.
+            if route.protocol.streams_body(&request) {
+                return Box::pin(upload(
+                    route,
+                    handler,
+                    request,
+                    streamed(body, body_timeout),
+                    record,
+                ))
+                .await;
+            }
+            let read = if body.is_end_stream() {
+                declared_within(&parts.headers, route.max_request_body).map(|()| Bytes::new())
+            } else {
+                Box::pin(read_body(
+                    body,
+                    &parts.headers,
+                    route.max_request_body,
+                    body_timeout,
+                ))
+                .await
+            };
+            request.body = match read {
                 Ok(body) => body,
                 Err((status, message)) => return plain(status, "rejected", message),
             };
-        let plan = match route.protocol.classify(&request) {
-            Ok(plan) => plan,
-            // A path no rule allows is the protocol's 404 (R13).
-            Err(error) => return failure(route, &error, "not_allowed", record),
+        }
+        let serving = match start(route, handler, request, record) {
+            Ok(serving) => serving,
+            Err(response) => return *response,
         };
-        record
-            .span
-            .record("cachedaddy.class", class_name(&plan.class));
-        if let Some(group) = &plan.group {
-            let _ = record.group.set(group.clone());
-        }
-        if let Some(kind) = plan.stats_type {
-            let _ = record.stats_type.set(kind);
-        }
-        match handler.serve(Arc::clone(route), request, plan).await {
+        match serving.await {
             Ok(response) => response,
             Err(error) => failure(route, &error, "not_found", record),
         }
@@ -356,6 +381,31 @@ async fn serve(
     let mut response = dress(route, rest, response);
     crate::cache_status::mark(&mut response, routes.cache_status());
     response
+}
+
+/// Classifies `request` and hands it to the handler: the handler's future, or the refusal. Not
+/// async, so the plan is never held in the request's future.
+fn start(
+    route: &Arc<Route>,
+    handler: &dyn Handler,
+    request: Request,
+    record: &Record,
+) -> Result<BoxFuture<'static, cachedaddy_api::Result<Response>>, Box<Response>> {
+    let plan = match route.protocol.classify(&request) {
+        Ok(plan) => plan,
+        // A path no rule allows is the protocol's 404 (R13).
+        Err(error) => return Err(Box::new(failure(route, &error, "not_allowed", record))),
+    };
+    record
+        .span
+        .record("cachedaddy.class", class_name(&plan.class));
+    if let Some(group) = &plan.group {
+        let _ = record.group.set(group.clone());
+    }
+    if let Some(kind) = plan.stats_type {
+        let _ = record.stats_type.set(kind);
+    }
+    Ok(handler.serve(Arc::clone(route), request, plan))
 }
 
 /// An error the core answered for `route`, its body in the protocol's own format when it has
@@ -529,6 +579,26 @@ fn unauthorized(route: &Route, message: String) -> Response {
     response
 }
 
+/// The refusal of a body over `limit` bytes.
+fn too_large(limit: u64) -> (StatusCode, String) {
+    (
+        StatusCode::PAYLOAD_TOO_LARGE,
+        format!("payload too large: this cache reads request bodies of at most {limit} bytes"),
+    )
+}
+
+/// Refuses a request whose `Content-Length` declares more than `limit` bytes.
+fn declared_within(headers: &HeaderMap, limit: u64) -> Result<(), (StatusCode, String)> {
+    let declared = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    if declared.is_some_and(|declared| declared > limit) {
+        return Err(too_large(limit));
+    }
+    Ok(())
+}
+
 /// Reads the whole body, at most `limit` bytes, within `timeout`; or the status and message to
 /// refuse it with.
 async fn read_body(
@@ -537,26 +607,16 @@ async fn read_body(
     limit: u64,
     timeout: Duration,
 ) -> Result<Bytes, (StatusCode, String)> {
-    let too_large = || {
-        (
-            StatusCode::PAYLOAD_TOO_LARGE,
-            format!("payload too large: this cache reads request bodies of at most {limit} bytes"),
-        )
-    };
-    let declared = headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok());
-    if declared.is_some_and(|declared| declared > limit) {
-        return Err(too_large());
-    }
+    declared_within(headers, limit)?;
     if body.is_end_stream() {
         return Ok(Bytes::new());
     }
     let limited = Limited::new(body, usize::try_from(limit).unwrap_or(usize::MAX));
     match tokio::time::timeout(timeout, limited.collect()).await {
         Ok(Ok(collected)) => Ok(collected.to_bytes()),
-        Ok(Err(error)) if error.downcast_ref::<LengthLimitError>().is_some() => Err(too_large()),
+        Ok(Err(error)) if error.downcast_ref::<LengthLimitError>().is_some() => {
+            Err(too_large(limit))
+        }
         Ok(Err(_)) => Err((
             StatusCode::BAD_REQUEST,
             "bad request: the request body could not be read".to_owned(),
@@ -767,7 +827,7 @@ struct Record {
     client: IpAddr,
     scheme: &'static str,
     version: Version,
-    trace_id: String,
+    trace_id: trace::TraceText,
     /// The request's span, ended with the line.
     span: Span,
     started: Instant,
