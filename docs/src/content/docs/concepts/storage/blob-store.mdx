@@ -68,3 +68,7 @@ spool is also what waiting clients read). Then:
   (`statvfs`: its size, and what an unprivileged process can still write), so the spool and the
   metadata store on the same disk count too.
 - **S3-compatible** (`cachedaddy-blob-s3`, `type = "s3"`): see [*S3 blob store*](/concepts/storage/s3).
+
+Both keep an object under the same key, so a filesystem store's `sha256/` directory copied into a
+bucket under the S3 store's prefix is that store's content: see
+[Move a server to PostgreSQL and S3](/guides/backup-and-migration#move-a-server-to-postgresql-and-s3).

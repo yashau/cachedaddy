@@ -149,9 +149,10 @@ Filesystem blobs and redb are single-node stores: two processes must never share
    set `X-Forwarded-For` and `X-Forwarded-Proto`. No session affinity is needed, not even for
    the Actions cache's uploads. See [behind a reverse proxy](/deployment/reverse-proxy).
 
-**Tip:** a new replicated deployment starts empty and fills from upstream as clients ask. Moving
-an existing single node's metadata over is possible with `cachedaddy meta export` and
-`meta import`, but its filesystem blobs are not in the bucket, so starting fresh is simpler.
+**Tip:** a new replicated deployment starts empty and fills from upstream as clients ask. An
+existing single node can bring its metadata, its certificates and its cached files along:
+[Move a server to PostgreSQL and S3](/guides/backup-and-migration#move-a-server-to-postgresql-and-s3)
+says how, and when starting fresh is simpler.
 
 ## Check it works
 
