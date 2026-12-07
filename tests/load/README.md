@@ -97,6 +97,25 @@ p99 of small responses (under 1 MiB, the Actions cache aside) from the access lo
 judged at `LOAD_TARGET_STEP` (60): median slowdown within 1.2x, under 70 % CPU, small p99 under
 50 ms, more jobs per hour at the next step, and no failed job or 5xx at any step.
 
+With replicas (`LOAD_REPLICAS`, the hosts, and `LOAD_REPLICA_COUNT`), the unit on the server is
+replaced by replicas placed round-robin on those hosts, sharing the S3 store, PostgreSQL metadata
+and the coordinator, and streaming to each other over `[internal]`: `LOAD_STORES` names a file
+with those tables (the secrets in the unit's `LOAD_UNIT_ENV_FILE`, never in the file). Each client
+spreads its connections over the replicas with a local L4 balancer (nginx's stream module), and the
+table's server columns are per replica: the busiest one's CPU and RSS, connections summed.
+`LOAD_BACKENDS` samples the PostgreSQL and S3 host as well. Running the same steps with
+`LOAD_REPLICA_COUNT=1` gives the single replica on the same stores to compare with. The Actions
+saves write tens of GB in a few minutes, and what eviction frees stays in the bucket for the
+orphan grace (10 minutes by default): on a small S3 host, add `[eviction] orphan_grace = "1m"` to
+the file and lower `LOAD_MAX_SIZE` and `LOAD_ACTIONS_MAX_SIZE`. `clean` leaves the objects and the
+schema; delete them afterwards.
+
+```sh
+LOAD_REPLICAS="$E2E_RH_HOSTS" LOAD_REPLICA_COUNT=5 LOAD_STORES=stores.toml \
+  LOAD_UNIT_ENV_FILE=/etc/cachedaddy-test/secrets.env LOAD_BACKENDS=$E2E_BACKENDS \
+  LOAD_STEPS="1 15 30 60" ./ci-load.sh setup cold steps collect analyse clean
+```
+
 Upstreams are the internet, so a step's time includes theirs for whatever expired (npm's metadata,
 image tags): compare runs from the same network. The files fetched are immutable releases and
 long-lived tags (`LOAD_IMAGES`, `LOAD_HTTP_FILES`, `LOAD_APT_PACKAGES` change them).

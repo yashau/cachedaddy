@@ -33,6 +33,22 @@
 # More client hosts: LOAD_CLIENTS="admin@client1.lab.example admin@client2.lab.example" (default
 # E2E_CLIENT alone). The targets are set for a 4-CPU server: LOAD_CPUS pins the unit to those CPUs
 # of a bigger host. The clients must not be the bottleneck: the table shows their CPU.
+#
+# Replicas: LOAD_REPLICAS="admin@a.lab.example admin@b.lab.example ..." runs LOAD_REPLICA_COUNT
+# replicas (default one a host) placed round-robin on those hosts in place of the one unit on
+# E2E_SERVER: replica n is the unit <E2E_UNIT>-r<n> on ports LOAD_PORT, LOAD_TLS_PORT and the
+# internal LOAD_INTERNAL_PORT (default 18212) each plus 100(n - 1), admin on LOAD_ADMIN's port plus
+# n - 1, pinned to the CPUs of LOAD_REPLICA_CPUS (default "0-3 4-7"), the first list for a host's
+# first replica, the next for its second; LOAD_REPLICA_ADDRS are the addresses the hosts are
+# reached at (default the SSH targets' host parts). LOAD_STORES names a file on this machine with
+# the tables they share, which replace the configuration's [blob] and [metadata]: [blob] (S3),
+# [metadata] and [coordination] (PostgreSQL), and [internal] (its secret_file and TLS files on
+# every host; its address and advertise are set per replica from the environment). The test CA,
+# certificate and Actions signing key are made on the first replica and copied to the others.
+# Each client runs a balancer of its own (nginx's stream module, Ubuntu's libnginx-mod-stream):
+# its names point at 127.0.0.1, which spreads connections over the replicas round-robin. The
+# table's server columns are then per replica (CPU and RSS the busiest's, connections summed).
+# LOAD_BACKENDS (an SSH target, e.g. E2E_BACKENDS) is sampled too, as the host `backends`.
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
 # shellcheck disable=SC2016
 E2E_UNIT=${E2E_UNIT:-cachedaddy-load}
@@ -69,6 +85,25 @@ https() { echo "https://$1.$DOMAIN:$TLS_PORT"; }
 HTTP_FILES=${LOAD_HTTP_FILES:-$(https nodejs)/dist/v24.11.0/node-v24.11.0-linux-x64.tar.gz $(https github)/astral-sh/uv/releases/download/0.9.30/uv-x86_64-unknown-linux-gnu.tar.gz $(https github)/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-gnu-v0.23.0.tgz $(https hashicorp)/terraform/1.14.9/terraform_1.14.9_linux_amd64.zip}
 NAMES="oci apt npm pypi pytorch actions github nodejs hashicorp"
 holds() { if "$@"; then echo 0; else echo 1; fi; }
+
+# The instances: the one unit on E2E_SERVER, or the replicas. Per instance: SSH target, address,
+# unit, CPUs, ports, admin address, internal port (- for none) and its samples' name.
+I_TARGET=() I_ADDR=() I_UNIT=() I_CPUS=() I_PORT=() I_TLS=() I_ADMIN=() I_IPORT=() I_NAME=()
+if [ -z "${LOAD_REPLICAS:-}" ]; then
+  I_TARGET=("$E2E_SERVER") I_ADDR=("$E2E_SERVER_ADDR") I_UNIT=("$E2E_UNIT") I_CPUS=("$CPUS") I_PORT=("$PORT")
+  I_TLS=("$TLS_PORT") I_ADMIN=("$LOAD_ADMIN") I_IPORT=(-) I_NAME=(server)
+else
+  read -r -a rhosts <<<"$LOAD_REPLICAS"
+  read -r -a raddrs <<<"${LOAD_REPLICA_ADDRS:-$(for h in "${rhosts[@]}"; do printf '%s ' "${h#*@}"; done)}"
+  read -r -a rcpus <<<"${LOAD_REPLICA_CPUS:-0-3 4-7}"
+  for ((k = 0; k < ${LOAD_REPLICA_COUNT:-${#rhosts[@]}}; k++)); do
+    I_TARGET+=("${rhosts[$((k % ${#rhosts[@]}))]}") I_ADDR+=("${raddrs[$((k % ${#rhosts[@]}))]}")
+    I_UNIT+=("$E2E_UNIT-r$((k + 1))") I_CPUS+=("${rcpus[$((k / ${#rhosts[@]} % ${#rcpus[@]}))]}")
+    I_PORT+=($((PORT + 100 * k))) I_TLS+=($((TLS_PORT + 100 * k))) I_ADMIN+=("${LOAD_ADMIN%:*}:$((${LOAD_ADMIN##*:} + k))")
+    I_IPORT+=($((${LOAD_INTERNAL_PORT:-18212} + 100 * k))) I_NAME+=("server-r$((k + 1))")
+  done
+fi
+on_inst() { local k=$1; shift; remote "${I_TARGET[$k]}" "$@"; }
 each_client() { # <script> [args]: the script on standard input on every client, in parallel
   local script i=0 pids=() c
   script=$(cat)
@@ -85,24 +120,51 @@ each_client() { # <script> [args]: the script on standard input on every client,
 setup() {
   install -d -m 0700 "$STATE"
   local_task load:ci-load-mint "$STATE" "$ISSUER" "$OWNER" 12 "${LOAD_TOKEN_HOURS:-12}"
-  sed -e "s|@DOMAIN@|$DOMAIN|g" -e "s|@PORT@|$PORT|g" -e "s|@TLS_PORT@|$TLS_PORT|g" \
-    -e "s|@ADMIN@|$LOAD_ADMIN|g" -e "s|@DATA@|/var/lib/$E2E_UNIT|g" -e "s|@CONF@|/etc/$E2E_UNIT|g" \
-    -e "s|@MEMORY@|$MEMORY|g" -e "s|@MAX_SIZE@|$MAX_SIZE|g" -e "s|@ACTIONS_MAX_SIZE@|$ACTIONS_MAX_SIZE|g" \
-    -e "s|@ISSUER@|$ISSUER|g" -e "s|@OWNER@|$OWNER|g" "$LOAD_DIR/ci-load/config.toml" >"$LOAD_RUN/config.toml"
-  if [ -n "${LOAD_BLOB:-}" ]; then
-    # Another blob store: the file's [blob] table in place of the filesystem one.
-    awk -v blob="$LOAD_BLOB" '
-      /^\[blob\]$/ { while ((getline line < blob) > 0) print line; skip = 1; next }
-      skip && /^\[/ { skip = 0; print ""; }
-      !skip' "$LOAD_RUN/config.toml" >"$LOAD_RUN/config.toml.new"
-    mv "$LOAD_RUN/config.toml.new" "$LOAD_RUN/config.toml"
+  local k conf
+  for k in "${!I_UNIT[@]}"; do
+    conf=$LOAD_RUN/config.toml; [ "${#I_UNIT[@]}" = 1 ] || conf=$LOAD_RUN/config-r$((k + 1)).toml
+    sed -e "s|@DOMAIN@|$DOMAIN|g" -e "s|@PORT@|${I_PORT[$k]}|g" -e "s|@TLS_PORT@|${I_TLS[$k]}|g" \
+      -e "s|@ADMIN@|${I_ADMIN[$k]}|g" -e "s|@DATA@|/var/lib/${I_UNIT[$k]}|g" -e "s|@CONF@|/etc/${I_UNIT[$k]}|g" \
+      -e "s|@MEMORY@|$MEMORY|g" -e "s|@MAX_SIZE@|$MAX_SIZE|g" -e "s|@ACTIONS_MAX_SIZE@|$ACTIONS_MAX_SIZE|g" \
+      -e "s|@ISSUER@|$ISSUER|g" -e "s|@OWNER@|$OWNER|g" "$LOAD_DIR/ci-load/config.toml" >"$conf"
+    if [ -n "${LOAD_BLOB:-}" ] || [ -n "${LOAD_STORES:-}" ]; then
+      # Other stores: the file's tables in place of the filesystem blobs (LOAD_BLOB), or of the
+      # blobs and the metadata (LOAD_STORES, which may add [coordination] and [internal]).
+      awk -v file="${LOAD_STORES:-${LOAD_BLOB:-}}" -v both="${LOAD_STORES:+1}" '
+        /^\[blob\]$/ || (both && /^\[metadata\]$/) {
+          if (!done) { while ((getline line < file) > 0) print line; done = 1 }
+          skip = 1; next }
+        skip && /^\[/ { skip = 0; print ""; }
+        !skip' "$conf" >"$conf.new"
+      mv "$conf.new" "$conf"
+    fi
+    setup_instance "$k" "$conf"
+  done
+  setup_clients
+}
+
+# Writes instance k's configuration and starts it. The first makes the test CA, certificate and
+# Actions signing key in its configuration directory; the others get copies.
+setup_instance() { # <k> <config file>
+  local k=$1 f
+  ssh -o BatchMode=yes "${I_TARGET[$k]}" "mkdir -p ci-load-setup ci-load-samples"
+  scp -q -o BatchMode=yes "$2" "${I_TARGET[$k]}:ci-load-setup/config.toml"
+  scp -q -o BatchMode=yes "$STATE/jwks.json" "${I_TARGET[$k]}:ci-load-setup/"
+  scp -q -o BatchMode=yes "$LOAD_DIR/ci-load/sample.sh" "${I_TARGET[$k]}:ci-load-samples/"
+  if [ "$k" -gt 0 ]; then
+    on_inst "$k" "${I_UNIT[$k]}" <<<'sudo install -d -o "$(id -un)" -m 0750 "/etc/$1"'
+    for f in ca.pem cert.pem key.pem actions-signing-key; do
+      ssh -o BatchMode=yes "${I_TARGET[0]}" "cat /etc/${I_UNIT[0]}/$f" |
+        ssh -o BatchMode=yes "${I_TARGET[$k]}" "umask 077; cat > /etc/${I_UNIT[$k]}/$f"
+    done
   fi
-  ssh -o BatchMode=yes "$E2E_SERVER" "mkdir -p ci-load-setup ci-load-samples"
-  scp -q -o BatchMode=yes "$LOAD_RUN/config.toml" "$STATE/jwks.json" "$E2E_SERVER:ci-load-setup/"
-  scp -q -o BatchMode=yes "$LOAD_DIR/ci-load/sample.sh" "$E2E_SERVER:ci-load-samples/"
-  on_server "$E2E_UNIT" "$BINARY" "$DOMAIN" "$CPUS" "$LOAD_ADMIN" "${LOAD_UNIT_ENV_FILE:--}" <<'EOF'
+  on_inst "$k" "${I_UNIT[$k]}" "$BINARY" "$DOMAIN" "${I_CPUS[$k]}" "${I_ADMIN[$k]}" "${LOAD_UNIT_ENV_FILE:--}" \
+    "${I_IPORT[$k]}" "${I_ADDR[$k]}" <<'EOF'
 set -eu
-unit=$1 binary=$HOME/$2 domain=$3 cpus=$4 admin=$5 env=$6 conf=/etc/$1 data=/var/lib/$1
+unit=$1 binary=$HOME/$2 domain=$3 cpus=$4 admin=$5 env=$6 conf=/etc/$1 data=/var/lib/$1 iport=$7 addr=$8
+# The internal listener's address and advertised address, per replica.
+internal=()
+[ "$iport" = - ] || internal=(CACHEDADDY_INTERNAL__ADDRESS="0.0.0.0:$iport" CACHEDADDY_INTERNAL__ADVERTISE="$addr:$iport")
 sudo systemctl stop "$unit" 2>/dev/null || true
 sudo systemctl reset-failed "$unit" 2>/dev/null || true
 if sudo test -d "$data"; then sudo rm -r --one-file-system -- "$data"; fi
@@ -124,24 +186,55 @@ fi
 install -m 0644 ~/ci-load-setup/jwks.json jwks.json
 install -m 0640 ~/ci-load-setup/config.toml config.toml
 rm -f ~/ci-load-setup/jwks.json ~/ci-load-setup/config.toml; rmdir ~/ci-load-setup
-"$binary" check-config --config config.toml >/dev/null
 envfile=(); [ "$env" = - ] || envfile=(-p EnvironmentFile="$env")
+if [ "$env" = - ]; then env "${internal[@]}" "$binary" check-config --config config.toml >/dev/null
+else (set -a; . "$env"; set +a; env "${internal[@]}" "$binary" check-config --config config.toml >/dev/null); fi
+setenv=(); for e in "${internal[@]}"; do setenv+=(-E "$e"); done
 sudo systemd-run --quiet --unit="$unit" -p User="$(id -un)" -p AllowedCPUs="$cpus" -p LimitNOFILE=1048576 \
-  "${envfile[@]}" "$binary" serve --config "$conf/config.toml"
+  "${envfile[@]}" "${setenv[@]}" "$binary" serve --config "$conf/config.toml"
 for _ in $(seq 1 100); do curl -fsS "http://$admin/readyz" >/dev/null 2>&1 && break; sleep 0.1; done
 curl -fsS "http://$admin/readyz" >/dev/null
-echo "server: $unit ready, CPUs $cpus"
+echo "server: $unit ready on $(hostname), CPUs $cpus"
 EOF
-  local ca env c
-  ca=$(on_server "$E2E_UNIT" <<<'cat "/etc/$1/ca.pem"')
+}
+
+# The clients: the CA trusted, the names in /etc/hosts (the server, or the balancer on the
+# client), the harness, the apt lists.
+setup_clients() {
+  local ca env c addr=$E2E_SERVER_ADDR k backends=""
+  ca=$(on_inst 0 "${I_UNIT[0]}" <<<'cat "/etc/$1/ca.pem"')
   env=$(cache_env)
+  if [ -n "${LOAD_REPLICAS:-}" ]; then
+    addr=127.0.0.1
+    for k in "${!I_UNIT[@]}"; do backends+="${I_ADDR[$k]}:${I_PORT[$k]}/${I_ADDR[$k]}:${I_TLS[$k]} "; done
+    each_client "$CLIENT_DIR" "$PORT" "$TLS_PORT" "$backends" <<'EOF'
+set -eu
+dir=$HOME/$2 port=$3 tls=$4
+mkdir -p "$dir/lb"
+{
+  echo "load_module /usr/lib/nginx/modules/ngx_stream_module.so;"
+  echo "worker_processes auto; worker_rlimit_nofile 65536; pid $dir/lb/nginx.pid; error_log $dir/lb/error.log;"
+  echo "events { worker_connections 16384; }"
+  echo "stream {"
+  echo "  upstream plain {"; for b in $5; do echo "    server ${b%/*};"; done; echo "  }"
+  echo "  upstream tls {"; for b in $5; do echo "    server ${b#*/};"; done; echo "  }"
+  echo "  server { listen 127.0.0.1:$port; proxy_pass plain; }"
+  echo "  server { listen 127.0.0.1:$tls; proxy_pass tls; }"
+  echo "}"
+} > "$dir/lb/nginx.conf"
+sudo systemctl stop ci-load-lb 2>/dev/null || true; sudo systemctl reset-failed ci-load-lb 2>/dev/null || true
+sudo systemd-run --quiet --unit=ci-load-lb -p User="$(id -un)" -p LimitNOFILE=65536 nginx -c "$dir/lb/nginx.conf" -g "daemon off;"
+sleep 1; systemctl is-active --quiet ci-load-lb
+echo "balancer on 127.0.0.1:$port and :$tls over $(wc -w <<<"$5") replicas"
+EOF
+  fi
   for c in $CLIENTS; do
     ssh -o BatchMode=yes "$c" "mkdir -p $CLIENT_DIR/apt"
     scp -q -o BatchMode=yes "$LOAD_DIR"/ci-load/{actions.py,ocipull.py,sample.sh,package.json,package-lock.json,pnpm-package.json} \
       "$c:$CLIENT_DIR/"
     (umask 077; scp -q -o BatchMode=yes "$STATE/tokens.json" "$c:$CLIENT_DIR/")
   done
-  each_client "$CLIENT_DIR" "$E2E_SERVER_ADDR" "$DOMAIN" "$NAMES" "$ca" "$env" "$PORT" <<'EOF'
+  each_client "$CLIENT_DIR" "$addr" "$DOMAIN" "$NAMES" "$ca" "$env" "$PORT" <<'EOF'
 set -eu
 dir=$HOME/$2 addr=$3 domain=$4 names=$5 port=$8
 chmod 0600 "$dir/tokens.json"
@@ -188,10 +281,19 @@ run_step() {
   sync_repo $CLIENTS # the driver is the repository's Python (lib.sh)
   n=$(wc -w <<<"$CLIENTS")
   a=$(on_server <<<'date +%s.%N')
-  on_server "$E2E_UNIT" "$label" "$PORT" "$TLS_PORT" <<'EOF'
-nohup bash ~/ci-load-samples/sample.sh ~/ci-load-samples/server-"$2".txt "$1" "$3" "$4" >/dev/null 2>&1 &
-echo $! > ~/ci-load-samples/sampler.pid
+  for k in "${!I_UNIT[@]}"; do
+    on_inst "$k" "${I_UNIT[$k]}" "$label" "${I_PORT[$k]}" "${I_TLS[$k]}" "${I_NAME[$k]}" <<'EOF'
+nohup bash ~/ci-load-samples/sample.sh ~/ci-load-samples/"$5"-"$2".txt "$1" "$3" "$4" >/dev/null 2>&1 &
+echo $! > ~/ci-load-samples/sampler-"$5".pid
 EOF
+  done
+  if [ -n "${LOAD_BACKENDS:-}" ]; then
+    scp -q -o BatchMode=yes "$LOAD_DIR/ci-load/sample.sh" "$LOAD_BACKENDS:ci-load-sample.sh"
+    remote "$LOAD_BACKENDS" "$label" <<'EOF'
+nohup bash ~/ci-load-sample.sh ~/ci-load-backends-"$1".txt >/dev/null 2>&1 &
+echo $! > ~/ci-load-backends.pid
+EOF
+  fi
   for c in $CLIENTS; do
     local w=$((workers / n + (k < workers % n ? 1 : 0)))
     remote "$c" "$CLIENT_DIR" "$w" "$secs" "$label" "$k" "$@" <<'EOF' &
@@ -205,7 +307,10 @@ EOF
     k=$((k + 1))
   done
   for c in "${pids[@]}"; do wait "$c" || true; done
-  on_server <<<'kill "$(cat ~/ci-load-samples/sampler.pid)"; rm -f ~/ci-load-samples/sampler.pid'
+  for k in "${!I_UNIT[@]}"; do
+    on_inst "$k" "${I_NAME[$k]}" <<<'kill "$(cat ~/ci-load-samples/sampler-"$1".pid)"; rm -f ~/ci-load-samples/sampler-"$1".pid'
+  done
+  [ -z "${LOAD_BACKENDS:-}" ] || remote "$LOAD_BACKENDS" <<<'kill "$(cat ~/ci-load-backends.pid)"; rm -f ~/ci-load-backends.pid'
   b=$(on_server <<<'date +%s.%N')
   echo "$label $a $b $workers" >>"$LOAD_RUN/steps.txt"
   log "step $label: $workers jobs at once for $(awk -v a="$a" -v b="$b" 'BEGIN { printf "%.0f", b - a }') s"
@@ -236,34 +341,50 @@ collect() {
     done
     i=$((i + 1))
   done
-  on_server <<<'cat ~/ci-load-samples/server-*.txt' >"$LOAD_RUN/samples-server.txt"
+  for k in "${!I_UNIT[@]}"; do
+    on_inst "$k" "${I_NAME[$k]}" <<<'cat ~/ci-load-samples/"$1"-*.txt' >"$LOAD_RUN/samples-${I_NAME[$k]}.txt"
+  done
+  [ -z "${LOAD_BACKENDS:-}" ] || remote "$LOAD_BACKENDS" <<<'cat ~/ci-load-backends-*.txt' >"$LOAD_RUN/samples-backends.txt"
   local first last
   first=$(awk 'NR == 1 { printf "%d", $2 }' "$LOAD_RUN/steps.txt")
   last=$(awk 'END { printf "%d", $3 + 1 }' "$LOAD_RUN/steps.txt")
-  on_server "$E2E_UNIT" "$first" "$last" <<'EOF' >"$LOAD_RUN/access.tsv"
+  : >"$LOAD_RUN/access.tsv"; : >"$LOAD_RUN/server-warnings.txt"
+  for k in "${!I_UNIT[@]}"; do
+    collect_instance "$k" "$first" "$last"
+  done
+  log "collected: $(cat "$LOAD_RUN"/jobs/*.csv 2>/dev/null | wc -l) jobs, $(wc -l <"$LOAD_RUN/access.tsv") requests, $(wc -l <"$LOAD_RUN/server-warnings.txt") warnings (server-warnings.txt)"
+}
+
+# Instance k's access lines and warnings between two times, appended to the run's.
+collect_instance() { # <k> <first> <last>
+  on_inst "$1" "${I_UNIT[$1]}" "$2" "$3" <<'EOF' >>"$LOAD_RUN/access.tsv"
 journalctl -u "$1" --since "@$2" --until "@$3" -o cat --no-pager | grep '^{' |
   jq -r 'select(.target? == "cachedaddy::access") | [(.timestamp | sub("\\.[0-9]+Z$"; "Z") | fromdate) + ((.timestamp | capture("\\.(?<f>[0-9]+)Z$").f // "0") | ("0." + .) | tonumber),
     .fields.status, .fields.bytes, .fields.result, .fields.cache, .fields.duration_ms] | @tsv' 2>/dev/null || true
 EOF
-  on_server "$E2E_UNIT" "$first" "$last" <<'EOF' >"$LOAD_RUN/server-warnings.txt"
+  on_inst "$1" "${I_UNIT[$1]}" "$2" "$3" <<'EOF' >>"$LOAD_RUN/server-warnings.txt"
 journalctl -u "$1" --since "@$2" --until "@$3" -o cat --no-pager | grep '^{' |
-  jq -c 'select(.level == "WARN" or .level == "ERROR") | {timestamp, level, target, message: .fields.message}' 2>/dev/null | head -200 || true
+  jq -c --arg u "$1" 'select(.level == "WARN" or .level == "ERROR") | {unit: $u, timestamp, level, target, message: .fields.message}' 2>/dev/null | head -200 || true
 EOF
-  log "collected: $(cat "$LOAD_RUN"/jobs/*.csv 2>/dev/null | wc -l) jobs, $(wc -l <"$LOAD_RUN/access.tsv") requests, $(wc -l <"$LOAD_RUN/server-warnings.txt") warnings (server-warnings.txt)"
 }
 
 analyse() {
   local cpus
-  cpus=$(on_server "$CPUS" <<<'n=0; IFS=,; for r in $1; do a=${r%-*}; b=${r#*-}; n=$((n + b - a + 1)); done; echo $n')
+  cpus=$(on_inst 0 "${I_CPUS[0]}" <<<'n=0; IFS=,; for r in $1; do a=${r%-*}; b=${r#*-}; n=$((n + b - a + 1)); done; echo $n')
   local_task load:ci-load-analyse "$LOAD_RUN" "$TARGET" "$cpus" "$FACTOR" "$CPU_PCT" "$P99_MS" "$SMALL_BYTES" |
     tee -a "$LOAD_RUN/results.txt"
 }
 
 clean() {
-  uninstall_unit "$E2E_UNIT"
-  on_server <<<'for f in ~/ci-load-samples/*.txt; do [ -e "$f" ] && rm -f -- "$f"; done; rmdir ~/ci-load-samples 2>/dev/null || true'
+  local k
+  for k in "${!I_UNIT[@]}"; do
+    E2E_SERVER=${I_TARGET[$k]} uninstall_unit "${I_UNIT[$k]}"
+    on_inst "$k" <<<'for f in ~/ci-load-samples/*.txt; do [ -e "$f" ] && rm -f -- "$f"; done; rmdir ~/ci-load-samples 2>/dev/null || true'
+  done
+  [ -z "${LOAD_BACKENDS:-}" ] || remote "$LOAD_BACKENDS" <<<'for f in ~/ci-load-backends-*.txt ~/ci-load-sample.sh; do [ -e "$f" ] && rm -f -- "$f"; done; true'
   each_client "$CLIENT_DIR" <<'EOF'
 dir=$HOME/$2
+sudo systemctl stop ci-load-lb 2>/dev/null || true; sudo systemctl reset-failed ci-load-lb 2>/dev/null || true
 sudo rm -f /usr/local/share/ca-certificates/cachedaddy-load.crt
 sudo update-ca-certificates --fresh >/dev/null 2>&1
 sudo sed -i "/# cachedaddy-load$/d" /etc/hosts

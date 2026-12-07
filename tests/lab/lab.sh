@@ -30,6 +30,10 @@
 #              release binary there, and the image (the binary in the Dockerfile's runtime stage,
 #              built with podman on the client) as an OCI archive
 #
+# More server hosts, for replicas on several machines (tests/e2e/replicas-hosts.sh): LAB_REPLICAS,
+# a space-separated list of SSH targets, gets what the server gets (base, server, the backends'
+# access, connect, the binaries); the server is not in it.
+#
 # Hosts come from the environment or an inventory file (LAB_INVENTORY, default ./lab.env beside
 # this script; lab.env.example has every variable). Usage: lab.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the hosts.
@@ -47,6 +51,7 @@ INVENTORY=${LAB_INVENTORY:-$LAB_DIR/lab.env}
 : "${LAB_CLIENT:?set LAB_CLIENT (SSH target of the client)}"
 LAB_BACKENDS=${LAB_BACKENDS:-}
 LAB_BUILD=${LAB_BUILD:-$LAB_SERVER}
+LAB_REPLICAS=${LAB_REPLICAS:-}
 # The addresses the hosts reach each other at (default: the SSH target's host part).
 LAB_SERVER_ADDR=${LAB_SERVER_ADDR:-${LAB_SERVER#*@}}
 LAB_BACKENDS_ADDR=${LAB_BACKENDS_ADDR:-${LAB_BACKENDS#*@}}
@@ -65,7 +70,11 @@ UPLOAD=cachedaddy-lab-upload # under each SSH user's home
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30)
 
 say() { printf '== %s\n' "$*"; }
-hosts() { printf '%s\n' "$LAB_SERVER" "$LAB_CLIENT" ${LAB_BACKENDS:+"$LAB_BACKENDS"} "$LAB_BUILD" | awk '!seen[$0]++'; }
+# shellcheck disable=SC2086 # LAB_REPLICAS is a list of SSH targets
+hosts() { printf '%s\n' "$LAB_SERVER" $LAB_REPLICAS "$LAB_CLIENT" ${LAB_BACKENDS:+"$LAB_BACKENDS"} "$LAB_BUILD" | awk '!seen[$0]++'; }
+# The server and every replica host.
+# shellcheck disable=SC2086
+servers() { printf '%s\n' "$LAB_SERVER" $LAB_REPLICAS | awk '!seen[$0]++'; }
 
 # Copies files to the target's upload directory.
 upload() { # <target> <file>...
@@ -109,7 +118,10 @@ base() {
   for t in $(hosts); do role "$t" root base.sh; done
 }
 
-server() { role "$LAB_SERVER" root server.sh; }
+server() {
+  local t
+  for t in $(servers); do role "$t" root server.sh; done
+}
 build() { role "$LAB_BUILD" root build.sh "$("${SSH[@]}" "$LAB_BUILD" id -un)"; }
 
 client() {
@@ -154,7 +166,7 @@ backends() {
   [ -n "$LAB_BACKENDS" ] || { echo "no LAB_BACKENDS: skipped"; return 0; }
   [ -f "$LAB_STATE/secrets.env" ] || secrets
   local a cidrs=() t
-  for t in "$LAB_SERVER" "$LAB_CLIENT"; do
+  for t in $(servers) "$LAB_CLIENT"; do
     a=$(src_addr "$t" "$LAB_BACKENDS_ADDR")
     if [[ $a == *:* ]]; then cidrs+=("$a/128"); else cidrs+=("$a/32"); fi
   done
@@ -169,19 +181,24 @@ connect() {
   [ -n "$LAB_BACKENDS" ] || { echo "no LAB_BACKENDS: skipped"; return 0; }
   # shellcheck source=/dev/null
   . "$LAB_STATE/secrets.env"
-  upload "$LAB_SERVER" "$LAB_STATE/ca.pem"
+  local t
+  for t in $(servers); do connect_one "$t"; done
+}
+
+connect_one() { # <target>
+  upload "$1" "$LAB_STATE/ca.pem"
   {
     printf 'PGHOST=%s\nPGPORT=5432\nPGUSER=cachedaddy\nPGDATABASE=cachedaddy\nPGPASSWORD=%s\n' "$LAB_BACKENDS_ADDR" "$LAB_PG_PASSWORD"
     printf 'S3_ENDPOINT=http://%s:9000\nS3_REGION=us-east-1\nS3_BUCKET=%s\n' "$(addr_for_url "$LAB_BACKENDS_ADDR")" "$LAB_S3_BUCKET"
     printf 'AWS_ACCESS_KEY_ID=%s\nAWS_SECRET_ACCESS_KEY=%s\n' "$LAB_S3_ACCESS_KEY" "$LAB_S3_SECRET_KEY"
-  } | "${SSH[@]}" "$LAB_SERVER" 'set -e; u=$(id -un)
+  } | "${SSH[@]}" "$1" 'set -e; u=$(id -un)
 sudo install -d -m 0750 -o "$u" -g "$u" /etc/cachedaddy-test
 (umask 077; cat > /etc/cachedaddy-test/secrets.env); chmod 0600 /etc/cachedaddy-test/secrets.env
 install -m 0644 ~/'"$UPLOAD"'/ca.pem /etc/cachedaddy-test/pg-ca.pem; rm -f ~/'"$UPLOAD"'/ca.pem'
-  "${SSH[@]}" "$LAB_SERVER" "bash -s -- $(printf %q "$LAB_BACKENDS_NAME")" <<'EOF'
+  "${SSH[@]}" "$1" "bash -s -- $(printf %q "$LAB_BACKENDS_NAME")" <<'EOF'
 set -euo pipefail
 set -a; . /etc/cachedaddy-test/secrets.env; set +a
-echo "psql (verify-full as $1): $(PGHOSTADDR=$PGHOST PGHOST=$1 PGSSLMODE=verify-full PGSSLROOTCERT=/etc/cachedaddy-test/pg-ca.pem \
+echo "$(hostname): psql (verify-full as $1): $(PGHOSTADDR=$PGHOST PGHOST=$1 PGSSLMODE=verify-full PGSSLROOTCERT=/etc/cachedaddy-test/pg-ca.pem \
   psql -X -At -v ON_ERROR_STOP=1 -c "select current_user || ' ' || current_database() || ' ' || version()" | cut -c1-80)"
 s3() { curl -fsS --aws-sigv4 "aws:amz:$S3_REGION:s3" --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" "$@"; }
 # An empty body with its length: S3 refuses a chunked one (411).
@@ -230,15 +247,16 @@ RUSTFLAGS="-C force-frame-pointers=yes" cargo build --locked --profile profiling
   grep -vE '^ +(Compiling|Downloaded|Downloading)' || exit 1
 echo "cachedaddy: $(target/release/cachedaddy version) built in $((SECONDS - t0)) s (release and profiling)"
 EOF
-  if [ "$LAB_BUILD" != "$LAB_SERVER" ]; then
-    local p
+  local p t
+  for t in $(servers); do
+    [ "$t" != "$LAB_BUILD" ] || continue
     for p in release profiling; do
       "${SSH[@]}" "$LAB_BUILD" "cat ~/cachedaddy/target/$p/cachedaddy" |
-        "${SSH[@]}" "$LAB_SERVER" "mkdir -p ~/cachedaddy/target/$p && cat > ~/cachedaddy/target/$p/cachedaddy.new && chmod 0755 ~/cachedaddy/target/$p/cachedaddy.new && mv ~/cachedaddy/target/$p/cachedaddy.new ~/cachedaddy/target/$p/cachedaddy"
+        "${SSH[@]}" "$t" "mkdir -p ~/cachedaddy/target/$p && cat > ~/cachedaddy/target/$p/cachedaddy.new && chmod 0755 ~/cachedaddy/target/$p/cachedaddy.new && mv ~/cachedaddy/target/$p/cachedaddy.new ~/cachedaddy/target/$p/cachedaddy"
     done
-    "${SSH[@]}" "$LAB_BUILD" "cat ~/cachedaddy/COMMIT" | "${SSH[@]}" "$LAB_SERVER" "cat > ~/cachedaddy/COMMIT"
-    echo "copied to the server's ~/cachedaddy/target/{release,profiling}"
-  fi
+    "${SSH[@]}" "$LAB_BUILD" "cat ~/cachedaddy/COMMIT" | "${SSH[@]}" "$t" "cat > ~/cachedaddy/COMMIT"
+    echo "copied to $t's ~/cachedaddy/target/{release,profiling}"
+  done
 }
 
 tools() {
@@ -326,6 +344,8 @@ rmdir ~/$ctx/var/lib/cachedaddy ~/$ctx/var/lib ~/$ctx/var ~/$ctx"
 
 env_() {
   printf 'export E2E_SERVER=%q E2E_CLIENT=%q E2E_SERVER_ADDR=%q\n' "$LAB_SERVER" "$LAB_CLIENT" "$LAB_SERVER_ADDR"
+  # replicas-hosts.sh: the server and every replica host.
+  [ -z "$LAB_REPLICAS" ] || printf 'export E2E_RH_HOSTS=%q\n' "$(servers | tr '\n' ' ' | sed 's/ $//')"
   if [ -n "$LAB_BACKENDS" ]; then
     printf 'export E2E_PG_TLS_NAME=%q E2E_REP_TLS_NAME=%q E2E_PG_CA=/etc/cachedaddy-test/pg-ca.pem\n' "$LAB_BACKENDS_NAME" "$LAB_BACKENDS_NAME"
     # ipv6.sh: the backends host, its PostgreSQL (roles/backends.sh) and the interface the hosts
