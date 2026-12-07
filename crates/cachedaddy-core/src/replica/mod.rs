@@ -367,6 +367,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(miri, ignore = "sockets and aws-lc's HMAC")]
     async fn a_silent_holder_falls_back_within_the_connect_bound_whatever_was_pooled() {
         use http_body_util::BodyExt as _;
         let internal = crate::settings::Internal {
