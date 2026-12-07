@@ -23,13 +23,15 @@
 #            p99 under LOAD_P99_MS (50) ms, throughput still rising at the next step, no job
 #            failed, no 5xx
 #   clean    stops and removes the unit, the clients' files, CA and /etc/hosts line, LOAD_STATE
+#   purge    with LOAD_STORES or LOAD_BLOB: deletes the [blob] prefix's objects and uploads and drops
+#            the [metadata] schema (from the first instance's host, with LOAD_UNIT_ENV_FILE's keys)
 # Usage: ci-load.sh setup cold steps collect analyse clean   (a short run: LOAD_STEPS="1 4 8"
 #        LOAD_STEP_SECONDS=60 LOAD_TARGET_STEP=4)
 #
 # Another blob store: LOAD_BLOB names a file on this machine holding a [blob] table (e.g. an S3
 # store under a prefix of its own), used in place of the filesystem one, and LOAD_UNIT_ENV_FILE
 # a file on the server given to the unit as its EnvironmentFile (the store's keys: never in the
-# table). `clean` leaves the objects: delete the prefix afterwards (s3.sh's `clean` does).
+# table). `clean` leaves the objects: `purge` deletes them.
 # More client hosts: LOAD_CLIENTS="admin@client1.lab.example admin@client2.lab.example" (default
 # E2E_CLIENT alone). The targets are set for a 4-CPU server: LOAD_CPUS pins the unit to those CPUs
 # of a bigger host. The clients must not be the bottleneck: the table shows their CPU.
@@ -275,7 +277,7 @@ ENV
 
 # Runs the driver on every client: <label> <workers in all> <seconds> [jobs...]
 run_step() {
-  local label=$1 workers=$2 secs=$3 n k=0 c pids=() a b
+  local label=$1 workers=$2 secs=$3 n k i=0 c pids=() a b
   shift 3
   # shellcheck disable=SC2086 # a list of SSH targets
   sync_repo $CLIENTS # the driver is the repository's Python (lib.sh)
@@ -295,8 +297,8 @@ echo $! > ~/ci-load-backends.pid
 EOF
   fi
   for c in $CLIENTS; do
-    local w=$((workers / n + (k < workers % n ? 1 : 0)))
-    remote "$c" "$CLIENT_DIR" "$w" "$secs" "$label" "$k" "$@" <<'EOF' &
+    local w=$((workers / n + (i < workers % n ? 1 : 0)))
+    remote "$c" "$CLIENT_DIR" "$w" "$secs" "$label" "$i" "$@" <<'EOF' &
 dir=$HOME/$1 w=$2 secs=$3 label=$4 k=$5; shift 5
 nohup bash "$dir/sample.sh" "$dir/samples-$label.txt" >/dev/null 2>&1 &
 sampler=$!
@@ -304,7 +306,7 @@ if [ "$w" -gt 0 ]; then mise -C "$HOME/.cache/cachedaddy-e2e/repo" run --raw -q 
 kill "$sampler"
 EOF
     pids+=($!)
-    k=$((k + 1))
+    i=$((i + 1))
   done
   for c in "${pids[@]}"; do wait "$c" || true; done
   for k in "${!I_UNIT[@]}"; do
@@ -396,9 +398,55 @@ EOF
   log "clean: unit removed, clients cleaned, test issuer deleted"
 }
 
+# Deletes what a run left in shared stores (LOAD_STORES or LOAD_BLOB): every object and multipart
+# upload under the [blob] table's prefix, and the [metadata] table's PostgreSQL schema. Run from
+# the first instance's host with the unit's credentials (LOAD_UNIT_ENV_FILE: AWS_ACCESS_KEY_ID
+# and AWS_SECRET_ACCESS_KEY for S3, libpq's PG* for PostgreSQL).
+purge() {
+  local file=${LOAD_STORES:-${LOAD_BLOB:-}}
+  [ -n "$file" ] || { log "purge: no LOAD_STORES or LOAD_BLOB: nothing shared"; return 0; }
+  [ -n "${LOAD_UNIT_ENV_FILE:-}" ] || { echo "purge needs LOAD_UNIT_ENV_FILE (the stores' credentials)" >&2; return 1; }
+  # A key of a table in the file, unquoted: <table> <key>.
+  value() { awk -v t="[$1]" -v k="$2" '/^\[/ { in_t = ($0 == t) } in_t && $1 == k { sub(/^[^=]*=[ \t]*/, ""); sub(/[ \t]+#.*$/, ""); gsub(/"/, ""); print; exit }' "$file"; }
+  on_inst 0 "$LOAD_UNIT_ENV_FILE" "$(value blob type)" "$(value blob endpoint)" "$(value blob bucket)" \
+    "$(value blob region)" "$(value blob prefix)" "$(value metadata type)" "$(value metadata schema)" \
+    "$(value metadata host)" "$(value metadata hostaddr)" "$(value metadata ca_file)" <<'EOF'
+set -eu
+env_file=$1 btype=$2 endpoint=$3 bucket=$4 region=${5:-us-east-1} prefix=$6 mtype=$7 schema=$8 host=$9 hostaddr=${10} ca=${11}
+creds=$(sudo cat "$env_file") || { echo "cannot read $env_file" >&2; exit 1; }
+set -a; eval "$creds"; set +a; unset creds
+if [ "$btype" = s3 ] && [ -n "$prefix" ]; then
+  s3() { printf 'user = "%s:%s"\n' "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY" |
+    curl -sfS -K - -X "$1" --aws-sigv4 "aws:amz:$region:s3" "$endpoint/$bucket/$2"; }
+  n=0
+  while :; do
+    keys=$(s3 GET "?list-type=2&max-keys=1000&prefix=$(jq -rn --arg p "$prefix" '$p | @uri')" |
+      grep -o '<Key>[^<]*</Key>' | sed -e 's/<Key>//' -e 's#</Key>##' || true)
+    [ -n "$keys" ] || break
+    while read -r key; do s3 DELETE "$key" >/dev/null; n=$((n + 1)); done <<<"$keys"
+  done
+  u=0
+  while read -r key id; do
+    [ -n "$key" ] || continue
+    s3 DELETE "$key?uploadId=$(jq -rn --arg v "$id" '$v | @uri')" >/dev/null; u=$((u + 1))
+  done < <(s3 GET "?uploads=&prefix=$(jq -rn --arg p "$prefix" '$p | @uri')" | sed 's#</Upload>#\n#g' |
+    sed -n 's#.*<Key>\([^<]*\)</Key>.*<UploadId>\([^<]*\)</UploadId>.*#\1 \2#p')
+  echo "purge: deleted $n objects and $u multipart uploads under $prefix"
+fi
+if [ "$mtype" = postgres ] && [ -n "$schema" ]; then
+  case $schema in *[!a-z0-9_]*) echo "refusing schema $schema" >&2; exit 1 ;; esac
+  [ -z "$host" ] || export PGHOST=$host
+  [ -z "$hostaddr" ] || export PGHOSTADDR=$hostaddr
+  [ -z "$ca" ] || export PGSSLMODE=verify-full PGSSLROOTCERT=$ca
+  psql -X -At -q -v ON_ERROR_STOP=1 -c "set client_min_messages = warning; drop schema if exists $schema cascade"
+  echo "purge: dropped the schema $schema"
+fi
+EOF
+}
+
 for step in "$@"; do
   case $step in
-    setup | cold | steps | collect | analyse | clean) log "== ci-load $step"; "$step" ;;
+    setup | cold | steps | collect | analyse | clean | purge) log "== ci-load $step"; "$step" ;;
     *) echo "unknown step $step" >&2; exit 2 ;;
   esac
 done

@@ -33,6 +33,9 @@
 # More server hosts, for replicas on several machines (tests/e2e/replicas-hosts.sh): LAB_REPLICAS,
 # a space-separated list of SSH targets, gets what the server gets (base, server, the backends'
 # access, connect, the binaries); the server is not in it.
+# More client hosts, for a load the one client cannot drive (tests/load/ci-load.sh): LAB_CLIENTS,
+# SSH targets that get what the client gets (base, client, the backends' access); `env` prints
+# LOAD_CLIENTS with every client. LAB_RUSTFS_TRASH_MINUTES empties RustFS's trash on a timer (below).
 #
 # Hosts come from the environment or an inventory file (LAB_INVENTORY, default ./lab.env beside
 # this script; lab.env.example has every variable). Usage: lab.sh <step>...
@@ -52,6 +55,7 @@ INVENTORY=${LAB_INVENTORY:-$LAB_DIR/lab.env}
 LAB_BACKENDS=${LAB_BACKENDS:-}
 LAB_BUILD=${LAB_BUILD:-$LAB_SERVER}
 LAB_REPLICAS=${LAB_REPLICAS:-}
+LAB_CLIENTS=${LAB_CLIENTS:-}
 # The addresses the hosts reach each other at (default: the SSH target's host part).
 LAB_SERVER_ADDR=${LAB_SERVER_ADDR:-${LAB_SERVER#*@}}
 LAB_BACKENDS_ADDR=${LAB_BACKENDS_ADDR:-${LAB_BACKENDS#*@}}
@@ -64,6 +68,8 @@ LAB_REF=${LAB_REF:-HEAD}
 # Pebble's certificates last, in seconds (short, so renewals come within a test).
 LAB_ACME_ZONE=${LAB_ACME_ZONE:-example.test}
 LAB_ACME_VALIDITY=${LAB_ACME_VALIDITY:-300}
+# Empty RustFS's trash of entries older than this many minutes, every minute (default: never).
+LAB_RUSTFS_TRASH_MINUTES=${LAB_RUSTFS_TRASH_MINUTES:-}
 # Jobs for the build (default: every CPU of the build host).
 LAB_BUILD_JOBS=${LAB_BUILD_JOBS:-}
 UPLOAD=cachedaddy-lab-upload # under each SSH user's home
@@ -71,10 +77,13 @@ SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30)
 
 say() { printf '== %s\n' "$*"; }
 # shellcheck disable=SC2086 # LAB_REPLICAS is a list of SSH targets
-hosts() { printf '%s\n' "$LAB_SERVER" $LAB_REPLICAS "$LAB_CLIENT" ${LAB_BACKENDS:+"$LAB_BACKENDS"} "$LAB_BUILD" | awk '!seen[$0]++'; }
+hosts() { printf '%s\n' "$LAB_SERVER" $LAB_REPLICAS "$LAB_CLIENT" $LAB_CLIENTS ${LAB_BACKENDS:+"$LAB_BACKENDS"} "$LAB_BUILD" | awk '!seen[$0]++'; }
 # The server and every replica host.
 # shellcheck disable=SC2086
 servers() { printf '%s\n' "$LAB_SERVER" $LAB_REPLICAS | awk '!seen[$0]++'; }
+# The client and every other client host.
+# shellcheck disable=SC2086
+clients() { printf '%s\n' "$LAB_CLIENT" $LAB_CLIENTS | awk '!seen[$0]++'; }
 
 # Copies files to the target's upload directory.
 upload() { # <target> <file>...
@@ -125,8 +134,11 @@ server() {
 build() { role "$LAB_BUILD" root build.sh "$("${SSH[@]}" "$LAB_BUILD" id -un)"; }
 
 client() {
-  upload "$LAB_CLIENT" "$LAB_DIR/client/mise.toml" "$LAB_DIR/client/mise.lock"
-  role "$LAB_CLIENT" user client.sh
+  local c
+  for c in $(clients); do
+    upload "$c" "$LAB_DIR/client/mise.toml" "$LAB_DIR/client/mise.lock"
+    role "$c" user client.sh
+  done
 }
 
 secrets() {
@@ -166,7 +178,7 @@ backends() {
   [ -n "$LAB_BACKENDS" ] || { echo "no LAB_BACKENDS: skipped"; return 0; }
   [ -f "$LAB_STATE/secrets.env" ] || secrets
   local a cidrs=() t
-  for t in $(servers) "$LAB_CLIENT"; do
+  for t in $(servers) $(clients); do
     a=$(src_addr "$t" "$LAB_BACKENDS_ADDR")
     if [[ $a == *:* ]]; then cidrs+=("$a/128"); else cidrs+=("$a/32"); fi
   done
@@ -174,6 +186,7 @@ backends() {
     "$LAB_STATE/pg-cert.pem" "$LAB_STATE/pg-key.pem"
   local vars=()
   while IFS= read -r line; do vars+=(--var "$line"); done <"$LAB_STATE/secrets.env"
+  vars+=(--var "LAB_RUSTFS_TRASH_MINUTES=$LAB_RUSTFS_TRASH_MINUTES")
   role "$LAB_BACKENDS" root backends.sh "${vars[@]}" "$LAB_S3_BUCKET" "${cidrs[@]}"
 }
 
@@ -346,6 +359,8 @@ env_() {
   printf 'export E2E_SERVER=%q E2E_CLIENT=%q E2E_SERVER_ADDR=%q\n' "$LAB_SERVER" "$LAB_CLIENT" "$LAB_SERVER_ADDR"
   # replicas-hosts.sh: the server and every replica host.
   [ -z "$LAB_REPLICAS" ] || printf 'export E2E_RH_HOSTS=%q\n' "$(servers | tr '\n' ' ' | sed 's/ $//')"
+  # ci-load.sh: every client host.
+  [ -z "$LAB_CLIENTS" ] || printf 'export LOAD_CLIENTS=%q\n' "$(clients | tr '\n' ' ' | sed 's/ $//')"
   if [ -n "$LAB_BACKENDS" ]; then
     printf 'export E2E_PG_TLS_NAME=%q E2E_REP_TLS_NAME=%q E2E_PG_CA=/etc/cachedaddy-test/pg-ca.pem\n' "$LAB_BACKENDS_NAME" "$LAB_BACKENDS_NAME"
     # ipv6.sh: the backends host, its PostgreSQL (roles/backends.sh) and the interface the hosts

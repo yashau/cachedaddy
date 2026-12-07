@@ -1,0 +1,42 @@
+# LOAD_STORES for ci-load.sh over replicas: the tables that replace the configuration's [blob] and
+# [metadata]. Copy it, fill in your hosts, and give the unit the credentials in its environment
+# file (LOAD_UNIT_ENV_FILE: AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY for S3, libpq's PGUSER,
+# PGPASSWORD and PGDATABASE for PostgreSQL); never put them here. `ci-load.sh purge` deletes the
+# prefix and drops the schema afterwards. The names below are what tests/lab sets up.
+
+[blob]
+type = "s3"
+endpoint = "http://backends.lab.example:9000"
+region = "us-east-1"
+bucket = "cachedaddy-test"
+prefix = "ci-load/"
+
+[metadata]
+type = "postgres"
+host = "backends.lab.example"
+# hostaddr = "192.0.2.12"      # when the name does not resolve
+schema = "ci_load"
+ca_file = "/etc/cachedaddy-rh/pg-ca.pem"   # mode 0400: a CA others can read is refused
+
+# hostaddr also in [coordination] when the name does not resolve.
+[coordination]
+type = "postgres"
+host = "backends.lab.example"
+schema = "ci_load"
+ca_file = "/etc/cachedaddy-rh/pg-ca.pem"   # mode 0400: a CA others can read is refused
+
+# Streaming between replicas, over TLS. The secret and the TLS files must be on every replica host
+# (tests/e2e/replicas-hosts.sh's setup makes them under /etc/cachedaddy-rh); ci-load.sh sets each
+# replica's address and advertise.
+[internal]
+secret_file = "/etc/cachedaddy-rh/internal.secret"
+
+[internal.tls]
+cert = "/etc/cachedaddy-rh/tls/cert.pem"
+key = "/etc/cachedaddy-rh/tls/key.pem"
+ca_file = "/etc/cachedaddy-rh/tls/ca.pem"
+
+# The Actions saves write tens of GB in minutes; what eviction frees stays for the orphan grace
+# (10 minutes by default). On a small S3 host, keep it short.
+[eviction]
+orphan_grace = "1m"

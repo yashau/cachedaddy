@@ -124,4 +124,40 @@ systemctl restart lab-rustfs.service
 for _ in $(seq 1 60); do curl -fs -o /dev/null http://127.0.0.1:9000/health && break; sleep 0.5; done
 curl -fsS -o /dev/null http://127.0.0.1:9000/health
 echo "rustfs: $("$rustfs" --version | head -1), :9000, bucket $bucket (made from the server)"
+
+# RustFS 1.0.6 moves a deleted object's data into .rustfs.sys/tmp/.trash and empties it only
+# much later: under a load that writes and evicts tens of GB (tests/load/ci-load.sh's Actions
+# saves) the trash filled a 58 GB disk. With LAB_RUSTFS_TRASH_MINUTES, a timer deletes trash
+# entries older than that every minute; without, there is no timer.
+trash=/srv/rustfs/data/.rustfs.sys/tmp/.trash
+if [ -n "${LAB_RUSTFS_TRASH_MINUTES:-}" ]; then
+  case $LAB_RUSTFS_TRASH_MINUTES in *[!0-9]*) echo "LAB_RUSTFS_TRASH_MINUTES is not a number" >&2; exit 1 ;; esac
+  cat >/etc/systemd/system/lab-rustfs-trash.service <<UNIT
+[Unit]
+Description=Empty RustFS's trash of entries older than $LAB_RUSTFS_TRASH_MINUTES minutes
+
+[Service]
+Type=oneshot
+ExecCondition=/usr/bin/test -d $trash
+ExecStart=/usr/bin/find $trash -mindepth 1 -maxdepth 1 -mmin +$LAB_RUSTFS_TRASH_MINUTES -exec rm -r --one-file-system -- {} +
+UNIT
+  cat >/etc/systemd/system/lab-rustfs-trash.timer <<UNIT
+[Unit]
+Description=Empty RustFS's trash every minute
+
+[Timer]
+OnActiveSec=1min
+OnUnitActiveSec=1min
+
+[Install]
+WantedBy=timers.target
+UNIT
+  systemctl daemon-reload
+  systemctl enable -q --now lab-rustfs-trash.timer
+  echo "rustfs: its trash emptied every minute of entries older than $LAB_RUSTFS_TRASH_MINUTES minutes"
+elif [ -e /etc/systemd/system/lab-rustfs-trash.timer ]; then
+  systemctl disable -q --now lab-rustfs-trash.timer
+  rm -f /etc/systemd/system/lab-rustfs-trash.timer /etc/systemd/system/lab-rustfs-trash.service
+  systemctl daemon-reload
+fi
 for f in pg-cert.pem pg-key.pem mise.toml mise.lock; do rm -f -- "$up/$f"; done

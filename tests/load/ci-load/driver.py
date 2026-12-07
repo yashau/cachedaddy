@@ -71,9 +71,10 @@ def command(job, worker, n):
         key = "load-%s-c%d-w%d-%d-%d" % (STEP, CLIENT, worker, n, int(time.time()))
 
         def save_restore(k, mib):
-            return ("{ python $LOAD_DIR/actions.py save %s %s %d; rc=$?; [ $rc = 5 ] || "
-                    "{ [ $rc = 0 ] && python $LOAD_DIR/actions.py restore %s %s %d; }; }" % (
-                        token, k, mib, token, k, mib))
+            # `set -e` is on: the save's status is caught, not left to end the job.
+            return ("{ rc=0; python $LOAD_DIR/actions.py save %s %s %d || rc=$?; "
+                    "if [ $rc = 0 ]; then python $LOAD_DIR/actions.py restore %s %s %d; "
+                    "elif [ $rc != 5 ]; then exit $rc; fi; }" % (token, k, mib, token, k, mib))
 
         s = save_restore(key, 200)
         if n % 5 == 0:
