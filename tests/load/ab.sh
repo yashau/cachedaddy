@@ -91,7 +91,8 @@
 # which must be more than 0 over TLS for the servers in LOAD_AB_KTLS (space-separated labels;
 # `nginx-cache-ktls` by default) and 0 for every other server and over plain HTTP. A cachedaddy
 # build moves a connection into the kernel only before a file response of 64 KiB or more, so
-# its 10 KiB and new-connection cases must have none, unless a background of TLS downloads runs.
+# its 10 KiB and new-connection cases must have none, unless a warm background of TLS
+# downloads runs (a cold fill streams, and moves nothing).
 # compare ends by reporting, per unit, the access lines the journal kept against the requests
 # answered: its rate limit (journald.conf's RateLimitBurst, 10,000 lines per 30 s per unit by
 # default) discards the rest after the unit has written them, the builds' and nginx-cache's alike.
@@ -551,9 +552,11 @@ measure() { # <round> <case> <label> <plain> <tls> <unit>
   local want_ktls=0 files
   files=$(cut -d- -f1 <<<"$case")
   # HTTP/2 stays in user space, and cachedaddy keeps a connection there until it sends a large
-  # file (small.bin is not); the background's large downloads are over TLS whatever the case.
+  # file (small.bin is not); the background's large downloads are over TLS whatever the case,
+  # but a cold fill streams rather than sending a file, so a cold background moves nothing.
   if [[ " $KTLS " == *" $label "* ]] && { { [ "$(cut -d- -f2 <<<"$case")" != plain ] && [[ $case != *-h2-* ]] &&
-    { [[ $label == nginx* ]] || [ "$files" = big ] || [ "$files" = mix ]; }; } || [ -n "$BG_CLIENT" ]; }; then
+    { [[ $label == nginx* ]] || [ "$files" = big ] || [ "$files" = mix ]; }; } ||
+    { [ -n "$BG_CLIENT" ] && { [ -z "$BG_COLD" ] || [[ $label == nginx* ]]; }; }; }; then
     want_ktls=1
   fi
   check "$(jq -r --argjson w "$want_ktls" 'if (.ktls_conns > 0) == ($w == 1) then 0 else 1 end' <<<"$(tail -1 "$LOAD_RUN/results.jsonl")")" \

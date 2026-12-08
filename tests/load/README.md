@@ -252,7 +252,7 @@ and a published one is measured on it:
   OpenSSL hands the records to the kernel, and `sendfile` serves TLS too, nginx's best case. Each
   run counts the connections the kernel took over (`ktls_conns`, from `/proc/net/tls_stat`) and
   fails unless the builds in `LOAD_AB_KTLS` have some (nginx's on every TLS case, cachedaddy's on
-  the large file and the mix, and on any case beside a background of TLS downloads) and the
+  the large file and the mix, and on any case beside a warm background of TLS downloads) and the
   others none. A trap: nginx's `ssl_conf_command`
   lines in a `server` block replace the `http` block's, so an `Options KTLS` at `http` level is
   silently ignored once the server sets its own (the suites); ab.sh puts it in the server block.

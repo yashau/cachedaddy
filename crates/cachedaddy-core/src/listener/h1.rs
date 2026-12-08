@@ -53,14 +53,8 @@ const WINDOW: u64 = 2 * 1024 * 1024;
 const SMALL: usize = 16 * 1024;
 
 /// A file response at least this long moves a connection rustls encrypts into the kernel
-/// first, to go out with `sendfile` (the docs, *Kernel TLS*).
-// EXPERIMENT: the threshold from the environment, to measure; a constant before review.
-static KERNEL_FROM: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
-    std::env::var("EXP_KERNEL_FROM")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(64 << 10)
-});
+/// first, to go out with `sendfile` (the docs, *Kernel TLS*). 1 MiB measured the same.
+const KERNEL_FROM: u64 = 64 << 10;
 
 /// How a connection served here ended.
 pub(super) enum Ended {
@@ -540,7 +534,7 @@ async fn respond(
             }
             body.sent_elsewhere(len, true);
         }
-        Framing::Length(len) if span && io.in_user_space() && len >= *KERNEL_FROM => {
+        Framing::Length(len) if span && io.in_user_space() && len >= KERNEL_FROM => {
             // Boxed, as below: a connection moves once.
             Box::pin(io.move_to_kernel(watch.buffer)).await?;
             return Ok(Sent::Moved(Box::new(Pending {
