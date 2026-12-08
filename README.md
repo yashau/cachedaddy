@@ -100,9 +100,9 @@ The chart compares cachedaddy with nginx doing the same job: a caching reverse p
 the same origin, every measured response a cache HIT, and a JSON access line per request to the
 journal, as cachedaddy writes its own.¹ On large files and on small ones the two are on par
 (95 to 104%, within how much the runs move), and on the CI-shaped mix of sizes cachedaddy does
-about 89% of the nginx cache's work per CPU-second. Both are pinned to the same 4 CPUs of one machine, and
-each bar is throughput per CPU-second over plain HTTP, the average of three runs of five
-alternating rounds on the [reference setup](tests/load/README.md#reference-setup-for-the-nginx-comparison)
+about 89% of the nginx cache's work per CPU-second. Both are pinned to the same 4 CPUs of one
+machine, and each bar is throughput per CPU-second over plain HTTP, the average of three runs of
+five alternating rounds on the [reference setup](tests/load/README.md#reference-setup-for-the-nginx-comparison)
 ([tests/load/ab.sh](tests/load/ab.sh)). Method, the runs' ranges and raw numbers:
 [Performance](docs/src/content/docs/concepts/performance.mdx).
 
