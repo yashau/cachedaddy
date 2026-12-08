@@ -322,7 +322,7 @@ EOF
   for c in $CLIENTS $BG_CLIENT; do
     E2E_CLIENT=$c on_client "$CLIENT_DIR" "$ca" <<<'mkdir -p "$HOME/$1"; printf "%s\n" "$2" > "$HOME/$1/ca.pem"'
   done
-  local want got file label plain tls unit
+  local want got label plain tls unit
   want=$(on_server "$DIR" <<<'cd "$HOME/$1/files" && sha256sum -- *.bin | sort -k2')
   while read -r label plain tls unit; do
     got=$(on_client "$CLIENT_DIR" "$NAME" "$E2E_SERVER_ADDR" "$plain" <<'EOF'
