@@ -14,7 +14,7 @@ hosts up with [tests/lab](../lab/README.md) first.
 | [s3-fill.sh](s3-fill.sh) (one host, all local: run it on a disposable test or build machine) | cold fills on the S3 store against a local RustFS, plain HTTP or TLS (`S3FILL_TLS=1`): cachedaddy's CPU seconds per GB from the request until the object is in the bucket, and with `S3FILL_PROFILE=1` the hottest functions | 3 | about a minute for 4 x 1 GiB |
 | [profile.sh](profile.sh) | a CPU profile of any running unit under its load: the hottest functions and a flame graph; with `LOAD_PROFILE_EXPECT="h1::serve sendfile"` (a plain-HTTP warm hit) it fails when those frames are missing, so a profile of an older binary or another path is not taken for the hit path; with `LOAD_PROFILE_CPUS` it records every process on the CPUs a server is pinned to, kernel included, and counts cycles, instructions, system calls and context switches over a second load (`.stat`), so cachedaddy and nginx pinned alike compare whole | 5 | the profile's length (15 s) plus a minute |
 | [pinned.sh](pinned.sh) | warm 10 KiB hits against nginx on one host, both pinned to the same CPUs and the clients on others, rounds alternating: requests per CPU-second, and per request the user and kernel instructions and cycles (`perf stat`); the medians and cachedaddy's share of nginx | 1 | about 2 min for three rounds |
-| [ab.sh](ab.sh) | several cachedaddy builds and nginx (a static file, and optionally a caching proxy with and without its access log) side by side on one host, each pinned to the same CPUs, rounds alternating with the order rotated: per case (a large file over plain HTTP or TLS with a chosen cipher suite, one stream or 32; 10 KiB files kept alive; a new TLS connection per request with X25519MLKEM768 or X25519; a mix of sizes shaped like CI traffic) MB and requests per CPU-second, requests/s, the p50 and p99 of responses under 1 MiB, the host's steal, the server's context switches per request, the JSON log lines a build dropped because stdout's reader fell behind; the medians per build. From one client host or several at once, optionally beside a background of large TLS downloads; a build's own environment (one binary with a setting and without); the units' standard output sent elsewhere than the journal, so the journal's work per access line does not cap a fast host. For an A/B of builds (a regression, a fix) and the comparison with nginx | 1, 4 | about 25 min per round with three builds and nginx |
+| [ab.sh](ab.sh) | several cachedaddy builds and nginx as a caching proxy (with its access log by default, and optionally without it, or nginx serving the files itself as a ceiling) side by side on one host, each pinned to the same CPUs, rounds alternating with the order rotated: per case (a large file over plain HTTP or TLS with a chosen cipher suite, one stream or 32; 10 KiB files kept alive; a new TLS connection per request with X25519MLKEM768 or X25519; a mix of sizes shaped like CI traffic) MB and requests per CPU-second, requests/s, the p50 and p99 of responses under 1 MiB, the host's steal, the server's context switches per request, the JSON log lines a build dropped because stdout's reader fell behind; the medians per build. From one client host or several at once, optionally beside a background of large TLS downloads; a build's own environment (one binary with a setting and without); the units' standard output sent elsewhere than the journal, so the journal's work per access line does not cap a fast host. For an A/B of builds (a regression, a fix) and the comparison with nginx as a caching proxy (the README's chart) | 1, 4 | about 25 min per round with three builds and nginx |
 | [serve.sh](serve.sh) | warm hits against nginx on the same host, file and certificate: plain HTTP, TLS with AES-256-GCM and with ChaCha20-Poly1305, HTTP/2; one stream and 32; a 10 KiB file's requests/s; MB and requests per CPU-second; the suite each negotiates; small requests' latency beside big downloads; profiles | 1 | about 15 min |
 | [npm-bigdocs.sh](npm-bigdocs.sh) | 20 to 40 MB npm documents (a made-up registry on the client, [npm-bigdocs/](npm-bigdocs)) fetched, rewritten and served beside 300 small requests a second: the small ones' p99 against their baseline, cold, warm and with the big documents changing upstream | 1, 2 | about 10 min |
 | [pypi-hits.sh](pypi-hits.sh) | warm PyPI hits by kind of path (a big and a small project's pages, HTML and JSON, plain, gzip and zstd; `.metadata`; wheels at their `/files/` URLs and at an old proxy's, `legacy_files`) beside npm hits of the same sizes and Composer's metadata and dist mirror (planned from that metadata, as a legacy URL is from its page), against pypi.org, the npm registry and Packagist: time to first byte and total, requests per CPU-second; pip and uv with no cache of their own; a profile of one case | 1 | about 10 min |
@@ -38,8 +38,8 @@ LOAD_PROFILE_EXPECT="h1::serve sendfile" E2E_UNIT=cachedaddy-big ./profile.sh bi
   'for i in $(seq 16); do curl -s -o /dev/null -H "Host: big.load.example.test" http://server.lab.example:18221/files/big-1.bin & done; wait'
 ./big.sh clean
 
-# Two builds against nginx from three client hosts, standard output not read (the docs,
-# *When stdout's reader falls behind*).
+# Two builds against nginx as a caching proxy from three client hosts, standard output not read
+# (the docs, *When stdout's reader falls behind*).
 LOAD_AB_BUILDS="main=bin/main new=bin/new" LOAD_AB_CLIENTS="$E2E_CLIENT $LOAD_CLIENTS" \
   LOAD_AB_STDOUT=null LOAD_AB_SERVER_CPUS=0-7 ./ab.sh setup compare stop
 
@@ -193,11 +193,12 @@ table (`LOAD_BLOB`, its own prefix) and the route's environment file on the serv
 
 ## Reference setup for the nginx comparison
 
-The README's chart and the table on the docs' *Performance* page compare cachedaddy with nginx
-([ab.sh](ab.sh)). The ratio depends on the hosts as much as on the code: the same commit, on the
-same physical machine, measured 66% of nginx on the CI-shaped mix with the virtual CPU below and
-58% with the host's CPU passed through, where both servers ran faster but nginx gained more. A
-ratio is only comparable with one from this setup, and a published one is measured on it:
+The README's chart and the tables on the docs' *Performance* page compare cachedaddy with nginx
+as a caching reverse proxy ([ab.sh](ab.sh)). A ratio depends on the hosts as much as on the code:
+the same commit, on the same physical machine, measured 66% of nginx serving a static file on the
+CI-shaped mix with the virtual CPU below and 58% with the host's CPU passed through, where both
+servers ran faster but nginx gained more. A ratio is only comparable with one from this setup,
+and a published one is measured on it:
 
 - **Two virtual machines on one physical host**, a server and a client, each 8 vCPUs and 16 GB,
   Ubuntu 26.04 LTS, set up by [tests/lab](../lab/README.md) (`check base server client`). The
@@ -216,14 +217,15 @@ ratio is only comparable with one from this setup, and a published one is measur
   to the journal (no `LOAD_AB_STDOUT`), `[log] overflow` at its default (`drop`); the run's
   `log_dropped` column says whether any line was lost, and a case that dropped lines is run again
   with `CACHEDADDY_LOG__OVERFLOW=wait` (`LOAD_AB_ENV_<label>`) and both are given.
-- **nginx twice more, as a caching reverse proxy** in front of the same origin
-  (`LOAD_AB_NGINX_CACHE="nginx-cache nginx-cache-nolog"`), for a comparison with nginx doing a
-  cache's work. Static nginx (its access log off) stays the ceiling and the basis of the target.
-  The proxy, as `setup` writes it: `proxy_cache_path` under the same directory as cachedaddy's
-  store (`keys_zone` 16 MB, `max_size` 20 GB, `inactive` 7 days, `use_temp_path=off`),
-  `proxy_cache_valid 200 7d`, `proxy_cache_lock on`, `proxy_cache_revalidate on`, `sendfile on`,
-  keep-alive as for static nginx, a keep-alive pool to the origin, and `X-Cache-Status` added to
-  every response. `nginx-cache` writes one JSON line per request (method, host, path, status,
+- **nginx as a caching reverse proxy** in front of the same origin, the comparison: `nginx-cache`
+  (the default contestant), and `nginx-cache-nolog` beside it for the access line's share
+  (`LOAD_AB_NGINX_CACHE="nginx-cache nginx-cache-nolog"`). nginx serving the files itself, its
+  access log off, is not measured by default: it is a ceiling (no cache's work at all), there for
+  reference with `LOAD_AB_NGINX=true`. The proxy, as `setup` writes it: `proxy_cache_path` under
+  the same directory as cachedaddy's store (`keys_zone` 16 MB, `max_size` 20 GB, `inactive` 7
+  days, `use_temp_path=off`), `proxy_cache_valid 200 7d`, `proxy_cache_lock on`,
+  `proxy_cache_revalidate on`, `sendfile on`, the origin's keep-alive settings, a keep-alive pool
+  to the origin, and `X-Cache-Status` added to every response. `nginx-cache` writes one JSON line per request (method, host, path, status,
   bytes, request time, cache status, upstream status and time, client address) to the journal
   through syslog (`access_log syslog:server=unix:/dev/log`), as cachedaddy writes its own through
   standard output; `nginx-cache-nolog` has its access log off. `setup`'s fetch of every file warms
