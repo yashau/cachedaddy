@@ -1,0 +1,99 @@
+---
+title: "Kernel TLS"
+description: "TLS hits sent with sendfile: connections handed to Linux's tls module after the handshake, the fallback, loading the module, and the limits."
+sidebar:
+  order: 8
+---
+
+On Linux, a TLS listener hands a connection's record encryption to the kernel once rustls has
+finished the handshake. From then on the socket carries plaintext, and the connection is served
+like a plain HTTP one: the core's own HTTP/1 path, and a hit's file sent with `sendfile` straight
+from the page cache, the kernel encrypting it on the way out. Without this, a TLS hit is read into
+the process, sealed record by record by rustls and written out, and every TLS connection is served
+by hyper. It is on by default (`tls.kernel`, per listener and on `[internal]`; see
+[*Listeners*](/reference/configuration/listeners)); the numbers are on
+[*Performance*](/concepts/performance).
+
+## What moves, and what stays in user space
+
+The handshake is rustls's, unchanged (X25519MLKEM768, the certificate, ALPN). After it, a
+connection moves into the kernel when all of these hold:
+
+- the kernel has the `tls` upper layer protocol: the `tls` module is loaded, or built in;
+- TLS 1.3 was agreed, with AES-128-GCM, AES-256-GCM or ChaCha20-Poly1305, and the kernel takes
+  that cipher both ways (Linux 5.11 and later take all three);
+- ALPN agreed HTTP/1.1, or nothing.
+
+Otherwise the connection stays in rustls, as every connection did before, and is counted in
+`cachedaddy.tls.kernel.fallbacks` by `reason`: `unavailable`, `cipher`, `version` (TLS 1.2, under
+`key_exchange = "pq-first"`) or `http2`. HTTP/2 stays in user space by design: hyper frames every
+body in user space, so there is no `sendfile` to gain, and the kernel would only move the cipher.
+Moved connections are counted in `cachedaddy.tls.kernel.connections`. Elsewhere than Linux nothing
+moves and nothing is counted.
+
+What the kernel offers is probed once, at startup, on a loopback connection of the process's own,
+and logged at INFO:
+
+```text
+kernel TLS: available for TLS 1.3 with AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305
+kernel TLS: unavailable: the kernel's `tls` module is not loaded (`modprobe tls`; a process without CAP_NET_ADMIN cannot load it itself); TLS is encrypted in user space
+```
+
+Should the kernel still refuse a connection's keys after they have left rustls, the connection
+cannot go on in either place: it is closed, warned of and counted as `failed`, and the client
+reconnects.
+
+The move itself: the kernel takes each direction's keys with the sequence number of the next
+record, so nothing may be read off the socket that rustls has not decrypted when they move.
+During the handshake the socket is read one TLS record at a time, never past the record being
+read. A record the client sent with its `Finished` (its first request, often) is read to its end
+and decrypted by rustls, and that plaintext is replayed before the socket is read again. Anything
+rustls still had to send (its session tickets) is written first.
+
+## Loading the module
+
+A process can use the `tls` upper layer protocol only once the module is loaded (or built into the
+kernel): loading it on first use needs `CAP_NET_ADMIN`, which cachedaddy does not have and should
+not be given. Until it is loaded, every TLS connection is counted as
+`cachedaddy.tls.kernel.fallbacks{reason="unavailable"}` and is served in user space exactly as
+before, so nothing breaks; the startup line says so. `/proc/net/tls_stat` exists once the module
+is loaded, and its `TlsCurrTxSw` and `TlsCurrRxSw` count the connections the kernel encrypts now.
+
+- **systemd (a VM or bare metal):** load it at boot, and now:
+
+  ```sh
+  echo tls | sudo tee /etc/modules-load.d/tls.conf
+  sudo modprobe tls
+  ```
+
+  The unit needs nothing else: no capability, no change to its sandboxing.
+- **Containers (Docker, Podman):** a container cannot load a kernel module; the host loads it, as
+  above, and every container on it can then use it. The image and its `--cap-drop ALL` need no
+  change.
+- **Kubernetes and the Helm chart:** the nodes load it: the node image's boot configuration (the
+  `modules-load.d` file above), or the cloud's node customisation. Where the nodes do not load it,
+  the pods serve TLS in user space, counted as `unavailable`; the chart needs no setting either
+  way. A privileged DaemonSet that runs `modprobe tls` on each node works too, but grants far more
+  than this needs.
+
+`tls.kernel = false` keeps a listener's connections in user space and counts nothing for it.
+
+## Closing, KeyUpdate and the limits
+
+- **close_notify:** a kernel TLS connection ends with the `close_notify` alert, as rustls's do, so a
+  client reading to the end sees a clean end. A client's own `close_notify` is the end of its
+  stream; any other alert from it ends the connection.
+- **KeyUpdate:** the kernel decrypts with the keys it was given and cannot derive the next ones
+  (rustls hands over keys, not the secret they come from). A client that updates its keys ends the
+  connection, counted in `cachedaddy.tls.kernel.closes{reason="key-update"}`, and reconnects;
+  HTTP clients retry a GET on a closed keep-alive connection. Clients update keys rarely: Java's
+  (Maven, Gradle) after 128 GiB received on one connection by default (`jdk.tls.keyLimits`), most
+  others only near their own sending limit, which a client that downloads never reaches.
+- **The limits of one key:** the kernel neither counts records nor rekeys. AES-GCM is safe for
+  about 2^24.5 full records (some 389 GB) under one key (RFC 8446, *Limits on Key Usage*), so a
+  connection that has sent 64 GiB ends after the response under way (`connection: close`), below
+  Java's 128 GiB, and one that reaches 256 GiB within a single response is cut. Both are counted
+  as `cachedaddy.tls.kernel.closes{reason="limit"}`.
+- **Draining and handover:** a connection in the kernel drains and lingers as a plain one does
+  ([*Shutdown*](/operations/shutdown)); during a [handover](/operations/handover) the old process
+  keeps serving the connections it holds, kernel TLS or not, until they finish.

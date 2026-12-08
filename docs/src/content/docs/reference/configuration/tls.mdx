@@ -121,6 +121,7 @@ See [TLS and listeners](/network/tls), [ACME](/network/acme) and [post-quantum k
 | `tls.key` | path | required with `tls` | Its private key. |
 | `tls.ca_file` | path | the Mozilla roots | The CA certificates other replicas' certificates are verified by. |
 | `tls.server_name` | string | the advertised host | The name other replicas' certificates are verified for, when it is not their advertised host. |
+| `tls.kernel` | boolean | `true` | Connections from other replicas go to the kernel's TLS after the handshake, as a listener's `tls.kernel`. See [kernel TLS](/network/kernel-tls). |
 
 ## Example
 
