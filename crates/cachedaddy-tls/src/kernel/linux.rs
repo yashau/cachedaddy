@@ -33,7 +33,10 @@ pub(super) fn probe() -> Support {
                 error => format!("the kernel refuses the `tls` upper layer protocol: {error}"),
             });
         }
-        let info = zero_info(cipher);
+        let info = match probe_info(cipher) {
+            Ok(info) => info,
+            Err(error) => return Support::unavailable(error.to_string()),
+        };
         ciphers[cipher as usize] = setsockopt(&server, TcpTlsTx, &info).is_ok()
             && setsockopt(&server, TcpTlsRx, &info).is_ok();
     }
@@ -52,9 +55,16 @@ fn pair() -> io::Result<(TcpStream, TcpStream)> {
     Ok((client, server))
 }
 
-/// `cipher`'s parameters with a key and IV of zeros, for the probe.
-fn zero_info(cipher: Cipher) -> TlsCryptoInfo {
-    crypto_info(cipher, &[0; 32], &[0; 12], 0)
+/// `cipher`'s parameters with a random key and IV, for the probe (which sends no record).
+fn probe_info(cipher: Cipher) -> io::Result<TlsCryptoInfo> {
+    let random = rustls::crypto::aws_lc_rs::default_provider().secure_random;
+    let mut key = [0; 32];
+    let mut iv = [0; 12];
+    random
+        .fill(&mut key)
+        .and_then(|()| random.fill(&mut iv))
+        .map_err(|_| io::Error::other("no random bytes for the kernel TLS probe"))?;
+    Ok(crypto_info(cipher, &key, &iv, 0))
 }
 
 /// The cipher and parameters of `secrets`, the next record's sequence number `seq`.
@@ -72,9 +82,11 @@ fn secrets_info(seq: u64, secrets: &ConnectionTrafficSecrets) -> io::Result<TlsC
             ));
         }
     };
-    let mut nonce = [0; 12];
-    nonce.copy_from_slice(iv.as_ref());
-    Ok(crypto_info(cipher, key.as_ref(), &nonce, seq))
+    let iv: &[u8; 12] = iv
+        .as_ref()
+        .try_into()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "a TLS 1.3 IV is 12 bytes"))?;
+    Ok(crypto_info(cipher, key.as_ref(), iv, seq))
 }
 
 /// The kernel's parameters for TLS 1.3 records with `cipher` under `key` (its first bytes, as
