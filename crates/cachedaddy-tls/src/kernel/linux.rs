@@ -128,14 +128,15 @@ fn crypto_info(cipher: Cipher, key: &[u8], iv: &[u8; 12], seq: u64) -> TlsCrypto
     }
 }
 
-/// Moves `connection` (its handshake done, nothing left to send, nothing read past the
-/// handshake but what its reader holds, already taken) into the kernel on `socket`.
+/// Moves `connection` (its handshake done, nothing left to send, nothing read past the last
+/// whole record but what its reader holds, already taken) into the kernel on `socket`: the
+/// records it sent and received under the keys that move, each way.
 ///
 /// # Errors
 ///
 /// rustls's, if it will not give the secrets, or the kernel's, if it will not take them; either
 /// way the connection is spent and must be closed.
-pub fn install(socket: &impl AsFd, connection: rustls::ServerConnection) -> io::Result<()> {
+pub fn install(socket: &impl AsFd, connection: rustls::ServerConnection) -> io::Result<(u64, u64)> {
     let secrets = connection
         .dangerous_extract_secrets()
         .map_err(io::Error::other)?;
@@ -144,7 +145,7 @@ pub fn install(socket: &impl AsFd, connection: rustls::ServerConnection) -> io::
     setsockopt(socket, TcpUlp::default(), b"tls")?;
     setsockopt(socket, TcpTlsTx, &secrets_info(*tx_seq, tx)?)?;
     setsockopt(socket, TcpTlsRx, &secrets_info(*rx_seq, rx)?)?;
-    Ok(())
+    Ok((*tx_seq, *rx_seq))
 }
 
 /// Reads what the kernel decrypted on `socket` into `buf`, without waiting (`EAGAIN` is

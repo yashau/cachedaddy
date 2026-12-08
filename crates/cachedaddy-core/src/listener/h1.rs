@@ -23,20 +23,21 @@
 
 use std::cell::Cell;
 use std::fs::File;
-use std::future::poll_fn;
+use std::future::{Future, poll_fn};
 use std::io::{self, IoSlice};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::Poll;
+use std::task::{Context, Poll};
 use std::time::SystemTime;
 
 use bytes::{Buf as _, Bytes};
 use http::header::{self, HeaderName, HeaderValue};
 use http::{Method, StatusCode, Version};
 use http_body::Body as _;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::time::{Instant, Sleep};
 
+use super::kernel::Lazy;
 use super::{Conn, IdleIo, Phase, Service, Watch as PhaseWatch};
 use crate::body::{Body, RequestBody};
 use crate::linger::Linger;
@@ -51,12 +52,136 @@ const WINDOW: u64 = 2 * 1024 * 1024;
 /// too, read without waiting when the page cache holds all of it.
 const SMALL: usize = 16 * 1024;
 
+/// A file response at least this long moves a connection rustls encrypts into the kernel
+/// first, to go out with `sendfile` (the docs, *Kernel TLS*).
+// EXPERIMENT: the threshold from the environment, to measure; a constant before review.
+static KERNEL_FROM: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+    std::env::var("EXP_KERNEL_FROM")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(64 << 10)
+});
+
 /// How a connection served here ended.
 pub(super) enum Ended {
     /// It is closed, or to be dropped.
     Closed,
     /// hyper serves the rest: these bytes, read but not served, come first.
     HandOff(Vec<u8>),
+    /// Its records moved into the kernel to send this response, its head not yet written;
+    /// these bytes were read and not served.
+    Moved(Vec<u8>, Box<Pending>),
+}
+
+/// A file response whose head is not yet written.
+pub(super) struct Pending {
+    head: Vec<u8>,
+    body: Body,
+    len: u64,
+    keep_alive: bool,
+}
+
+/// A connection `h1` serves: plain, or TLS the kernel encrypts ([`IdleIo`]), or TLS in rustls
+/// until a response is worth the move into the kernel ([`Lazy`]).
+pub(super) trait Stream: AsyncRead + AsyncWrite + Unpin + Send {
+    /// Whether rustls encrypts it: a file goes after
+    /// [`move_to_kernel`](Self::move_to_kernel).
+    fn in_user_space(&self) -> bool;
+
+    /// [`Linger::spent`].
+    fn spent(&mut self) -> bool;
+
+    /// [`Linger::key_updated`].
+    fn key_updated(&self) -> bool;
+
+    /// [`Linger::poll_send_file`].
+    #[cfg(target_os = "linux")]
+    fn poll_send_file(
+        &mut self,
+        cx: &mut Context<'_>,
+        file: &File,
+        offset: &mut u64,
+        count: usize,
+    ) -> Poll<io::Result<usize>>;
+
+    /// [`Lazy::move_to_kernel`]; nothing for a connection not in user space.
+    fn move_to_kernel<'a>(
+        &'a mut self,
+        buffer: &'a mut Vec<u8>,
+    ) -> impl Future<Output = io::Result<()>> + Send + 'a;
+}
+
+impl Stream for IdleIo<Linger> {
+    fn in_user_space(&self) -> bool {
+        false
+    }
+
+    fn spent(&mut self) -> bool {
+        self.inner.spent()
+    }
+
+    fn key_updated(&self) -> bool {
+        self.inner.key_updated()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn poll_send_file(
+        &mut self,
+        cx: &mut Context<'_>,
+        file: &File,
+        offset: &mut u64,
+        count: usize,
+    ) -> Poll<io::Result<usize>> {
+        IdleIo::poll_send_file(self, cx, file, offset, count)
+    }
+
+    fn move_to_kernel<'a>(
+        &'a mut self,
+        _: &'a mut Vec<u8>,
+    ) -> impl Future<Output = io::Result<()>> + Send + 'a {
+        std::future::ready(Ok(()))
+    }
+}
+
+impl Stream for Lazy {
+    fn in_user_space(&self) -> bool {
+        Self::in_user_space(self)
+    }
+
+    fn spent(&mut self) -> bool {
+        match self {
+            Self::Kernel(io) => io.inner.spent(),
+            _ => false,
+        }
+    }
+
+    fn key_updated(&self) -> bool {
+        match self {
+            Self::Kernel(io) => io.inner.key_updated(),
+            _ => false,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn poll_send_file(
+        &mut self,
+        cx: &mut Context<'_>,
+        file: &File,
+        offset: &mut u64,
+        count: usize,
+    ) -> Poll<io::Result<usize>> {
+        match self {
+            Self::Kernel(io) => io.poll_send_file(cx, file, offset, count),
+            _ => Poll::Ready(Err(io::ErrorKind::Unsupported.into())),
+        }
+    }
+
+    fn move_to_kernel<'a>(
+        &'a mut self,
+        buffer: &'a mut Vec<u8>,
+    ) -> impl Future<Output = io::Result<()>> + Send + 'a {
+        Self::move_to_kernel(self, buffer)
+    }
 }
 
 /// A request head as parsed, before it goes to the service.
@@ -66,15 +191,32 @@ pub(crate) struct Head {
     pub(crate) keep_alive: bool,
 }
 
-/// Serves requests on `io` until the connection closes or is handed to hyper. `buffer` holds
-/// the bytes already read from it.
+/// Serves requests on `io` until the connection closes, is handed to hyper or moves into the
+/// kernel. `buffer` holds the bytes already read from it; `pending`, a response to send first.
 pub(super) async fn serve(
-    io: &mut IdleIo<Linger>,
+    io: &mut impl Stream,
     mut buffer: Vec<u8>,
+    pending: Option<Box<Pending>>,
     conn: &Arc<Conn>,
     service: &Arc<dyn Service>,
     phase: &PhaseWatch,
 ) -> Ended {
+    if let Some(pending) = pending {
+        let Pending {
+            head,
+            body,
+            len,
+            keep_alive,
+        } = *pending;
+        match send_span(io, head, body, len).await {
+            Ok(()) if keep_alive => {}
+            Ok(()) => {
+                let _ = io.shutdown().await;
+                return Ended::Closed;
+            }
+            Err(_) => return Ended::Closed,
+        }
+    }
     // Made once for the connection, not per request: each would register with the runtime's
     // timers anew.
     let mut timer = std::pin::pin!(tokio::time::sleep(conn.settings.header_timeout));
@@ -107,11 +249,12 @@ pub(super) async fn serve(
             limit,
         };
         match respond(io, &mut watch, response, &method, version, keep_alive).await {
-            Ok(true) => {}
-            Ok(false) => {
+            Ok(Sent::Done(true)) => {}
+            Ok(Sent::Done(false)) => {
                 let _ = io.shutdown().await;
                 return Ended::Closed;
             }
+            Ok(Sent::Moved(pending)) => return Ended::Moved(buffer, pending),
             Err(_) => return Ended::Closed,
         }
     }
@@ -120,20 +263,20 @@ pub(super) async fn serve(
 /// Awaits `future` while reading what the client sends meanwhile into `buffer` (a pipelined
 /// request), up to `limit` bytes; `None` if the client closes the connection first.
 async fn watching<F: std::future::Future>(
-    io: &mut IdleIo<Linger>,
+    io: &mut impl Stream,
     buffer: &mut Vec<u8>,
     limit: usize,
     future: F,
 ) -> Option<F::Output> {
     let mut future = std::pin::pin!(future);
     // A client that updated keys the kernel cannot follow has not left: its response goes on.
-    let mut reading = !io.inner.key_updated();
+    let mut reading = !io.key_updated();
     loop {
         tokio::select! {
             biased;
             output = &mut future => return Some(output),
             read = io.read_buf(buffer), if reading && buffer.len() < limit => match read {
-                Ok(0) if io.inner.key_updated() => reading = false,
+                Ok(0) if io.key_updated() => reading = false,
                 Ok(0) | Err(_) => return None,
                 Ok(_) => {}
             },
@@ -156,7 +299,7 @@ enum Read {
 /// Reads the next request head into `buffer` and parses it, removing its bytes; anything this
 /// path does not serve is handed off with `buffer` intact.
 async fn read_head(
-    io: &mut IdleIo<Linger>,
+    io: &mut impl Stream,
     buffer: &mut Vec<u8>,
     conn: &Conn,
     phase: &PhaseWatch,
@@ -309,20 +452,28 @@ enum Framing {
     Close,
 }
 
-/// Writes `response`; whether the connection may serve another request.
+/// What became of a response.
+enum Sent {
+    /// It was sent; whether the connection may serve another request.
+    Done(bool),
+    /// The connection moved into the kernel to send it.
+    Moved(Box<Pending>),
+}
+
+/// Writes `response`, or moves the connection into the kernel to send it.
 ///
 /// # Errors
 ///
 /// A failed write, or a body that failed or did not match its length: the connection is to be
 /// dropped without another byte, so the client sees the body cut short.
 async fn respond(
-    io: &mut IdleIo<Linger>,
+    io: &mut impl Stream,
     watch: &mut Watch<'_>,
     response: crate::handler::Response,
     method: &Method,
     version: Version,
     keep_alive: bool,
-) -> io::Result<bool> {
+) -> io::Result<Sent> {
     let (mut parts, mut body) = response.into_parts();
     let status = parts.status;
     let declared = parts
@@ -371,6 +522,10 @@ async fn respond(
             }),
         _ => None,
     };
+    let span = match framing {
+        Framing::Length(len) => body.file_span().is_some_and(|(_, _, span)| span == len),
+        _ => false,
+    };
 
     match framing {
         Framing::None => {
@@ -385,24 +540,39 @@ async fn respond(
             }
             body.sent_elsewhere(len, true);
         }
-        Framing::Length(len) if body.file_span().is_some_and(|(_, _, span)| span == len) => {
-            let span = body
-                .file_span()
-                .map(|(file, start, len)| (Arc::clone(file), start, len));
-            io.write_all(&head).await?;
-            let sent = match span {
-                Some((file, start, len)) => send_file(io, &file, start, len).await,
-                None => Ok(0),
-            };
-            let complete = sent.as_ref().is_ok_and(|&sent| sent == len);
-            body.sent_elsewhere(*sent.as_ref().unwrap_or(&0), complete);
-            sent?;
+        Framing::Length(len) if span && io.in_user_space() && len >= *KERNEL_FROM => {
+            // Boxed, as below: a connection moves once.
+            Box::pin(io.move_to_kernel(watch.buffer)).await?;
+            return Ok(Sent::Moved(Box::new(Pending {
+                head,
+                body,
+                len,
+                keep_alive,
+            })));
+        }
+        Framing::Length(len) if span && !io.in_user_space() => {
+            send_span(io, head, body, len).await?;
         }
         // Boxed: a hit never sends frame by frame, and in place this future made every
         // request's state, copied as each is started, two fifths larger.
         framing => Box::pin(send_body(io, watch, head, &mut body, framing)).await?,
     }
-    Ok(keep_alive)
+    Ok(Sent::Done(keep_alive))
+}
+
+/// Writes `head`, then `body`, a file's span `len` long, with [`send_file`].
+async fn send_span(io: &mut impl Stream, head: Vec<u8>, body: Body, len: u64) -> io::Result<()> {
+    let span = body
+        .file_span()
+        .map(|(file, start, len)| (Arc::clone(file), start, len));
+    io.write_all(&head).await?;
+    let sent = match span {
+        Some((file, start, len)) => send_file(io, &file, start, len).await,
+        None => Ok(0),
+    };
+    let complete = sent.as_ref().is_ok_and(|&sent| sent == len);
+    body.sent_elsewhere(*sent.as_ref().unwrap_or(&0), complete);
+    sent.map(drop)
 }
 
 /// Sends a file body's span with `sendfile`; the bytes sent. Each window whose first and last
@@ -410,7 +580,7 @@ async fn respond(
 /// pool and written instead, so a cold file never stalls this thread on the disk (the read also
 /// brings the pages in, and the kernel reads ahead of a sequential reader).
 async fn send_file(
-    io: &mut IdleIo<Linger>,
+    io: &mut impl Stream,
     file: &Arc<File>,
     start: u64,
     len: u64,
@@ -440,7 +610,7 @@ async fn send_file(
 
 #[cfg(target_os = "linux")]
 async fn send_window(
-    io: &mut IdleIo<Linger>,
+    io: &mut impl Stream,
     file: &File,
     offset: &mut u64,
     count: usize,
@@ -449,7 +619,7 @@ async fn send_window(
 }
 
 #[cfg(not(target_os = "linux"))]
-async fn send_window(_: &mut IdleIo<Linger>, _: &File, _: &mut u64, _: usize) -> io::Result<usize> {
+async fn send_window(_: &mut impl Stream, _: &File, _: &mut u64, _: usize) -> io::Result<usize> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
@@ -477,7 +647,7 @@ fn cached(_: &File, _: u64) -> bool {
 /// Sends a body frame by frame, framed as `framing`, its head with the first frame when that
 /// is ready at once and small.
 async fn send_body(
-    io: &mut IdleIo<Linger>,
+    io: &mut impl Stream,
     watch: &mut Watch<'_>,
     head: Vec<u8>,
     body: &mut Body,
@@ -554,7 +724,7 @@ async fn send_body(
 
 /// Writes one frame of data, after `head` if it is still to go.
 async fn write_frame(
-    io: &mut IdleIo<Linger>,
+    io: &mut impl Stream,
     head: Option<Vec<u8>>,
     data: Bytes,
     framing: Framing,
@@ -574,7 +744,7 @@ async fn write_frame(
 }
 
 /// Writes every byte of `parts`, in order, with as few writes as the socket allows.
-async fn write_all_vectored(io: &mut IdleIo<Linger>, parts: &mut [&[u8]]) -> io::Result<()> {
+async fn write_all_vectored(io: &mut impl Stream, parts: &mut [&[u8]]) -> io::Result<()> {
     let mut first = 0;
     while first < parts.len() {
         if parts[first].is_empty() {

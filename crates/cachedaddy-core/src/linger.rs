@@ -70,9 +70,10 @@ pub(crate) struct Linger {
 #[cfg(target_os = "linux")]
 struct Kernel {
     counts: Arc<cachedaddy_tls::kernel::Counts>,
-    /// Bytes sent since the keys were installed, against the limits.
+    /// Bytes sent under the keys, against the limits: from the move, after as many as the
+    /// records rustls sent under them could hold.
     sent: u64,
-    /// Bytes received since then: a client counts what it sends against its own limit.
+    /// Bytes received so: a client counts what it sends against its own limit.
     received: u64,
     /// Whether its closing by a limit is counted.
     limited: bool,
@@ -163,11 +164,14 @@ impl Linger {
         connection: rustls::ServerConnection,
         counts: Arc<cachedaddy_tls::kernel::Counts>,
     ) -> io::Result<()> {
-        cachedaddy_tls::kernel::install(&self.stream, connection)?;
+        let (sent, received) = cachedaddy_tls::kernel::install(&self.stream, connection)?;
+        // Records rustls sent or received under these keys count as full ones, as much as
+        // they could have carried: never fewer bytes than went (the docs, *Kernel TLS*).
+        let full = |records: u64| records.saturating_mul(cachedaddy_tls::kernel::MAX_PLAINTEXT);
         self.kernel = Some(Box::new(Kernel {
             counts,
-            sent: 0,
-            received: 0,
+            sent: full(sent),
+            received: full(received),
             limited: false,
             notified: false,
             key_updated: false,

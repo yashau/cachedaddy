@@ -345,21 +345,24 @@ async fn with_kernel_tls_each_cipher_carries_every_size_whole() {
 }
 
 #[tokio::test]
-async fn a_request_sent_with_the_clients_finished_is_answered() {
-    // The client's request is written before its handshake ends, so it goes out in the same
-    // flight as its `Finished`; and that flight arrives in two parts, the request's record cut
-    // short a moment: the record begun must reach rustls whole, not be split between rustls and
-    // the kernel.
+async fn a_request_read_in_part_when_the_keys_move_is_answered() {
+    // The first request, for a file the connection moves into the kernel to send, is written
+    // before the handshake ends, so it goes out in the same flight as the client's `Finished`;
+    // a second follows in that flight, its record cut short a moment. The record begun when the
+    // keys move must reach rustls whole, not be split between rustls and the kernel, and what
+    // rustls decrypted of it is the next request.
     let name = "ktls-finished";
     let (server, roots) = start(name, true, KeyExchange::PqOnly);
     let config = client(roots, &[], &[b"http/1.1"]);
     let address = server.local;
-    let (head, body) = tokio::task::spawn_blocking(move || {
+    let responses = tokio::task::spawn_blocking(move || {
         let mut tcp = std::net::TcpStream::connect(address).unwrap();
+        // A response that never comes fails the test rather than hanging it.
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
         let mut tls = rustls::ClientConnection::new(config, name).unwrap();
         tls.writer()
-            .write_all(b"GET /file/1 HTTP/1.1\r\nhost: localhost\r\n\r\n")
+            .write_all(b"GET /file/3 HTTP/1.1\r\nhost: localhost\r\n\r\n")
             .unwrap();
         while tls.is_handshaking() {
             while tls.wants_write() {
@@ -370,6 +373,9 @@ async fn a_request_sent_with_the_clients_finished_is_answered() {
                 tls.process_new_packets().unwrap();
             }
         }
+        tls.writer()
+            .write_all(b"GET /file/1 HTTP/1.1\r\nhost: localhost\r\n\r\n")
+            .unwrap();
         let mut flight = Vec::new();
         while tls.wants_write() {
             tls.write_tls(&mut flight).unwrap();
@@ -379,28 +385,46 @@ async fn a_request_sent_with_the_clients_finished_is_answered() {
         std::thread::sleep(Duration::from_millis(200));
         tcp.write_all(&flight[cut..]).unwrap();
         let mut stream = rustls::Stream::new(&mut tls, &mut tcp);
-        let mut response = Vec::new();
+        let mut read = Vec::new();
         let mut chunk = [0u8; 16 << 10];
         loop {
-            let read = stream.read(&mut chunk).unwrap();
-            response.extend_from_slice(&chunk[..read]);
-            let end = response.windows(4).position(|w| w == b"\r\n\r\n");
-            if let Some(end) = end
-                && response.len() >= end + 4 + (10 << 10)
-            {
-                let body = response.split_off(end + 4);
-                return (String::from_utf8(response).unwrap(), body);
+            if let Some(responses) = responses(&read, 2) {
+                return responses;
             }
-            assert!(read > 0, "closed early");
+            let n = stream.read(&mut chunk).unwrap();
+            assert!(n > 0, "closed early");
+            read.extend_from_slice(&chunk[..n]);
         }
     })
     .await
     .unwrap();
-    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
-    assert!(body == content(10 << 10));
+    for ((head, body), len) in responses.iter().zip([(1 << 20) + 7, 10 << 10]) {
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(*body == content(len), "{len} bytes expected");
+    }
     let counts = Counts::for_listener(name);
     let moved = u64::from(support().why_unavailable().is_none());
     eventually(|| counts.connections() == moved).await;
+}
+
+/// The first `n` responses in `read`, heads and bodies (by their lengths), once they are in.
+fn responses(mut read: &[u8], n: usize) -> Option<Vec<(String, Vec<u8>)>> {
+    let mut responses = Vec::new();
+    while responses.len() < n {
+        let end = read.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+        let head = String::from_utf8(read[..end].to_vec()).unwrap();
+        let len: usize = head
+            .lines()
+            .find_map(|line| {
+                let line = line.to_ascii_lowercase();
+                line.strip_prefix("content-length: ")?.trim().parse().ok()
+            })
+            .unwrap_or(0);
+        let body = read.get(end..end + len)?.to_vec();
+        read = &read[end + len..];
+        responses.push((head, body));
+    }
+    Some(responses)
 }
 
 #[tokio::test]
@@ -446,14 +470,20 @@ async fn past_its_limits_a_kernel_tls_connection_closes_counted() {
 async fn the_server_ends_a_connection_with_close_notify() {
     let name = "ktls-close-notify";
     let (server, roots) = start(name, true, KeyExchange::PqOnly);
-    let mut stream = connect(&server, client(roots, &[], &[b"http/1.1"])).await;
-    let (head, body) = get(&mut stream, "/close").await.unwrap();
-    assert!(head.contains("connection: close"), "{head}");
-    assert_eq!(body, b"ok");
-    // rustls reports an end without close_notify as an error (UnexpectedEof).
-    let mut rest = Vec::new();
-    let read = stream.read_to_end(&mut rest).await;
-    assert!(matches!(read, Ok(0)), "{read:?}");
+    // In rustls, and after a file has moved the connection into the kernel.
+    for first in [None, Some("/file/2")] {
+        let mut stream = connect(&server, client(roots.clone(), &[], &[b"http/1.1"])).await;
+        if let Some(path) = first {
+            get(&mut stream, path).await.unwrap();
+        }
+        let (head, body) = get(&mut stream, "/close").await.unwrap();
+        assert!(head.contains("connection: close"), "{head}");
+        assert_eq!(body, b"ok");
+        // rustls reports an end without close_notify as an error (UnexpectedEof).
+        let mut rest = Vec::new();
+        let read = stream.read_to_end(&mut rest).await;
+        assert!(matches!(read, Ok(0)), "{first:?}: {read:?}");
+    }
 }
 
 #[tokio::test]
@@ -464,12 +494,20 @@ async fn a_client_key_update_ends_the_connection_and_is_counted() {
     let name = "ktls-key-update";
     let (server, roots) = start(name, true, KeyExchange::PqOnly);
     let mut stream = connect(&server, client(roots.clone(), &[], &[b"http/1.1"])).await;
+    // In rustls, which follows it, a KeyUpdate changes nothing.
     let (_, body) = get(&mut stream, "/file/1").await.unwrap();
     assert!(body == content(10 << 10));
     stream.get_mut().1.refresh_traffic_keys().unwrap();
+    let (_, body) = get(&mut stream, "/file/1").await.unwrap();
+    assert!(body == content(10 << 10));
+    let counts = Counts::for_listener(name);
+    assert_eq!(counts.closes(Close::KeyUpdate), 0);
+    // In the kernel, which cannot, it ends the connection.
+    let (_, body) = get(&mut stream, "/file/2").await.unwrap();
+    assert!(body == content(100 << 10));
+    stream.get_mut().1.refresh_traffic_keys().unwrap();
     let after = get(&mut stream, "/file/1").await;
     assert!(after.is_err(), "answered after a KeyUpdate: {after:?}");
-    let counts = Counts::for_listener(name);
     eventually(|| counts.closes(Close::KeyUpdate) == 1).await;
     // The client reconnects.
     let mut again = connect(&server, client(roots, &[], &[b"http/1.1"])).await;
@@ -490,12 +528,13 @@ async fn a_key_update_during_a_response_lets_it_finish_then_ends_the_connection(
     }
 }
 
-/// A `KeyUpdate` while `path` is being answered: the answer arrives whole, then the connection
-/// ends.
+/// A `KeyUpdate` while `path` is being answered by a connection in the kernel: the answer
+/// arrives whole, then the connection ends.
 async fn key_update_during(name: &str, path: &str) {
     let (server, roots) = start(name, true, KeyExchange::PqOnly);
-    // A small receive buffer, and nothing read until the KeyUpdate has gone out: the server
-    // meets it with most of the 4 MiB body still to send or unsent in its socket.
+    // A small receive buffer, and nothing read until the KeyUpdate has gone out but the start of
+    // the response: the server meets it with most of the 4 MiB body still to send or unsent in
+    // its socket.
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
     socket.set_recv_buffer_size(16 << 10).unwrap();
     let tcp = socket.connect(server.local).await.unwrap();
@@ -504,10 +543,15 @@ async fn key_update_during(name: &str, path: &str) {
         .connect(localhost, tcp)
         .await
         .unwrap();
+    // A file moves the connection into the kernel.
+    let (_, body) = get(&mut stream, "/file/2").await.unwrap();
+    assert!(body == content(100 << 10));
     stream
         .write_all(format!("GET {path} HTTP/1.1\r\nhost: localhost\r\n\r\n").as_bytes())
         .await
         .unwrap();
+    let mut start = [0u8; 1];
+    stream.read_exact(&mut start).await.unwrap();
     stream.get_mut().1.refresh_traffic_keys().unwrap();
     // Records under the new keys follow, which the kernel cannot read: they must not cost the
     // response its tail.
@@ -517,7 +561,9 @@ async fn key_update_during(name: &str, path: &str) {
         .unwrap();
     stream.flush().await.unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let (_, body) = read_response(&mut stream).await.unwrap();
+    let (_, body) = read_response(&mut tokio::io::AsyncReadExt::chain(&start[..], &mut stream))
+        .await
+        .unwrap();
     assert!(
         body == content((4 << 20) + 4093),
         "{path}: the response was cut"
@@ -552,7 +598,7 @@ async fn http2_and_tls12_stay_in_user_space_counted() {
 }
 
 #[tokio::test]
-async fn only_a_connection_the_kernel_encrypts_moves_to_a_worker() {
+async fn a_connection_moves_into_the_kernel_and_to_a_worker_at_its_first_large_file() {
     if !kernel_here("workers") {
         return;
     }
@@ -565,9 +611,21 @@ async fn only_a_connection_the_kernel_encrypts_moves_to_a_worker() {
     let _h2 = connect(&server, client(roots.clone(), &[], &[b"h2"])).await;
     eventually(|| counts.fallbacks(Fallback::Http2) == 1).await;
     assert_eq!(open(), 0);
+    // HTTP/1 stays in rustls, and on the shared runtime, while its files are small.
     let mut h1 = connect(&server, client(roots, &[], &[b"http/1.1"])).await;
+    for i in [0, 1, 0] {
+        let (_, body) = get(&mut h1, &format!("/file/{i}")).await.unwrap();
+        assert!(body == content(SIZES[i]));
+    }
+    assert_eq!(counts.connections(), 0);
+    assert_eq!(open(), 0);
     let (_, body) = get(&mut h1, "/file/2").await.unwrap();
     assert!(body == content(100 << 10));
+    assert_eq!(counts.connections(), 1);
+    assert_eq!(open(), 1);
+    // And stays there.
+    let (_, body) = get(&mut h1, "/file/1").await.unwrap();
+    assert!(body == content(10 << 10));
     assert_eq!(counts.connections(), 1);
     assert_eq!(open(), 1);
     drop(h1);

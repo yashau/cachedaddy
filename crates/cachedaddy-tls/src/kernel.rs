@@ -21,6 +21,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+/// The most plaintext a TLS 1.3 record carries (RFC 8446, *Record Layer*).
+pub const MAX_PLAINTEXT: u64 = 1 << 14;
+
 /// Bytes a kernel TLS connection may send before the response that follows is its last
 /// (`connection: close`): 64 GiB, below the point (128 GiB by default) at which a Java client
 /// asks for a `KeyUpdate`, which would end the connection mid-way.

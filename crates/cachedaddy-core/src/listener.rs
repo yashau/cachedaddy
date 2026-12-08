@@ -496,17 +496,7 @@ impl Connection {
             _held: self.held,
         };
         let Some(tls) = &settings.tls else {
-            let conn = conn(false);
-            plain(
-                stream,
-                Vec::new(),
-                None,
-                conn,
-                self.service,
-                self.phase,
-                place,
-            )
-            .await;
+            plain(stream, conn(false), self.service, self.phase, place).await;
             return;
         };
         let setup = tokio::time::timeout(settings.header_timeout, setup(stream, tls));
@@ -531,22 +521,20 @@ impl Connection {
                 let service = Arc::clone(&self.service);
                 hyper_serve(io, http2, conn(true), service, &self.phase, self.peer).await;
             }
-            Ready::Kernel(stream, seen, alpn) => {
-                let http2 = alpn.map(|_| false);
-                let conn = conn(true);
-                plain(stream, seen, http2, conn, self.service, self.phase, place).await;
+            Ready::Lazy(stream, http2) => {
+                plain::tls(stream, http2, conn(true), self.service, self.phase, place).await;
             }
         }
     }
 }
 
-/// A TLS connection after its handshake: served by hyper over rustls (HTTP/2 by ALPN), or with
-/// its records in the kernel, as a plain one ([`plain`]): the plaintext rustls read already, and
+/// A TLS connection after its handshake: served by hyper over rustls (HTTP/2 by ALPN), or, one
+/// the kernel can take, by the core's own HTTP/1 path until it moves ([`plain::tls`]), with
 /// whether ALPN agreed HTTP/2, if it agreed anything.
 enum Ready {
     Hyper(Prefixed<Box<dyn Io>>, bool),
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    Kernel(IdleIo<Linger>, Vec<u8>, Option<bool>),
+    Lazy(kernel::Lazy, Option<bool>),
 }
 
 /// Serves the rest of a connection with hyper.
@@ -580,17 +568,11 @@ async fn hyper_serve(
     }
 }
 
-/// The TLS handshake, then the connection's records into the kernel where it can take them,
-/// else the protocol: by ALPN, or by the first bytes.
+/// The TLS handshake, then the core's own HTTP/1 path for a connection the kernel can take,
+/// else hyper, the protocol by ALPN or by the first bytes.
 async fn setup(stream: IdleIo<Linger>, tls: &Tls) -> io::Result<Ready> {
     let support = cachedaddy_tls::kernel::support();
-    // Read a record at a time only for a connection that may move.
-    let bounded = tls.kernel.is_some() && support.why_unavailable().is_none();
-    let mut stream = match tls
-        .acceptor
-        .accept(kernel::Records::new(stream, bounded))
-        .await
-    {
+    let stream = match tls.acceptor.accept(kernel::Records::new(stream)).await {
         Ok(stream) => stream,
         Err(error) => {
             if tls.handshakes.failed(&error) {
@@ -607,13 +589,15 @@ async fn setup(stream: IdleIo<Linger>, tls: &Tls) -> io::Result<Ready> {
     if let Some(counts) = &tls.kernel {
         match cachedaddy_tls::kernel::eligible(support, stream.get_ref().1) {
             #[cfg(target_os = "linux")]
-            Ok(()) => return kernel::into_kernel(stream, Arc::clone(counts), alpn).await,
+            Ok(()) => {
+                let lazy = kernel::Lazy::new(stream, Arc::clone(counts));
+                return Ok(Ready::Lazy(lazy, alpn.map(|_| false)));
+            }
             #[cfg(not(target_os = "linux"))]
             Ok(()) => {}
             Err(why) => counts.fell_back(why),
         }
     }
-    stream.get_mut().0.unbound();
     let mut io: Box<dyn Io> = Box::new(stream);
     if let Some(http2) = alpn {
         return Ok(Ready::Hyper(Prefixed::new(Vec::new(), io), http2));
@@ -753,13 +737,6 @@ impl<T> IdleIo<T> {
                 .as_mut()
                 .reset(Instant::now() + self.timeout.saturating_sub(idle));
         }
-    }
-}
-
-impl IdleIo<Linger> {
-    /// [`Linger::spent`]: whether the next response should be the connection's last.
-    pub(crate) fn spent(&mut self) -> bool {
-        self.inner.spent()
     }
 }
 
