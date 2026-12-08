@@ -186,5 +186,5 @@ such a VM (4 vCPUs, the cachedaddy servers pinned to them, 32 curl clients on an
 
 In a profile of the TLS hits, AES-GCM's share of the server's samples falls from 26% (aws-lc-rs's
 one-block AES-NI code) to 17% (*ring*'s VAES code); the rest is the kernel's copies into socket
-buffers and its zeroing of the pages it allocates for them. A TLS hit is encrypted in user space:
-it has neither `sendfile` nor kernel TLS.
+buffers and its zeroing of the pages it allocates for them. These hits were encrypted in user
+space, without `sendfile`: the measurements predate [kernel TLS](/network/kernel-tls).

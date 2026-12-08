@@ -84,16 +84,22 @@ is loaded, and its `TlsCurrTxSw` and `TlsCurrRxSw` count the connections the ker
   client reading to the end sees a clean end. A client's own `close_notify` is the end of its
   stream; any other alert from it ends the connection.
 - **KeyUpdate:** the kernel decrypts with the keys it was given and cannot derive the next ones
-  (rustls hands over keys, not the secret they come from). A client that updates its keys ends the
-  connection, counted in `cachedaddy.tls.kernel.closes{reason="key-update"}`, and reconnects;
-  HTTP clients retry a GET on a closed keep-alive connection. Clients update keys rarely: Java's
-  (Maven, Gradle) after 128 GiB received on one connection by default (`jdk.tls.keyLimits`), most
-  others only near their own sending limit, which a client that downloads never reaches.
+  (rustls hands over keys, not the secret they come from). After a client's KeyUpdate nothing more
+  can be read: the response under way still goes out whole, then the connection closes, counted in
+  `cachedaddy.tls.kernel.closes{reason="key-update"}`, and the client reconnects; HTTP clients
+  retry a GET on a closed keep-alive connection. The close waits until the client has acknowledged
+  every byte, since closing over its unread records would reset the connection. A request body
+  still arriving when the client updates its keys cannot be read, and that request fails, as does
+  a response hyper is sending (anything but a GET or HEAD the core's own HTTP/1 path answers).
+  Clients update keys rarely: Java's (Maven, Gradle) once 128 GiB is encrypted under one key in
+  either direction by default (`jdk.tls.keyLimits` in `java.security`, AES-GCM and
+  ChaCha20-Poly1305 alike), most others only near their own sending limit, which a client that
+  downloads never reaches.
 - **The limits of one key:** the kernel neither counts records nor rekeys. AES-GCM is safe for
   about 2^24.5 full records (some 389 GB) under one key (RFC 8446, *Limits on Key Usage*), so a
-  connection that has sent 64 GiB ends after the response under way (`connection: close`), below
-  Java's 128 GiB, and one that reaches 256 GiB within a single response is cut. Both are counted
-  as `cachedaddy.tls.kernel.closes{reason="limit"}`.
+  connection that has sent or received 64 GiB ends after the response under way
+  (`connection: close`), below Java's 128 GiB, and one that sends 256 GiB within a single response
+  is cut. Both are counted as `cachedaddy.tls.kernel.closes{reason="limit"}`.
 - **Draining and handover:** a connection in the kernel drains and lingers as a plain one does
   ([*Shutdown*](/operations/shutdown)); during a [handover](/operations/handover) the old process
   keeps serving the connections it holds, kernel TLS or not, until they finish.

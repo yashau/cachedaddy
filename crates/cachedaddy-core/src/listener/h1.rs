@@ -126,11 +126,14 @@ async fn watching<F: std::future::Future>(
     future: F,
 ) -> Option<F::Output> {
     let mut future = std::pin::pin!(future);
+    // A client that updated keys the kernel cannot follow has not left: its response goes on.
+    let mut reading = !io.inner.key_updated();
     loop {
         tokio::select! {
             biased;
             output = &mut future => return Some(output),
-            read = io.read_buf(buffer), if buffer.len() < limit => match read {
+            read = io.read_buf(buffer), if reading && buffer.len() < limit => match read {
+                Ok(0) if io.inner.key_updated() => reading = false,
                 Ok(0) | Err(_) => return None,
                 Ok(_) => {}
             },

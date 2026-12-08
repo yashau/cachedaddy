@@ -23,9 +23,12 @@
 //! is read: one read of the table serves every connection waiting at the time. Elsewhere than
 //! Linux nothing is waited for: the loss is a Linux network namespace's.
 //!
-//! It waits only while the listener drains, the one time the process may exit next. A connection
-//! that closes while serving (a client's `Connection: close`) leaves its last bytes to the kernel
-//! as before, with no table to read on every close.
+//! It waits only while the listener drains, the one time the process may exit next, and after a
+//! client's TLS `KeyUpdate` on a connection the kernel encrypts: the client's records under its new
+//! keys lie unread, and closing over unread bytes resets the connection, losing what is unsent
+//! (the docs, *Kernel TLS*). A connection that closes while serving (a client's
+//! `Connection: close`) leaves its last bytes to the kernel as before, with no table to read on
+//! every close.
 
 use std::collections::HashMap;
 use std::future::Future as _;
@@ -69,8 +72,12 @@ struct Kernel {
     counts: Arc<cachedaddy_tls::kernel::Counts>,
     /// Bytes sent since the keys were installed, against the limits.
     sent: u64,
+    /// Bytes received since then: a client counts what it sends against its own limit.
+    received: u64,
     /// Whether its closing by a limit is counted.
     limited: bool,
+    /// Whether the client updated its keys: nothing more can be read (the docs, *Kernel TLS*).
+    key_updated: bool,
     /// Whether `close_notify` was sent (or could not be).
     notified: bool,
 }
@@ -120,37 +127,56 @@ impl Linger {
         self.kernel = Some(Box::new(Kernel {
             counts,
             sent: 0,
+            received: 0,
             limited: false,
             notified: false,
+            key_updated: false,
         }));
         Ok(())
     }
 
-    /// As if the kernel encrypted this connection and it had sent `sent` bytes, for the tests
-    /// of the limits.
+    /// As if the kernel encrypted this connection and it had sent `sent` bytes and received
+    /// `received`, for the tests of the limits.
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn pretend_kernel_tls(
         &mut self,
         counts: Arc<cachedaddy_tls::kernel::Counts>,
         sent: u64,
+        received: u64,
     ) {
         self.kernel = Some(Box::new(Kernel {
             counts,
             sent,
+            received,
             limited: false,
             // A pretend connection has no keys to send an alert under.
             notified: true,
+            key_updated: false,
         }));
     }
 
-    /// Whether this connection has sent as much as its keys should carry
-    /// ([`cachedaddy_tls::kernel::SOFT_LIMIT`]), so its next response should be its last. Counted
-    /// once, when it first says so.
+    /// Whether the client updated its TLS keys, which the kernel cannot follow: reads end, and
+    /// the response under way is the connection's last.
+    pub(crate) fn key_updated(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(kernel) = &self.kernel {
+            return kernel.key_updated;
+        }
+        false
+    }
+
+    /// Whether this connection's next response should be its last: the client updated its keys,
+    /// or it sent or received as much as its keys should carry
+    /// ([`cachedaddy_tls::kernel::SOFT_LIMIT`]; counted once, when it first says so).
     pub(crate) fn spent(&mut self) -> bool {
         #[cfg(target_os = "linux")]
-        if let Some(kernel) = &mut self.kernel
-            && kernel.sent >= cachedaddy_tls::kernel::SOFT_LIMIT
-        {
+        if let Some(kernel) = &mut self.kernel {
+            if kernel.key_updated {
+                return true;
+            }
+            if kernel.sent.max(kernel.received) < cachedaddy_tls::kernel::SOFT_LIMIT {
+                return false;
+            }
             if !kernel.limited {
                 kernel.limited = true;
                 kernel.counts.closed(cachedaddy_tls::kernel::Close::Limit);
@@ -224,6 +250,9 @@ impl Linger {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         use cachedaddy_tls::kernel::{Close, Received, receive};
+        if self.key_updated() {
+            return Poll::Ready(Ok(()));
+        }
         loop {
             ready!(self.stream.poll_read_ready(cx))?;
             let stream = &self.stream;
@@ -237,18 +266,21 @@ impl Linger {
             return Poll::Ready(match received {
                 Received::Data(n) => {
                     buf.advance(n);
+                    if let Some(kernel) = &mut self.kernel {
+                        kernel.received += n as u64;
+                    }
                     Ok(())
                 }
                 Received::Closed => Ok(()),
+                // The end of what can be read: what follows is under keys the kernel lacks. The
+                // response under way still goes out whole; the client reconnects for the next.
                 Received::KeyUpdate => {
-                    if let Some(kernel) = &self.kernel {
+                    if let Some(kernel) = &mut self.kernel {
+                        kernel.key_updated = true;
                         kernel.counts.closed(Close::KeyUpdate);
                     }
-                    Err(io::Error::new(
-                        io::ErrorKind::ConnectionAborted,
-                        "the client updated its TLS keys, which kernel TLS cannot follow; it \
-                         reconnects",
-                    ))
+                    debug!("the client updated its TLS keys, which kernel TLS cannot follow");
+                    Ok(())
                 }
                 Received::Alert(description) => Err(io::Error::new(
                     io::ErrorKind::ConnectionAborted,
@@ -338,7 +370,10 @@ impl AsyncWrite for Linger {
                     #[cfg(target_os = "linux")]
                     ready!(this.poll_close_notify(cx));
                     let draining = this.phase.now() != Phase::Running;
-                    let socket = draining.then(|| Socket::of(&this.stream)).flatten();
+                    // After a KeyUpdate the client's next records lie unread, and closing over
+                    // them resets the connection, losing what is still unsent: wait for it too.
+                    let wait = draining || this.key_updated();
+                    let socket = wait.then(|| Socket::of(&this.stream)).flatten();
                     // Nothing in flight (an idle keep-alive connection): close at once, without
                     // waiting for the FIN's own acknowledgement.
                     let queued = socket.as_ref().map(|socket| socket.queued(this.written));

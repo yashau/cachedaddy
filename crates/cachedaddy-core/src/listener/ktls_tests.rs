@@ -18,8 +18,9 @@ use cachedaddy_tls::kernel::{Close, Counts, Fallback, support};
 /// and large, odd to end mid-page.
 const SIZES: [u64; 5] = [0, 10 << 10, 100 << 10, (1 << 20) + 7, (4 << 20) + 4093];
 
-/// Answers `/file/<n>` with the `n`th of [`SIZES`] (bytes `i % 251`) from a file, and anything
-/// else with `ok`; `/close` with `connection: close`.
+/// Answers `/file/<n>` with the `n`th of [`SIZES`] (bytes `i % 251`) from a file, `/stream/<n>`
+/// with the same bytes streamed in 64 KiB chunks, and anything else with `ok`; `/close` with
+/// `connection: close`.
 struct Files {
     files: Vec<(Arc<std::fs::File>, u64)>,
     _dir: tempfile::TempDir,
@@ -52,8 +53,23 @@ impl Service for Files {
             .strip_prefix("/file/")
             .and_then(|i| self.files.get(i.parse::<usize>().ok()?))
             .map(|(file, len)| (Arc::clone(file), *len));
+        let streamed = path
+            .strip_prefix("/stream/")
+            .and_then(|i| SIZES.get(i.parse::<usize>().ok()?).copied());
         Box::pin(async move {
-            if let Some((file, len)) = file {
+            if let Some(len) = streamed {
+                let chunks: std::collections::VecDeque<_> = content(len)
+                    .chunks(64 << 10)
+                    .map(|chunk| Ok(bytes::Bytes::copy_from_slice(chunk)))
+                    .collect();
+                let mut response = http::Response::new(Body::stream(
+                    cachedaddy_api::ByteStream::new(Chunks(chunks, 0)),
+                ));
+                response
+                    .headers_mut()
+                    .insert(http::header::CONTENT_LENGTH, len.into());
+                response
+            } else if let Some((file, len)) = file {
                 let mut response = http::Response::new(Body::file(file, 0, len, Box::new(())));
                 response
                     .headers_mut()
@@ -69,6 +85,29 @@ impl Service for Files {
                 response
             }
         })
+    }
+}
+
+/// A streamed body's chunks, in order, each after a wait (as an upstream's arrive), so that the
+/// connection is read meanwhile.
+struct Chunks(std::collections::VecDeque<io::Result<bytes::Bytes>>, u8);
+
+impl cachedaddy_api::Stream for Chunks {
+    type Item = io::Result<bytes::Bytes>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        // Not ready the first two times it is asked: once when the frame is first looked for,
+        // once while the connection is read beside the wait.
+        self.1 += 1;
+        if self.1 <= 2 {
+            cx.waker().wake_by_ref();
+            return std::task::Poll::Pending;
+        }
+        self.1 = 0;
+        std::task::Poll::Ready(self.0.pop_front())
     }
 }
 
@@ -358,7 +397,7 @@ async fn past_its_limits_a_kernel_tls_connection_closes_counted() {
     let name = "ktls-limits";
     let counts = Counts::for_listener(name);
     let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let _client = std::net::TcpStream::connect(socket.local_addr().unwrap()).unwrap();
+    let mut client = std::net::TcpStream::connect(socket.local_addr().unwrap()).unwrap();
     let (accepted, _) = socket.accept().unwrap();
     accepted.set_nonblocking(true).unwrap();
     let phases = phase::Phases::new();
@@ -369,17 +408,27 @@ async fn past_its_limits_a_kernel_tls_connection_closes_counted() {
     );
     assert!(!linger.spent(), "a plain connection is never spent");
 
-    linger.pretend_kernel_tls(Arc::clone(&counts), cachedaddy_tls::kernel::SOFT_LIMIT - 1);
+    let soft = cachedaddy_tls::kernel::SOFT_LIMIT;
+    linger.pretend_kernel_tls(Arc::clone(&counts), soft - 1, 0);
     assert!(!linger.spent());
     linger.write_all(b"x").await.unwrap();
     assert!(linger.spent(), "the next response is the last");
     assert!(linger.spent());
     assert_eq!(counts.closes(Close::Limit), 1, "counted once");
 
-    linger.pretend_kernel_tls(Arc::clone(&counts), cachedaddy_tls::kernel::HARD_LIMIT);
+    // What the client sends counts too: it updates its keys by what it has sent.
+    linger.pretend_kernel_tls(Arc::clone(&counts), 0, soft - 1);
+    assert!(!linger.spent());
+    client.write_all(b"y").unwrap();
+    let mut byte = [0u8; 1];
+    linger.read_exact(&mut byte).await.unwrap();
+    assert!(linger.spent(), "the next response is the last");
+    assert_eq!(counts.closes(Close::Limit), 2);
+
+    linger.pretend_kernel_tls(Arc::clone(&counts), cachedaddy_tls::kernel::HARD_LIMIT, 0);
     let error = linger.write_all(b"x").await.unwrap_err();
     assert!(error.to_string().contains("TLS keys"), "{error}");
-    assert_eq!(counts.closes(Close::Limit), 2);
+    assert_eq!(counts.closes(Close::Limit), 3);
 }
 
 #[tokio::test]
@@ -415,6 +464,57 @@ async fn a_client_key_update_ends_the_connection_and_is_counted() {
     let mut again = connect(&server, client(roots, &[], &[b"http/1.1"])).await;
     let (_, body) = get(&mut again, "/file/1").await.unwrap();
     assert!(body == content(10 << 10));
+}
+
+#[tokio::test]
+async fn a_key_update_during_a_response_lets_it_finish_then_ends_the_connection() {
+    if !kernel_here("key update during a response") {
+        return;
+    }
+    for (name, path) in [
+        ("ktls-key-update-file", "/file/4"),
+        ("ktls-key-update-stream", "/stream/4"),
+    ] {
+        key_update_during(name, path).await;
+    }
+}
+
+/// A `KeyUpdate` while `path` is being answered: the answer arrives whole, then the connection
+/// ends.
+async fn key_update_during(name: &str, path: &str) {
+    let (server, roots) = start(name, true, KeyExchange::PqOnly);
+    // A small receive buffer, and nothing read until the KeyUpdate has gone out: the server
+    // meets it with most of the 4 MiB body still to send or unsent in its socket.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(16 << 10).unwrap();
+    let tcp = socket.connect(server.local).await.unwrap();
+    let localhost = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let mut stream = tokio_rustls::TlsConnector::from(client(roots, &[], &[b"http/1.1"]))
+        .connect(localhost, tcp)
+        .await
+        .unwrap();
+    stream
+        .write_all(format!("GET {path} HTTP/1.1\r\nhost: localhost\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    stream.get_mut().1.refresh_traffic_keys().unwrap();
+    // Records under the new keys follow, which the kernel cannot read: they must not cost the
+    // response its tail.
+    stream
+        .write_all(b"GET /file/1 HTTP/1.1\r\nhost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    stream.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (_, body) = read_response(&mut stream).await.unwrap();
+    assert!(
+        body == content((4 << 20) + 4093),
+        "{path}: the response was cut"
+    );
+    let counts = Counts::for_listener(name);
+    eventually(|| counts.closes(Close::KeyUpdate) == 1).await;
+    let after = read_response(&mut stream).await;
+    assert!(after.is_err(), "answered after a KeyUpdate: {after:?}");
 }
 
 #[tokio::test]
