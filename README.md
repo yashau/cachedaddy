@@ -93,17 +93,32 @@ proxy on the same machine.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/perf-dark.svg">
-  <img src="docs/assets/perf-light.svg" alt="Warm hits over plain HTTP, throughput per CPU-second, nginx as a caching proxy at 100% and cachedaddy as a share of it: 1000 MB file 98% with 1 stream and 95% with 32; a CI-shaped mix of sizes 88%; 10 KiB files 104% with 1 client and 96% with 32" width="580">
+  <img src="docs/assets/perf-light.svg" alt="Warm hits, throughput per CPU-second, each case scaled to nginx as a caching proxy over plain HTTP at 100%. Plain HTTP, cachedaddy: 1000 MB file 99% with 1 stream and 96% with 32; a CI-shaped mix of sizes 87%; 10 KiB files 101% with 1 client and 94% with 32. TLS 1.3 with X25519MLKEM768 and AES-256-GCM, the nginx cache, the nginx cache with kernel TLS and cachedaddy: 1000 MB file, 1 stream, 3.9%, 11% and 8.1%; 32 streams, 4.7%, 11% and 8.6%; the mix, 5.6%, 13% and 10%; 10 KiB files, 1 client, 76%, 66% and 78%; 32 clients, 80%, 66% and 73%" width="580">
 </picture>
 
 The chart compares cachedaddy with nginx doing the same job: a caching reverse proxy in front of
 the same origin, every measured response a cache HIT, and a JSON access line per request to the
-journal, as cachedaddy writes its own.¹ On large files and on small ones the two are on par
-(95 to 104%, within how much the runs move), and on the CI-shaped mix of sizes cachedaddy does
-about 89% of the nginx cache's work per CPU-second. Both are pinned to the same 4 CPUs of one
-machine, and each bar is throughput per CPU-second over plain HTTP, the average of three runs of
-five alternating rounds on the [reference setup](tests/load/README.md#reference-setup-for-the-nginx-comparison)
-([tests/load/ab.sh](tests/load/ab.sh)). Method, the runs' ranges and raw numbers:
+journal, as cachedaddy writes its own.¹ Each case is scaled to the nginx cache over plain HTTP,
+so the TLS bars also show what TLS costs each server.
+
+- **Plain HTTP:** the two are on par on large files and on 10 KiB files with one client (96 to
+  101%, within how much the runs move). With 32 clients on 10 KiB files, cachedaddy does about
+  94% of the nginx cache's work per CPU-second, and on the CI-shaped mix of sizes about 88%.
+- **TLS** (the same on both: TLS 1.3, X25519MLKEM768, AES-256-GCM, one certificate)**:**
+  cachedaddy has no kernel TLS; it encrypts in user space. Against the nginx cache encrypting in
+  user space too, cachedaddy does about 1.8 to 2 times the work per CPU-second on large files and
+  on the mix.² On 10 KiB files they are on par with one client, and the nginx cache is ahead with
+  32 (cachedaddy at about 91%).
+- **TLS, nginx with kernel TLS:** with kernel TLS (`sendfile` over TLS, nginx's best case), the
+  nginx cache leads on large files and on the mix, where cachedaddy does 71 to 78% of its work.
+  cachedaddy leads on 10 KiB files, at 111 to 119%, because kernel TLS costs nginx more per small
+  response than its own encryption does.
+
+Both servers are pinned to the same 4 CPUs of one machine, and every run is five alternating
+rounds on the [reference setup](tests/load/README.md#reference-setup-for-the-nginx-comparison)
+([tests/load/ab.sh](tests/load/ab.sh)). The plain HTTP bars average six runs from two sessions
+with the same binary, and the TLS bars average three runs that measured all three servers
+together. Method, the runs' ranges and raw numbers:
 [Performance](docs/src/content/docs/concepts/performance.mdx).
 
 <sub>¹ Per hit, nginx parses the request, looks its cache key up in shared memory, opens the cached
@@ -111,7 +126,10 @@ file, sends the stored head and the body with `sendfile`, and writes the access 
 parses the request, routes it to its cache and protocol, looks the entry up and checks its
 freshness, pins it and records the read for eviction, sends the head and the body with `sendfile`
 from a file it keeps open, records a metric point, and writes the access line. Neither checks a
-digest on a hit.</sub>
+digest on a hit.<br>
+² Without kernel TLS, OpenSSL writes each 16 KB record with its own system call, three times as
+many as cachedaddy makes per GB. On this CPU model, OpenSSL's AES-256-GCM also seals at about
+two thirds of the rate of the code cachedaddy uses. Both are measured on the Performance page.</sub>
 
 ## 📈 Built for ops
 

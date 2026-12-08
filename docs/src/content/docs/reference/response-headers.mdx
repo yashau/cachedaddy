@@ -46,7 +46,7 @@ A request that waited on a revalidation or a fetch another request led gets the 
 
 **One member only.** Upstream's own `Cache-Status` is not passed on (an entry keeps a fixed set of upstream fields), so the field describes this cache alone. Replicas all identify as `cachedaddy`: they are one cache, and `collapsed` says when another replica's fetch answered.
 
-**Cost.** The head an entry's hits share already carries `cachedaddy; hit`, so a hit adds no field to its copy of it: no allocation and no lookup, only the field's 31 bytes on the wire. Any other answer from the entry has the value replaced; only an answer that went upstream formats one, beside the round trip it made. Nothing is done per chunk of a body, and `sendfile` and kernel TLS are used as before.
+**Cost.** The head an entry's hits share already carries `cachedaddy; hit`, so a hit adds no field to its copy of it: no allocation and no lookup, only the field's 31 bytes on the wire. Any other answer from the entry has the value replaced; only an answer that went upstream formats one, beside the round trip it made. Nothing is done per chunk of a body, and a plain HTTP/1 hit still goes out with `sendfile`.
 
 **When to turn it off.** The field tells any client of the cache whether someone else fetched an object recently, which a client could otherwise only guess from timing. RFC 9211 (section 6) names omitting the field as the remedy where that matters, such as a cache shared by clients that should not learn of each other's downloads: set `cache_status = false`.
 

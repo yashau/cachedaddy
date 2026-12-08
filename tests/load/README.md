@@ -14,7 +14,7 @@ hosts up with [tests/lab](../lab/README.md) first.
 | [s3-fill.sh](s3-fill.sh) (one host, all local: run it on a disposable test or build machine) | cold fills on the S3 store against a local RustFS, plain HTTP or TLS (`S3FILL_TLS=1`): cachedaddy's CPU seconds per GB from the request until the object is in the bucket, and with `S3FILL_PROFILE=1` the hottest functions | 3 | about a minute for 4 x 1 GiB |
 | [profile.sh](profile.sh) | a CPU profile of any running unit under its load: the hottest functions and a flame graph; with `LOAD_PROFILE_EXPECT="h1::serve sendfile"` (a plain-HTTP warm hit) it fails when those frames are missing, so a profile of an older binary or another path is not taken for the hit path; with `LOAD_PROFILE_CPUS` it records every process on the CPUs a server is pinned to, kernel included, and counts cycles, instructions, system calls and context switches over a second load (`.stat`), so cachedaddy and nginx pinned alike compare whole | 5 | the profile's length (15 s) plus a minute |
 | [pinned.sh](pinned.sh) | warm 10 KiB hits against nginx on one host, both pinned to the same CPUs and the clients on others, rounds alternating: requests per CPU-second, and per request the user and kernel instructions and cycles (`perf stat`); the medians and cachedaddy's share of nginx | 1 | about 2 min for three rounds |
-| [ab.sh](ab.sh) | several cachedaddy builds and nginx as a caching proxy (with its access log by default, and optionally without it, or nginx serving the files itself as a ceiling) side by side on one host, each pinned to the same CPUs, rounds alternating with the order rotated: per case (a large file over plain HTTP or TLS with a chosen cipher suite, one stream or 32; 10 KiB files kept alive; a new TLS connection per request with X25519MLKEM768 or X25519; a mix of sizes shaped like CI traffic) MB and requests per CPU-second, requests/s, the p50 and p99 of responses under 1 MiB, the host's steal, the server's context switches per request, the JSON log lines a build dropped because stdout's reader fell behind; the medians per build. From one client host or several at once, optionally beside a background of large TLS downloads; a build's own environment (one binary with a setting and without); the units' standard output sent elsewhere than the journal, so the journal's work per access line does not cap a fast host. For an A/B of builds (a regression, a fix) and the comparison with nginx as a caching proxy (the README's chart) | 1, 4 | about 25 min per round with three builds and nginx |
+| [ab.sh](ab.sh) | several cachedaddy builds and nginx as a caching proxy (with its access log by default, and optionally without it, or nginx serving the files itself as a ceiling) side by side on one host, each pinned to the same CPUs, rounds alternating with the order rotated, nginx's TLS set to cachedaddy's (protocol, key exchange group, suites; the TLS each agrees recorded from the client's side), with and without nginx's kernel TLS: per case (a large file, 10 KiB files or the mix over plain HTTP or TLS with a chosen cipher suite, one stream or 32; 10 KiB files kept alive; a new TLS connection per request with X25519MLKEM768 or X25519; a mix of sizes shaped like CI traffic) MB and requests per CPU-second, requests/s, the p50 and p99 of responses under 1 MiB, the host's steal, the server's context switches per request, the JSON log lines a build dropped because stdout's reader fell behind; the medians per build. From one client host or several at once, optionally beside a background of large TLS downloads; a build's own environment (one binary with a setting and without); the units' standard output sent elsewhere than the journal, so the journal's work per access line does not cap a fast host. For an A/B of builds (a regression, a fix) and the comparison with nginx as a caching proxy (the README's chart) | 1, 4 | about 25 min per round with three builds and nginx |
 | [serve.sh](serve.sh) | warm hits against nginx on the same host, file and certificate: plain HTTP, TLS with AES-256-GCM and with ChaCha20-Poly1305, HTTP/2; one stream and 32; a 10 KiB file's requests/s; MB and requests per CPU-second; the suite each negotiates; small requests' latency beside big downloads; profiles | 1 | about 15 min |
 | [npm-bigdocs.sh](npm-bigdocs.sh) | 20 to 40 MB npm documents (a made-up registry on the client, [npm-bigdocs/](npm-bigdocs)) fetched, rewritten and served beside 300 small requests a second: the small ones' p99 against their baseline, cold, warm and with the big documents changing upstream | 1, 2 | about 10 min |
 | [pypi-hits.sh](pypi-hits.sh) | warm PyPI hits by kind of path (a big and a small project's pages, HTML and JSON, plain, gzip and zstd; `.metadata`; wheels at their `/files/` URLs and at an old proxy's, `legacy_files`) beside npm hits of the same sizes and Composer's metadata and dist mirror (planned from that metadata, as a legacy URL is from its page), against pypi.org, the npm registry and Packagist: time to first byte and total, requests per CPU-second; pip and uv with no cache of their own; a profile of one case | 1 | about 10 min |
@@ -232,15 +232,50 @@ and a published one is measured on it:
   both caches as it warms cachedaddy's, and every measured response must say HIT (the run fails
   otherwise). The journal's rate limit discards lines past its burst from either; `compare` ends
   with the lines it kept per unit.
-- **The five plain-HTTP warm-hit cases**, three runs of five alternating rounds, each run with a
-  fresh server (`setup compare stop`). Per run, the ratio of the servers' medians per
-  CPU-second; the published number is the average of the three runs' ratios, with their range.
+- **The same TLS on both**: TLS 1.3 alone, the key exchange X25519MLKEM768 alone (cachedaddy's
+  default listener, `pq-only`; nginx's `ssl_protocols TLSv1.3` and `ssl_ecdh_curve
+  X25519MLKEM768`), the same TLS 1.3 suites (nginx's `ssl_conf_command Ciphersuites` set to
+  cachedaddy's), the client's order choosing, and the client offering TLS_AES_256_GCM_SHA384
+  alone in the TLS cases, so both agree AES-256-GCM; the same certificate (P-256 ECDSA, made by
+  `setup`); session tickets at each server's default (two per connection, and a ticket resumes on
+  both), though no measured connection resumes (each is a new curl process's); HTTP/1.1. The
+  `tls` step records it from the client's side (openssl s_client and curl), and the host's kernel
+  TLS counters, which `compare` prints again at its end.
+- **Kernel TLS: none for cachedaddy, and nginx both ways.** cachedaddy has no kernel TLS: it
+  encrypts in user space. `nginx-cache` has it off too (OpenSSL encrypts; nginx reads the cached
+  file into `output_buffers 4 256k` with `ssl_buffer_size 64k`, its best on the large file over
+  TLS, about a tenth more MB per CPU-second than the defaults of 2 x 32k and 16k).
+  `nginx-cache-ktls` is the same proxy with `ssl_conf_command Options KTLS`: after the handshake
+  OpenSSL hands the records to the kernel, and `sendfile` serves TLS too, nginx's best case. Each
+  run counts the connections the kernel took over (`ktls_conns`, from `/proc/net/tls_stat`) and
+  fails unless only nginx-cache-ktls's TLS runs have any. A trap: nginx's `ssl_conf_command`
+  lines in a `server` block replace the `http` block's, so an `Options KTLS` at `http` level is
+  silently ignored once the server sets its own (the suites); ab.sh puts it in the server block.
+  Without kernel TLS, nginx's TLS costs more per byte for two reasons, from a profile of the large
+  file with 32 streams: OpenSSL writes each 16 KB record with its own `write` (about 60,000 per
+  GB, where cachedaddy's `writev` calls carry about 53 KB each, 19,000 per GB), so the kernel's
+  share per GB is nearly twice cachedaddy's (more system calls, packets and virtio-net
+  notifications); and OpenSSL's AES-256-GCM on this CPU model seals at about two thirds of the
+  rate of the code cachedaddy uses (`openssl speed -evp aes-256-gcm`: 4.8 GB/s per core in 16 KiB
+  records; the docs, *Post-quantum key exchange*, *Cipher suites*).
+- **The five warm-hit cases over plain HTTP and over TLS**, runs of five alternating rounds, each
+  run with fresh servers (`setup tls compare stop`). Per run, the ratio of the servers' medians
+  per CPU-second; the published number is the average of the runs' ratios, with their range.
+  Plain HTTP and TLS are run separately; the access line's share (`nginx-cache-nolog`) is
+  measured over plain HTTP the same way.
 
 ```sh
+# plain HTTP (add nginx-cache-nolog for the access line's share)
 for run in 1 2 3; do
   LOAD_AB_BUILDS="main=bin/main" LOAD_AB_ROUNDS=5 LOAD_AB_NGINX_CACHE="nginx-cache nginx-cache-nolog" \
     LOAD_AB_CASES="big-plain-1 big-plain-N mix-plain-N small-plain-1 small-plain-N" \
     ./ab.sh setup compare stop
+done
+# TLS, nginx-cache with and without kernel TLS
+for run in 1 2 3; do
+  LOAD_AB_BUILDS="main=bin/main" LOAD_AB_ROUNDS=5 LOAD_AB_NGINX_CACHE="nginx-cache nginx-cache-ktls" \
+    LOAD_AB_CASES="big-aes256-1 big-aes256-N mix-aes256-N small-aes256-1 small-aes256-N" \
+    ./ab.sh setup tls compare stop
 done
 ```
 
