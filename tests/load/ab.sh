@@ -17,16 +17,24 @@
 #            pass per server and case. Per run: MB/s, requests/s, the server's cores (its unit's
 #            cgroup CPU time), MB and requests per CPU-second, the host's steal, the client's CPU,
 #            p50 and p99 of the responses under 1 MiB; then the medians per server and case
+#   tls      what each server's TLS listener agrees with the client, as the client sees it: the
+#            protocol, cipher suite and key exchange group of the client's default offer (openssl
+#            s_client) and of the chart's TLS cases (curl, offering TLS_AES_256_GCM_SHA384
+#            alone), the session tickets each sends and whether a ticket resumes; and the kernel's
+#            TLS counters on the host (`/proc/net/tls_stat`, the `tls` module loaded so they
+#            exist), which compare prints again at its end: kernel TLS stays off on both servers
 #   stop     stop every unit and remove the host's run directory and the client's files
-# Usage: ab.sh setup compare stop
+# Usage: ab.sh setup tls compare stop
 #
 # Cases (LOAD_AB_CASES, space-separated), each <files>-<transport>[-<option>]-<streams>:
 #   big-plain-1, big-plain-N       the large file over plain HTTP, 1 stream (3 times) or N at once
 #   big-aes128-1, big-aes128-N     ... over TLS 1.3 with TLS_AES_128_GCM_SHA256 (HTTP/1.1)
 #   big-aes256-*, big-chacha-*     ... TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256
+#                                  (any case's files take aes128, aes256 or chacha: small-aes256-1,
+#                                  mix-aes256-N, the README chart's TLS cases)
 #   big-tls-N                      ... TLS with the client's default offer (the server's choice)
 #   small-plain-N, small-tls-N     a 10 KiB file, N clients each LOAD_AB_SMALL_REQUESTS times over
-#                                  one kept-alive connection
+#                                  one kept-alive connection (small-*-1: one client)
 #   hs-pq-N, hs-x25519-N           the 10 KiB file over a new TLS connection per request, the
 #                                  client offering X25519MLKEM768 alone or X25519 alone
 #   mix-tls-N, mix-plain-N         N clients each walking a list of the mix's files in a shuffled
@@ -55,6 +63,16 @@
 # for a week, so every warm request is a hit) is on the same disk as the builds' stores, warmed by
 # setup's fetch like theirs, and every measured response must say HIT (X-Cache-Status, counted by
 # the clients; the journal's own rate limit may drop log lines, so the log cannot be counted).
+# Their TLS listener is the builds' listener's, so that both do the same TLS work: TLS 1.3 alone
+# with X25519MLKEM768 alone (`ssl_ecdh_curve`; the builds' default `pq-only`), or under
+# LOAD_AB_KX=pq-first TLS 1.2 too and X25519MLKEM768, X25519, P-256 and P-384; the TLS 1.3 suites
+# the builds offer, in their order (`ssl_conf_command Ciphersuites`: AES-256-GCM, AES-128-GCM,
+# ChaCha20-Poly1305), the client's order choosing on both; the same certificate; session tickets
+# at their defaults on both (each sends two per TLS 1.3 connection, which a client that kept one
+# could resume with: the clients here never do, every measured connection being a new curl
+# process's one connection, so every handshake is a full one); and no kernel TLS (cachedaddy
+# encrypts in user space, and nginx does too without `ssl_conf_command Options KTLS`). The `tls`
+# step shows what is agreed.
 # compare ends by reporting, per unit, the access lines the journal kept against the requests
 # answered: its rate limit (journald.conf's RateLimitBurst, 10,000 lines per 30 s per unit by
 # default) discards the rest after the unit has written them, the builds' and nginx-cache's alike.
@@ -199,9 +217,16 @@ EOF
   local variant plain tls
   for variant in $NGINX_CACHE; do
     read -r _ plain tls _ < <(servers | grep "^$variant ")
-    on_server "$UNIT" "$DIR" "$variant" "$plain" "$tls" "$ORIGIN_PORT" "$SERVER_CPUS" <<'EOF' | tee -a "$LOAD_RUN/setup.txt"
+    on_server "$UNIT" "$DIR" "$variant" "$plain" "$tls" "$ORIGIN_PORT" "$SERVER_CPUS" "$KX" <<'EOF' | tee -a "$LOAD_RUN/setup.txt"
 set -eu
-unit=$1 dir=$HOME/$2 variant=$3 plain=$4 tls=$5 origin=$6 cpus=$7
+unit=$1 dir=$HOME/$2 variant=$3 plain=$4 tls=$5 origin=$6 cpus=$7 kx=$8
+case $kx in
+  "" | pq-only) tls_policy='ssl_protocols TLSv1.3;
+        ssl_ecdh_curve X25519MLKEM768;' ;;
+  pq-first) tls_policy='ssl_protocols TLSv1.2 TLSv1.3;
+        ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1:secp384r1;' ;;
+  *) echo "LOAD_AB_KX: unknown $kx (pq-only, pq-first)" >&2; exit 1 ;;
+esac
 nginx=$dir/nginx/root/usr/sbin/nginx
 p=$dir/$variant
 mkdir -p "$p/temp" "$p/cache"
@@ -236,7 +261,9 @@ http {
     server {
         listen $plain;
         listen $tls ssl;
-        ssl_protocols TLSv1.2 TLSv1.3;
+        # The builds' TLS (the header): protocols, groups and suites as their listener's.
+        $tls_policy
+        ssl_conf_command Ciphersuites TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256;
         ssl_certificate $dir/tls/cert.pem;
         ssl_certificate_key $dir/tls/key.pem;
         location /files/ {
@@ -471,6 +498,37 @@ measure() { # <round> <case> <label> <plain> <tls> <unit>
   esac
 }
 
+# The kernel's TLS counters on the host (TlsCurrTxSw and the like: sockets and totals in kernel
+# TLS, which stay 0 while no server uses it).
+ktls_stat() {
+  on_server <<<'if [ -r /proc/net/tls_stat ]; then tr -s " \t" " " < /proc/net/tls_stat | paste -sd " "; else echo "no /proc/net/tls_stat (the tls module is not loaded)"; fi'
+}
+
+tls() {
+  on_server <<<'sudo modprobe tls 2>/dev/null || echo "the tls module cannot be loaded: no kernel TLS for anyone"' | tee -a "$LOAD_RUN/tls.txt"
+  log "kernel TLS counters before compare: $(ktls_stat)" | tee -a "$LOAD_RUN/tls.txt"
+  local label plain tls unit
+  while read -r label plain tls unit; do
+    log "== $label, TLS on $tls" | tee -a "$LOAD_RUN/tls.txt"
+    on_client "$CLIENT_DIR" "$NAME" "$E2E_SERVER_ADDR" "$tls" <<'EOF' | tee -a "$LOAD_RUN/tls.txt"
+set -eu
+cd "$HOME/$1"; name=$2 addr=$3 port=$4
+s_client() { # a HEAD request, so that the output is text; the server closes after it
+  printf 'HEAD /files/small.bin HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n' "$name" |
+    openssl s_client -connect "$addr:$port" -servername "$name" -CAfile ca.pem -verify_return_error -ign_eof "$@" 2>&1; }
+# The client's default offer; the tickets the server sends; then one of them offered back.
+out=$(s_client -sess_out sess.pem)
+printf '%s\n' "$out" | grep -a -E '^(Protocol|Negotiated TLS1.3 group|Verify return code): |^New, ' | sed 's/^/  s_client default offer: /'
+echo "  s_client: $(printf '%s\n' "$out" | grep -a -c 'Post-Handshake New Session Ticket arrived') session tickets sent"
+echo "  s_client offering a ticket back: $(s_client -sess_in sess.pem | grep -a -E '^(Reused|New), ' | head -1)"
+rm -f sess.pem
+# The chart's TLS cases' offer (curl's, AES-256-GCM alone).
+curl -sS -v --http1.1 --tls13-ciphers TLS_AES_256_GCM_SHA384 --cacert ca.pem --resolve "$name:$port:$addr" \
+  -o /dev/null "https://$name:$port/files/small.bin" 2>&1 | grep -E 'SSL connection using|ALPN: server' | sed 's/^\* /  curl aes256: /'
+EOF
+  done < <(servers)
+}
+
 compare() {
   local round case all count k label plain tls unit
   local c
@@ -500,6 +558,7 @@ compare() {
   # The journal's rate limit (RateLimitIntervalSec and RateLimitBurst in journald.conf) discards a
   # unit's lines past its burst, after the unit has written them: the lines each unit's journal
   # kept, against the requests it answered (the measured runs and as many unmeasured).
+  log "kernel TLS counters after compare: $(ktls_stat)"
   log "== access lines the journal kept, per unit, during compare"
   local served
   while read -r label plain tls unit; do
@@ -529,7 +588,7 @@ EOF
 
 for step in "$@"; do
   case $step in
-    setup | compare | stop)
+    setup | tls | compare | stop)
       log "== ab $step"
       "$step"
       ;;
