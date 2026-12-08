@@ -22,7 +22,7 @@
 //! script runs each scenario twice, with two counts, and takes the difference: the instructions of
 //! the extra iterations alone, divided by their number. That holds only while the two runs'
 //! setups are the same work, so everything runs on one current-thread runtime (the binary's
-//! runtime has a thread per core) and its blocking pool has one thread (`main` says why): each
+//! runtime has a thread per core, and its connection workers one each) and its blocking pool has one thread (`main` says why): each
 //! run takes the same steps in the same order, and the threads beside it (the blocking pool, the
 //! redb writer, the log writer) are the same threads doing the same work each time. The script
 //! runs it with a C library allocator whose counts do not depend on how those threads interleave
@@ -269,7 +269,8 @@ impl Cache {
             )
             .expect("the fetcher"),
         );
-        let server = Server::start(
+        // With no connection workers, so the connection is served on this runtime too.
+        let server = Server::start_without_workers(
             spec,
             Arc::clone(&fetcher) as _,
             metrics,

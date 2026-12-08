@@ -186,8 +186,9 @@ pub struct Server {
     certificates: Certificates,
     /// Whether sockets are bound with `SO_REUSEPORT` ([`Inherited::sharing_ports`]).
     reuse_port: bool,
-    /// What serves the client and internal listeners' connections.
-    workers: Arc<Workers>,
+    /// What serves the client and internal listeners' connections; with none, the runtime the
+    /// server started on ([`Server::start_without_workers`]).
+    workers: Option<Arc<Workers>>,
 }
 
 /// The backlog of a socket bound here: tokio's own for [`TcpListener::bind`].
@@ -282,7 +283,35 @@ impl Server {
         spec: Spec,
         handler: Arc<dyn Handler>,
         metrics: Arc<Metrics>,
+        inherited: Inherited,
+    ) -> Result<Self, StartError> {
+        let workers = Workers::start().map_err(StartError::Workers)?;
+        Self::start_with(spec, handler, metrics, inherited, Some(workers))
+    }
+
+    /// [`Server::start`] with no connection workers: every connection is served on the runtime
+    /// this is called on. For the instruction-count benchmark (`crates/cachedaddy-bench`), whose
+    /// counts hold only while one current-thread runtime does all the work; a server needs the
+    /// workers to spread its sends over the CPUs (the docs, *Connection workers*).
+    ///
+    /// # Errors
+    ///
+    /// As [`Server::start`].
+    pub fn start_without_workers(
+        spec: Spec,
+        handler: Arc<dyn Handler>,
+        metrics: Arc<Metrics>,
+        inherited: Inherited,
+    ) -> Result<Self, StartError> {
+        Self::start_with(spec, handler, metrics, inherited, None)
+    }
+
+    fn start_with(
+        spec: Spec,
+        handler: Arc<dyn Handler>,
+        metrics: Arc<Metrics>,
         mut inherited: Inherited,
+        workers: Option<Arc<Workers>>,
     ) -> Result<Self, StartError> {
         let Spec {
             listeners,
@@ -308,7 +337,6 @@ impl Server {
                 Settings::client(listener, &certificates).map_err(StartError::Tls)?,
             ));
         }
-        let workers = Workers::start().map_err(StartError::Workers)?;
         let admin_socket = bind(admin.address, false, &mut inherited)?;
         let admin_service = Arc::new(Admin::new(
             Arc::clone(&health),
@@ -339,7 +367,7 @@ impl Server {
                 listener.max_connections,
                 settings,
                 Arc::clone(&router) as _,
-                Some(Arc::clone(&workers)),
+                workers.clone(),
             )
             .map_err(|source| StartError::Bind {
                 address: listener.address,
@@ -411,7 +439,7 @@ impl Server {
             settings::Listener::new(address).max_connections,
             settings,
             Arc::new(endpoint),
-            Some(Arc::clone(&self.workers)),
+            self.workers.clone(),
         )
         .map_err(|source| StartError::Bind { address, source })?;
         let local = running.local;
@@ -544,7 +572,7 @@ impl Server {
                     listener.max_connections,
                     settings,
                     Arc::clone(&self.router) as _,
-                    Some(Arc::clone(&self.workers)),
+                    self.workers.clone(),
                 )
                 .map_err(|source| StartError::Bind {
                     address: listener.address,
@@ -604,8 +632,9 @@ impl Server {
         }
         self.admin.stop(Duration::from_secs(1)).await;
         // Nothing is left that a client waits for: what still runs on a worker is dropped.
-        let workers = Arc::clone(&self.workers);
-        let _ = tokio::task::spawn_blocking(move || workers.stop()).await;
+        if let Some(workers) = self.workers.clone() {
+            let _ = tokio::task::spawn_blocking(move || workers.stop()).await;
+        }
         Drained { cut, stopped }
     }
 }
