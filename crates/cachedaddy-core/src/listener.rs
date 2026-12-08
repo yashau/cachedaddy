@@ -13,7 +13,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::{Pin, pin};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
@@ -27,7 +27,7 @@ use rustls::server::ResolvesServerCert;
 use rustls::sign::{CertifiedKey, SingleCertAndKey};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::Semaphore;
 use tokio::time::{Instant, Sleep};
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
@@ -83,9 +83,15 @@ impl Tls {
 pub(crate) mod h1;
 mod kernel;
 mod phase;
+mod plain;
+mod tracker;
+pub(crate) mod workers;
 
 use phase::Phases;
 pub(crate) use phase::Watch;
+use plain::{Place, plain};
+use tracker::Tracker;
+use workers::Workers;
 
 /// A listener's settings as connections use them. A reload swaps in new settings; connections
 /// accepted after that use them, earlier ones keep theirs.
@@ -272,41 +278,6 @@ pub(crate) enum Phase {
     Abort,
 }
 
-/// Counts what is still running on a listener: its accept loop and each connection.
-#[derive(Debug, Default)]
-struct Tracker {
-    active: AtomicUsize,
-    idle: Notify,
-}
-
-struct Guard(Arc<Tracker>);
-
-impl Tracker {
-    fn enter(self: &Arc<Self>) -> Guard {
-        self.active.fetch_add(1, Ordering::AcqRel);
-        Guard(Arc::clone(self))
-    }
-
-    async fn wait_idle(&self) {
-        loop {
-            let mut notified = pin!(self.idle.notified());
-            notified.as_mut().enable();
-            if self.active.load(Ordering::Acquire) == 0 {
-                return;
-            }
-            notified.await;
-        }
-    }
-}
-
-impl Drop for Guard {
-    fn drop(&mut self) {
-        if self.0.active.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.0.idle.notify_waiters();
-        }
-    }
-}
-
 /// A listener that is serving.
 #[derive(Debug)]
 pub(crate) struct Running {
@@ -331,6 +302,7 @@ impl Running {
         max_connections: usize,
         settings: Settings,
         service: Arc<dyn Service>,
+        workers: Option<Arc<Workers>>,
     ) -> io::Result<Self> {
         let local = listener.local_addr()?;
         let settings = Arc::new(RwLock::new(Arc::new(settings)));
@@ -343,6 +315,7 @@ impl Running {
             phase: phase.watch(),
             tracker: Arc::clone(&tracker),
             service,
+            workers,
         };
         let guard = tracker.enter();
         tokio::spawn(async move {
@@ -423,6 +396,7 @@ struct Accept {
     phase: Watch,
     tracker: Arc<Tracker>,
     service: Arc<dyn Service>,
+    workers: Option<Arc<Workers>>,
 }
 
 impl Accept {
@@ -464,18 +438,19 @@ impl Accept {
                 debug!(%peer, "connection refused by the listener's allowlist");
                 continue;
             }
-            let guard = self.tracker.enter();
+            // On the shared runtime, where a TLS handshake, user-space TLS and HTTP/2 may take
+            // any CPU; HTTP/1 in plain text or TLS the kernel encrypts moves to a worker (the
+            // docs, *Connection workers*).
             let connection = Connection {
                 stream,
                 peer,
                 settings,
                 service: Arc::clone(&self.service),
                 phase: self.phase.subscribe(),
+                workers: self.workers.clone(),
+                held: (slot, self.tracker.enter()),
             };
-            tokio::spawn(async move {
-                connection.run().await;
-                drop((slot, guard));
-            });
+            drop(tokio::spawn(connection.run()));
         }
     }
 }
@@ -493,7 +468,13 @@ struct Connection {
     settings: Arc<Settings>,
     service: Arc<dyn Service>,
     phase: Watch,
+    /// Where its HTTP/1 may move, if anywhere.
+    workers: Option<Arc<Workers>>,
+    held: Held,
 }
+
+/// A connection's slot under the listener's cap, and its count in the tracker, until it ends.
+type Held = (tokio::sync::OwnedSemaphorePermit, tracker::Guard);
 
 impl Connection {
     async fn run(self) {
@@ -509,14 +490,21 @@ impl Connection {
                 settings: Arc::clone(&settings),
             })
         };
+        let place = Place {
+            workers: self.workers,
+            on_worker: false,
+            _held: self.held,
+        };
         let Some(tls) = &settings.tls else {
+            let conn = conn(false);
             plain(
                 stream,
                 Vec::new(),
                 None,
-                conn(false),
-                &self.service,
-                &self.phase,
+                conn,
+                self.service,
+                self.phase,
+                place,
             )
             .await;
             return;
@@ -544,69 +532,12 @@ impl Connection {
                 hyper_serve(io, http2, conn(true), service, &self.phase, self.peer).await;
             }
             Ready::Kernel(stream, seen, alpn) => {
-                plain(
-                    stream,
-                    seen,
-                    alpn.map(|_| false),
-                    conn(true),
-                    &self.service,
-                    &self.phase,
-                )
-                .await;
+                let http2 = alpn.map(|_| false);
+                let conn = conn(true);
+                plain(stream, seen, http2, conn, self.service, self.phase, place).await;
             }
         }
     }
-}
-
-/// Serves a connection whose socket carries plaintext (plain HTTP, or TLS the kernel encrypts):
-/// `seen` is what was read of it already; `http2` the protocol if ALPN told (else the first
-/// bytes do). HTTP/2 goes to hyper; HTTP/1 is served by `h1` until a request needs hyper.
-async fn plain(
-    mut stream: IdleIo<Linger>,
-    seen: Vec<u8>,
-    http2: Option<bool>,
-    conn: Arc<Conn>,
-    service: &Arc<dyn Service>,
-    phase: &Watch,
-) {
-    let peer = conn.peer;
-    let (seen, http2) = if let Some(http2) = http2 {
-        (seen, http2)
-    } else {
-        let sniff =
-            tokio::time::timeout(conn.settings.header_timeout, sniff_from(seen, &mut stream));
-        let sniffed = tokio::select! {
-            biased;
-            () = stopping(phase) => return,
-            sniffed = sniff => sniffed,
-        };
-        match sniffed {
-            Ok(Ok(sniffed)) => sniffed,
-            Ok(Err(error)) => {
-                debug!(%peer, %error, "connection closed before its first request");
-                return;
-            }
-            Err(_) => {
-                debug!(%peer, "connection closed: no request head in time");
-                return;
-            }
-        }
-    };
-    let seen = if http2 {
-        seen
-    } else {
-        let ended = tokio::select! {
-            biased;
-            () = phase.reached(Phase::Abort) => return,
-            ended = h1::serve(&mut stream, seen, &conn, service, phase) => ended,
-        };
-        match ended {
-            h1::Ended::Closed => return,
-            h1::Ended::HandOff(rest) => rest,
-        }
-    };
-    let io = Prefixed::new(seen, Box::new(stream) as Box<dyn Io>);
-    hyper_serve(io, http2, conn, Arc::clone(service), phase, peer).await;
 }
 
 /// A TLS connection after its handshake: served by hyper over rustls (HTTP/2 by ALPN), or with
@@ -992,6 +923,8 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Prefixed<T> {
 
 #[cfg(all(test, target_os = "linux"))]
 mod ktls_tests;
+#[cfg(test)]
+mod placement_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

@@ -43,6 +43,7 @@ fn serve(settings: impl FnOnce(SocketAddr) -> Settings) -> Running {
         16,
         settings(address),
         Arc::new(One),
+        None,
     )
     .unwrap()
 }

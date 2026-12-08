@@ -82,6 +82,31 @@ struct Kernel {
     notified: bool,
 }
 
+/// A [`Linger`] between runtimes: its socket on no runtime's I/O driver.
+pub(crate) struct Detached {
+    stream: std::net::TcpStream,
+    stall: Duration,
+    phase: Watch,
+    written: Coarse,
+    #[cfg(target_os = "linux")]
+    kernel: Option<Box<Kernel>>,
+}
+
+impl Detached {
+    /// The connection again, on the I/O driver of the runtime this is called on.
+    pub(crate) fn attach(self) -> io::Result<Linger> {
+        Ok(Linger {
+            stream: TcpStream::from_std(self.stream)?,
+            stall: self.stall,
+            phase: self.phase,
+            written: self.written,
+            state: State::Open,
+            #[cfg(target_os = "linux")]
+            kernel: self.kernel,
+        })
+    }
+}
+
 enum State {
     Open,
     Waiting {
@@ -108,6 +133,21 @@ impl Linger {
             #[cfg(target_os = "linux")]
             kernel: None,
         }
+    }
+
+    /// Takes the connection off this runtime's I/O driver, to go on on another runtime's
+    /// ([`Detached::attach`]). Only an open connection moves: a closing one waits on a timer of
+    /// the runtime it is on.
+    pub(crate) fn detach(self) -> io::Result<Detached> {
+        debug_assert!(matches!(self.state, State::Open));
+        Ok(Detached {
+            stream: self.stream.into_std()?,
+            stall: self.stall,
+            phase: self.phase,
+            written: self.written,
+            #[cfg(target_os = "linux")]
+            kernel: self.kernel,
+        })
     }
 
     /// Moves `connection`, whose handshake is done and whose output is all written, into the

@@ -13,6 +13,7 @@ use tracing::{info, warn};
 use crate::admin::{Admin, Health};
 use crate::fetch::Endpoint;
 use crate::handler::Handler;
+use crate::listener::workers::Workers;
 use crate::listener::{Certificates, Running, Settings};
 use crate::metrics::Metrics;
 use crate::route::RouteTable;
@@ -111,6 +112,9 @@ pub enum StartError {
     /// A listener's TLS certificate or key could not be loaded.
     #[error("{0}")]
     Tls(String),
+    /// The connection workers' threads could not be started.
+    #[error("cannot start the connection workers: {0}")]
+    Workers(std::io::Error),
 }
 
 /// What a reload did.
@@ -182,6 +186,8 @@ pub struct Server {
     certificates: Certificates,
     /// Whether sockets are bound with `SO_REUSEPORT` ([`Inherited::sharing_ports`]).
     reuse_port: bool,
+    /// What serves the client and internal listeners' connections.
+    workers: Arc<Workers>,
 }
 
 /// The backlog of a socket bound here: tokio's own for [`TcpListener::bind`].
@@ -302,6 +308,7 @@ impl Server {
                 Settings::client(listener, &certificates).map_err(StartError::Tls)?,
             ));
         }
+        let workers = Workers::start().map_err(StartError::Workers)?;
         let admin_socket = bind(admin.address, false, &mut inherited)?;
         let admin_service = Arc::new(Admin::new(
             Arc::clone(&health),
@@ -316,6 +323,8 @@ impl Server {
             settings::Listener::new(admin.address).max_connections,
             Settings::admin(&admin),
             Arc::clone(&admin_service) as _,
+            // On the shared runtime: probes and metrics answer however busy the workers are.
+            None,
         )
         .map_err(|source| StartError::Bind {
             address: admin.address,
@@ -330,6 +339,7 @@ impl Server {
                 listener.max_connections,
                 settings,
                 Arc::clone(&router) as _,
+                Some(Arc::clone(&workers)),
             )
             .map_err(|source| StartError::Bind {
                 address: listener.address,
@@ -353,6 +363,7 @@ impl Server {
             health,
             certificates,
             reuse_port,
+            workers,
         })
     }
 
@@ -400,6 +411,7 @@ impl Server {
             settings::Listener::new(address).max_connections,
             settings,
             Arc::new(endpoint),
+            Some(Arc::clone(&self.workers)),
         )
         .map_err(|source| StartError::Bind { address, source })?;
         let local = running.local;
@@ -532,6 +544,7 @@ impl Server {
                     listener.max_connections,
                     settings,
                     Arc::clone(&self.router) as _,
+                    Some(Arc::clone(&self.workers)),
                 )
                 .map_err(|source| StartError::Bind {
                     address: listener.address,
@@ -590,6 +603,9 @@ impl Server {
             cut += internal.stop(left.max(Duration::from_secs(1))).await;
         }
         self.admin.stop(Duration::from_secs(1)).await;
+        // Nothing is left that a client waits for: what still runs on a worker is dropped.
+        let workers = Arc::clone(&self.workers);
+        let _ = tokio::task::spawn_blocking(move || workers.stop()).await;
         Drained { cut, stopped }
     }
 }

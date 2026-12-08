@@ -127,6 +127,16 @@ fn certificate(dir: &tempfile::TempDir) -> rustls::RootCertStore {
 
 /// A TLS listener named `name` serving [`Files`], kernel TLS on or off, key exchange `kx`.
 fn start(name: &str, kernel: bool, kx: KeyExchange) -> (Running, rustls::RootCertStore) {
+    start_on(name, kernel, kx, Workers::start_n(2).unwrap())
+}
+
+/// [`start`], its connections the kernel encrypts served on `workers`.
+fn start_on(
+    name: &str,
+    kernel: bool,
+    kx: KeyExchange,
+    workers: Arc<Workers>,
+) -> (Running, rustls::RootCertStore) {
     let dir = tempfile::tempdir().unwrap();
     let roots = certificate(&dir);
     let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -145,6 +155,7 @@ fn start(name: &str, kernel: bool, kx: KeyExchange) -> (Running, rustls::RootCer
         16,
         settings,
         Arc::new(Files::new()),
+        Some(workers),
     )
     .unwrap();
     (running, roots)
@@ -538,6 +549,29 @@ async fn http2_and_tls12_stay_in_user_space_counted() {
     assert!(body == content(100 << 10));
     eventually(|| counts.fallbacks(Fallback::Version) == 1).await;
     assert_eq!(counts.connections(), 0);
+}
+
+#[tokio::test]
+async fn only_a_connection_the_kernel_encrypts_moves_to_a_worker() {
+    if !kernel_here("workers") {
+        return;
+    }
+    let name = "ktls-workers";
+    let workers = Workers::start_n(2).unwrap();
+    let (server, roots) = start_on(name, true, KeyExchange::PqOnly, Arc::clone(&workers));
+    let counts = Counts::for_listener(name);
+    let open = || workers.loads().iter().sum::<usize>();
+    // HTTP/2 stays in user space, on the shared runtime, where its work can take any CPU.
+    let _h2 = connect(&server, client(roots.clone(), &[], &[b"h2"])).await;
+    eventually(|| counts.fallbacks(Fallback::Http2) == 1).await;
+    assert_eq!(open(), 0);
+    let mut h1 = connect(&server, client(roots, &[], &[b"http/1.1"])).await;
+    let (_, body) = get(&mut h1, "/file/2").await.unwrap();
+    assert!(body == content(100 << 10));
+    assert_eq!(counts.connections(), 1);
+    assert_eq!(open(), 1);
+    drop(h1);
+    eventually(|| open() == 0).await;
 }
 
 #[tokio::test]

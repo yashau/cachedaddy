@@ -37,6 +37,10 @@
 #                                  one kept-alive connection (small-*-1: one client)
 #   hs-pq-N, hs-x25519-N           the 10 KiB file over a new TLS connection per request, the
 #                                  client offering X25519MLKEM768 alone or X25519 alone
+#   <files>-<transport>-h2-<n>     ... over HTTP/2 (TLS's ALPN, or prior knowledge in plain HTTP):
+#                                  n clients (1 or N), each one connection carrying
+#                                  LOAD_AB_H2_STREAMS (32) streams at once (big: as many copies
+#                                  of the large file), e.g. small-aes256-h2-1, big-aes256-h2-1
 #   mix-tls-N, mix-plain-N         N clients each walking a list of the mix's files in a shuffled
 #                                  order over one kept-alive connection: by count 26 % 2 KiB, 52 %
 #                                  14 KiB, 15 % 300 KiB, 5.5 % 5 MiB, 1.2 % 100 MiB and a rare
@@ -99,7 +103,14 @@
 # the highest, its p50 the median of theirs and its p99 the highest. LOAD_AB_BG_CLIENT, when set,
 # is an SSH target that during every measured run downloads the large file over TLS from the
 # server measured in LOAD_AB_BG_STREAMS (4) streams again and again: long, CPU-heavy responses
-# beside the case's own, to see how small requests fare next to them. Everything runs as the SSH user; the host needs systemd, passwordless sudo, curl,
+# beside the case's own, to see how small requests fare next to them (its p99 and requests/s; the
+# server's CPU then counts the background's work too). LOAD_AB_BG_COLD, when
+# set, is a file those streams fetch instead, each time with a query no request asked before:
+# cold fills, hashed while streamed and written (LOAD_AB_CACHE_EXTRA keeps the store's size in
+# bounds). Each run's result counts the background's downloads finished while it ran
+# (`bg_done`) and their rate (`bg_per_s`), so that a build's small requests are compared at the
+# background work it got through. LOAD_AB_CACHE_EXTRA, when set, is TOML added to every build's cache (e.g.
+# `max_size = "8GiB"`). Everything runs as the SSH user; the host needs systemd, passwordless sudo, curl,
 # openssl, apt-get and dpkg; the client curl (with OpenSSL 3.5 or later for the hs-pq case) and
 # mise (tests/e2e/lib.sh: the mix's URL list).
 # results.jsonl, one object per run: round, case, server, requests, bytes, seconds, cpu_seconds,
@@ -145,6 +156,8 @@ NAME=${LOAD_AB_NAME:-ab.load.test}
 CLIENTS=${LOAD_AB_CLIENTS:-$E2E_CLIENT}
 BG_CLIENT=${LOAD_AB_BG_CLIENT:-}
 BG_STREAMS=${LOAD_AB_BG_STREAMS:-4}
+BG_COLD=${LOAD_AB_BG_COLD:-}
+H2_STREAMS=${LOAD_AB_H2_STREAMS:-32}
 CLIENT_DIR=${LOAD_AB_CLIENT_DIR:-load-ab}
 
 # The servers measured, as `label plain-port tls-port unit`.
@@ -315,9 +328,9 @@ EOF
     i=$((i + 1))
     on_server "$UNIT-$label" "$DIR" "${entry#*=}" "$NAME" "$plain" "$tls" "$admin" "$ORIGIN_PORT" \
       "$SERVER_CPUS" "$KX" "$(v=LOAD_AB_ENV_${label//[^A-Za-z0-9_]/_}; echo "${!v:-}")" "${LOAD_AB_STDOUT:-}" \
-      "$(v=LOAD_AB_TLS_${label//[^A-Za-z0-9_]/_}; echo "${!v:-}")" <<'EOF' | tee -a "$LOAD_RUN/setup.txt"
+      "$(v=LOAD_AB_TLS_${label//[^A-Za-z0-9_]/_}; echo "${!v:-}")" "${LOAD_AB_CACHE_EXTRA:-}" <<'EOF' | tee -a "$LOAD_RUN/setup.txt"
 set -eu
-unit=$1 dir=$HOME/$2 binary=$HOME/$3 name=$4 plain=$5 tls=$6 admin=$7 origin=$8 cpus=$9 kx=${10} envs=${11} stdout=${12} extra=${13}
+unit=$1 dir=$HOME/$2 binary=$HOME/$3 name=$4 plain=$5 tls=$6 admin=$7 origin=$8 cpus=$9 kx=${10} envs=${11} stdout=${12} extra=${13} cache_extra=${14}
 setenv=(); for e in $envs; do setenv+=(--setenv="$e"); done
 data=$dir/$unit
 mkdir -p "$data/spool"
@@ -353,6 +366,7 @@ path_prefix = "/files"
 upstream = "http://127.0.0.1:$origin/files"
 paths = ["/**"]
 class = "immutable"
+$cache_extra
 
 [blob]
 type = "fs"
@@ -406,19 +420,21 @@ client_run() { # <case> <plain port> <tls port>: every client at once, combined
 }
 client_run1() {
   on_client "$1" "$2" "$3" "$CLIENT_DIR" "$NAME" "$E2E_SERVER_ADDR" "$STREAMS" "$SMALL_REQUESTS" \
-    "$HS_REQUESTS" "$MIX_REQUESTS" <<'EOF'
+    "$HS_REQUESTS" "$MIX_REQUESTS" "$H2_STREAMS" <<'EOF'
 set -eu
-case=$1 plain=$2 tls=$3 dir=$HOME/$4 name=$5 addr=$6 n=$7 small=$8 hs=$9 mixn=${10}
+case=$1 plain=$2 tls=$3 dir=$HOME/$4 name=$5 addr=$6 n=$7 small=$8 hs=$9 mixn=${10} h2n=${11}
 cd "$dir"
 rm -f out.* urls.*
 opts=(--resolve "$name:$plain:$addr" --resolve "$name:$tls:$addr" --cacert ca.pem)
 streams=$n; [ "${case##*-}" = 1 ] && streams=1
 set -- ${case//-/ }
-files=$1 transport=$2
+files=$1 transport=$2 h2=""; [ "$#" = 4 ] && [ "$3" = h2 ] && h2=1
 case $transport in
-  plain) base=http://$name:$plain/files ;;
-  *) base=https://$name:$tls/files; opts+=(--http1.1) ;;
+  plain) base=http://$name:$plain/files; [ -z "$h2" ] || opts+=(--http2-prior-knowledge) ;;
+  *) base=https://$name:$tls/files; if [ -n "$h2" ]; then opts+=(--http2); else opts+=(--http1.1); fi ;;
 esac
+# HTTP/2: each client's transfers at once, as streams of its one connection.
+[ -z "$h2" ] || opts+=(--parallel --parallel-max "$h2n")
 case $transport in
   aes128) opts+=(--tls13-ciphers TLS_AES_128_GCM_SHA256) ;;
   aes256) opts+=(--tls13-ciphers TLS_AES_256_GCM_SHA384) ;;
@@ -428,7 +444,7 @@ case $transport in
 esac
 list() { # <worker>: the URLs one worker fetches, one per line
   case $files in
-    big) for _ in $(seq $([ "$streams" = 1 ] && echo 3 || echo 1)); do echo "$base/big.bin"; done ;;
+    big) for _ in $(seq $([ -n "$h2" ] && echo "$h2n" || { [ "$streams" = 1 ] && echo 3 || echo 1; })); do echo "$base/big.bin"; done ;;
     small | hs) for _ in $(seq "$([ "$files" = hs ] && echo "$hs" || echo "$small")"); do echo "$base/small.bin"; done ;;
     mix) mise -C "$HOME/.cache/cachedaddy-e2e/repo" run --raw -q e2e:py -- -I -c '
 import random, sys
@@ -489,14 +505,22 @@ EOF
 # TLS again and again from the server measured (see the header).
 background() { # start|stop <tls port>
   [ -n "$BG_CLIENT" ] || return 0
-  E2E_CLIENT=$BG_CLIENT on_client "$1" "$2" "$CLIENT_DIR" "$NAME" "$E2E_SERVER_ADDR" "$BG_STREAMS" <<'EOF'
+  E2E_CLIENT=$BG_CLIENT on_client "$1" "$2" "$CLIENT_DIR" "$NAME" "$E2E_SERVER_ADDR" "$BG_STREAMS" "$BG_COLD" <<'EOF'
 set -eu
-what=$1 tls=$2 dir=$HOME/$3 name=$4 addr=$5 n=$6
+what=$1 tls=$2 dir=$HOME/$3 name=$4 addr=$5 n=$6 cold=${7:-}
 cd "$dir"
-if [ "$what" = stop ]; then touch bg.stop; while pgrep -f bg-loop >/dev/null; do sleep 0.1; done; rm -f bg.stop; exit 0; fi
-rm -f bg.stop
+if [ "$what" = stop ]; then
+  touch bg.stop; while pgrep -f bg-loop >/dev/null; do sleep 0.1; done
+  # The downloads finished while it ran, and for how many seconds it ran.
+  echo "$(cat bg.done 2>/dev/null | wc -l) $(echo "$(date +%s.%N) - $(cat bg.t0)" | bc)"
+  rm -f bg.stop bg.done bg.t0; exit 0
+fi
+rm -f bg.stop bg.done; date +%s.%N > bg.t0
 for _ in $(seq "$n"); do
-  nohup bash -c 'while [ ! -e bg.stop ]; do curl -sS --http1.1 --cacert ca.pem --resolve "$1:$2:$3" -o /dev/null "https://$1:$2/files/big.bin"; done' bg-loop "$name" "$tls" "$addr" >/dev/null 2>&1 &
+  nohup bash -c 'while [ ! -e bg.stop ]; do
+    if [ -n "$4" ]; then path="$4?cold=$(date +%s%N)-$$"; else path=big.bin; fi
+    curl -sS --http1.1 --cacert ca.pem --resolve "$1:$2:$3" -o /dev/null "https://$1:$2/files/$path" && echo >> bg.done
+  done' bg-loop "$name" "$tls" "$addr" "$cold" >/dev/null 2>&1 &
 done
 sleep 1
 EOF
@@ -509,19 +533,24 @@ measure() { # <round> <case> <label> <plain> <tls> <unit>
   before=$(server_cpu "$unit")
   line=$(client_run "$case" "$plain" "$tls")
   after=$(server_cpu "$unit")
-  background stop "$tls"
+  local bg
+  bg=$(background stop "$tls")
   echo "$round $case $label $line $before $after" >>"$LOAD_RUN/runs.txt"
   result "$(awk '{
     n = $4; b = $5; s = $6; cpu = ($18 - $12) / 1e6; if (cpu <= 0) cpu = 1e-6
     steal = ($20 - $14) > 0 ? 100 * ($19 - $13) / ($20 - $14) : 0; cs = n > 0 ? ($21 - $15) / n : 0
     printf "{\"round\":%d,\"case\":\"%s\",\"server\":\"%s\",\"requests\":%d,\"bytes\":%d,\"seconds\":%s,\"cpu_seconds\":%.3f,", $1, $2, $3, n, b, s, cpu
     printf "\"mb_per_cpu_s\":%.1f,\"req_per_cpu_s\":%.0f,\"steal_pct\":%.2f,\"client_cpu_pct\":%s,\"p50_ms\":%s,\"p99_ms\":%s,\"not_200\":%d,\"cs_per_req\":%.3f,", b / 1e6 / cpu, n / cpu, steal, $7, $8, $9, $10, cs
-    printf "\"log_dropped\":%d,\"cache_hits\":%d,\"ktls_conns\":%d}", $22 - $16, $11, $23 - $17
-  }' <<<"$round $case $label $line $before $after")"
+    printf "\"log_dropped\":%d,\"cache_hits\":%d,\"ktls_conns\":%d,", $22 - $16, $11, $23 - $17
+    printf "\"bg_done\":%d,\"bg_per_s\":%.2f}", $24, ($25 > 0 ? $24 / $25 : 0)
+  }' <<<"$round $case $label $line $before $after ${bg:-0 0}")"
   log "$(jq -r '"round \(.round) \(.case | . + " " * (14 - length)) \(.server | . + " " * (10 - length)) \(.bytes / 1e6 / .seconds | floor | tostring | " " * (6 - length) + .) MB/s \(.requests / .seconds | floor | tostring | " " * (6 - length) + .) req/s \(.cpu_seconds / .seconds * 100 | floor / 100) cores \(.mb_per_cpu_s | floor | tostring | " " * (6 - length) + .) MB/cpu-s \(.req_per_cpu_s | tostring | " " * (7 - length) + .) req/cpu-s  p99 \(.p99_ms) ms  steal \(.steal_pct) %  client \(.client_cpu_pct) %\(if .not_200 > 0 then "  \(.not_200) not 200" else "" end)\(if .log_dropped > 0 then "  \(.log_dropped) log lines dropped" else "" end)"' <<<"$(tail -1 "$LOAD_RUN/results.jsonl")")"
   check "$(jq -r 'if .not_200 == 0 then 0 else 1 end' <<<"$(tail -1 "$LOAD_RUN/results.jsonl")")" "ab: round $round $case $label: every answer 200"
   local want_ktls=0
-  if [[ " $KTLS " == *" $label "* ]] && [ "$(cut -d- -f2 <<<"$case")" != plain ]; then want_ktls=1; fi
+  # HTTP/2 stays in user space; the background's downloads are over TLS whatever the case.
+  if [[ " $KTLS " == *" $label "* ]] && { { [ "$(cut -d- -f2 <<<"$case")" != plain ] && [[ $case != *-h2-* ]]; } || [ -n "$BG_CLIENT" ]; }; then
+    want_ktls=1
+  fi
   check "$(jq -r --argjson w "$want_ktls" 'if (.ktls_conns > 0) == ($w == 1) then 0 else 1 end' <<<"$(tail -1 "$LOAD_RUN/results.jsonl")")" \
     "ab: round $round $case $label: kernel TLS $([ "$want_ktls" = 1 ] && echo used || echo unused)"
   case $label in

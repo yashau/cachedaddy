@@ -584,7 +584,8 @@ impl Inner {
             cachedaddy.revalidation = job.stale.is_some(),
         );
         let run = Arc::clone(&self).run(flight, job);
-        tokio::spawn(heavy::timed(&self, run).instrument(span))
+        self.runtime
+            .spawn(heavy::timed(&self, run).instrument(span))
     }
 
     /// Serves a request from the fetch it started or joined; a revalidation of `stale` slower

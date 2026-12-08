@@ -292,6 +292,9 @@ struct Inner {
     aged: aged::AgedState,
     /// Streams fetches other replicas lead, when this one runs an internal listener.
     peer: OnceLock<crate::replica::Peer>,
+    /// Where fetches run: the runtime the fetcher was made on, shared by every CPU, not the
+    /// connection worker of the request that started one (the docs, *Connection workers*).
+    runtime: tokio::runtime::Handle,
     /// Makes every spool write fail with this error, to test a full disk.
     #[cfg(test)]
     spool_fault: Mutex<Option<std::io::ErrorKind>>,
@@ -349,6 +352,7 @@ impl Fetcher {
             heavy: heavy::Heavy::new(),
             aged: aged::AgedState::default(),
             peer: OnceLock::new(),
+            runtime: tokio::runtime::Handle::current(),
             #[cfg(test)]
             spool_fault: Mutex::new(None),
         });

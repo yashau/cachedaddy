@@ -35,6 +35,7 @@ fn start(body: usize) -> Running {
         16,
         settings,
         Arc::new(Fixed(body)),
+        None,
     )
     .unwrap()
 }
