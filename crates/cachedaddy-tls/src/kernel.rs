@@ -13,7 +13,7 @@
 //!   alerts and handshake messages; [`send_close_notify`] sends the alert that ends a
 //!   connection's writing.
 //! - [`Counts`] count, per listener, the connections moved, those left in rustls by reason, and
-//!   those closed because the kernel cannot follow ([`Close`]): a client's KeyUpdate (rustls's
+//!   those closed because the kernel cannot follow ([`Close`]): a client's `KeyUpdate` (rustls's
 //!   secret extraction gives no next secret), or [`HARD_LIMIT`].
 //!
 //! Elsewhere than Linux nothing moves: [`support`] says unavailable.
@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// Bytes a kernel TLS connection may send before the response that follows is its last
 /// (`connection: close`): 64 GiB, below the point (128 GiB by default) at which a Java client
-/// asks for a KeyUpdate, which would end the connection mid-way.
+/// asks for a `KeyUpdate`, which would end the connection mid-way.
 pub const SOFT_LIMIT: u64 = 1 << 36;
 
 /// Bytes a kernel TLS connection may send at all: 256 GiB, below AES-GCM's confidentiality
@@ -265,14 +265,14 @@ pub fn summary(support: &Support) -> String {
                 user space"
             .to_owned();
     }
-    let mut line = format!("available for TLS 1.3 with {}", taken.join(", "));
-    if !refused.is_empty() {
-        line.push_str(&format!(
-            " (not {}: such connections stay in user space)",
-            refused.join(", ")
-        ));
+    let line = format!("available for TLS 1.3 with {}", taken.join(", "));
+    if refused.is_empty() {
+        return line;
     }
-    line
+    format!(
+        "{line} (not {}: such connections stay in user space)",
+        refused.join(", ")
+    )
 }
 
 /// Whether `connection`, its handshake done, can move into the kernel as `support` says.

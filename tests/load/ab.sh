@@ -22,7 +22,7 @@
 #            s_client) and of the chart's TLS cases (curl, offering TLS_AES_256_GCM_SHA384
 #            alone), the session tickets each sends and whether a ticket resumes; and the kernel's
 #            TLS counters on the host (`/proc/net/tls_stat`, the `tls` module loaded so they
-#            exist), which compare prints again at its end: kernel TLS stays off on both servers
+#            exist), which compare prints again at its end
 #   stop     stop every unit and remove the host's run directory and the client's files
 # Usage: ab.sh setup tls compare stop
 #
@@ -51,7 +51,9 @@
 # LOAD_AB_KX, when set, is every build's listener `key_exchange` (builds that predate the setting
 # refuse it). LOAD_AB_ENV_<label> (the label with any character but letters, digits and `_` as
 # `_`), when set, is space-separated NAME=value pairs in that build's environment, to compare one
-# binary with a setting and without. LOAD_AB_STDOUT, when set, is every build's unit's
+# binary with a setting and without. LOAD_AB_TLS_<label>, when set, is added to that build's TLS
+# listener's inline table (e.g. `kernel = false`, to keep its connections in user space).
+# LOAD_AB_STDOUT, when set, is every build's unit's
 # `StandardOutput=` (`null`, or `append:<file>`): by default the units log to the journal, whose
 # work per access line can cap a fast host's requests/s (the docs, *When stdout's reader falls
 # behind*), so set it when the server rather than the journal is to be measured.
@@ -71,16 +73,19 @@
 # ChaCha20-Poly1305), the client's order choosing on both; the same certificate; session tickets
 # at their defaults on both (each sends two per TLS 1.3 connection, which a client that kept one
 # could resume with: the clients here never do, every measured connection being a new curl
-# process's one connection, so every handshake is a full one); and no kernel TLS (cachedaddy
-# encrypts in user space, and nginx does too without `ssl_conf_command Options KTLS`). The `tls`
-# step shows what is agreed. Without kernel TLS nginx reads a cached file into `output_buffers`
+# process's one connection, so every handshake is a full one); and kernel TLS only where asked for
+# (nginx encrypts in user space without `ssl_conf_command Options KTLS`; a build hands a
+# TLS 1.3 HTTP/1.1 connection to the kernel when the `tls` module is loaded, unless its listener
+# says `kernel = false`, and builds that predate kernel TLS never do). The `tls` step shows what
+# is agreed. Without kernel TLS nginx reads a cached file into `output_buffers`
 # and encrypts from them: 4 x 256k (rather than the default 2 x 32k) and `ssl_buffer_size 64k`
 # (rather than 16k) were its best on the large file over TLS (about a tenth more MB per
 # CPU-second than the defaults). `nginx-cache-ktls` adds `ssl_conf_command Options KTLS` to its
 # TLS listener: OpenSSL hands the records' encryption to the kernel after the handshake, and
-# `sendfile` serves TLS too. It is nginx's best case for TLS, which cachedaddy has no counterpart
-# to. Each run counts the connections the kernel took over (`ktls_conns`, from TlsTxSw in
-# /proc/net/tls_stat), which must be more than 0 for nginx-cache-ktls over TLS and 0 otherwise.
+# `sendfile` serves TLS too: nginx's best case for TLS, as kernel TLS is cachedaddy's. Each run
+# counts the connections the kernel took over (`ktls_conns`, from TlsTxSw in /proc/net/tls_stat),
+# which must be more than 0 over TLS for the servers in LOAD_AB_KTLS (space-separated labels;
+# `nginx-cache-ktls` by default) and 0 for every other server and over plain HTTP.
 # compare ends by reporting, per unit, the access lines the journal kept against the requests
 # answered: its rate limit (journald.conf's RateLimitBurst, 10,000 lines per 30 s per unit by
 # default) discards the rest after the unit has written them, the builds' and nginx-cache's alike.
@@ -133,6 +138,7 @@ SMALL_REQUESTS=${LOAD_AB_SMALL_REQUESTS:-500}
 HS_REQUESTS=${LOAD_AB_HS_REQUESTS:-100}
 MIX_REQUESTS=${LOAD_AB_MIX_REQUESTS:-300}
 KX=${LOAD_AB_KX:-}
+KTLS=${LOAD_AB_KTLS-nginx-cache-ktls}
 CASES=${LOAD_AB_CASES:-big-plain-1 big-plain-N big-aes128-1 big-aes128-N big-aes256-1 big-aes256-N big-chacha-N small-plain-N small-tls-N mix-tls-N}
 NAME=${LOAD_AB_NAME:-ab.load.test}
 # Every client host the load runs from at once (each runs LOAD_AB_STREAMS streams).
@@ -308,13 +314,15 @@ EOF
     plain=$((PORT + 2 * i)) tls=$((PORT + 2 * i + 1)) admin=127.0.0.1:$((ADMIN_PORT + i))
     i=$((i + 1))
     on_server "$UNIT-$label" "$DIR" "${entry#*=}" "$NAME" "$plain" "$tls" "$admin" "$ORIGIN_PORT" \
-      "$SERVER_CPUS" "$KX" "$(v=LOAD_AB_ENV_${label//[^A-Za-z0-9_]/_}; echo "${!v:-}")" "${LOAD_AB_STDOUT:-}" <<'EOF' | tee -a "$LOAD_RUN/setup.txt"
+      "$SERVER_CPUS" "$KX" "$(v=LOAD_AB_ENV_${label//[^A-Za-z0-9_]/_}; echo "${!v:-}")" "${LOAD_AB_STDOUT:-}" \
+      "$(v=LOAD_AB_TLS_${label//[^A-Za-z0-9_]/_}; echo "${!v:-}")" <<'EOF' | tee -a "$LOAD_RUN/setup.txt"
 set -eu
-unit=$1 dir=$HOME/$2 binary=$HOME/$3 name=$4 plain=$5 tls=$6 admin=$7 origin=$8 cpus=$9 kx=${10} envs=${11} stdout=${12}
+unit=$1 dir=$HOME/$2 binary=$HOME/$3 name=$4 plain=$5 tls=$6 admin=$7 origin=$8 cpus=$9 kx=${10} envs=${11} stdout=${12} extra=${13}
 setenv=(); for e in $envs; do setenv+=(--setenv="$e"); done
 data=$dir/$unit
 mkdir -p "$data/spool"
 kx_line=""; if [ -n "$kx" ]; then kx_line=", key_exchange = \"$kx\""; fi
+if [ -n "$extra" ]; then kx_line="$kx_line, $extra"; fi
 cat > "$data/config.toml" <<TOML
 [log]
 format = "json"
@@ -513,7 +521,7 @@ measure() { # <round> <case> <label> <plain> <tls> <unit>
   log "$(jq -r '"round \(.round) \(.case | . + " " * (14 - length)) \(.server | . + " " * (10 - length)) \(.bytes / 1e6 / .seconds | floor | tostring | " " * (6 - length) + .) MB/s \(.requests / .seconds | floor | tostring | " " * (6 - length) + .) req/s \(.cpu_seconds / .seconds * 100 | floor / 100) cores \(.mb_per_cpu_s | floor | tostring | " " * (6 - length) + .) MB/cpu-s \(.req_per_cpu_s | tostring | " " * (7 - length) + .) req/cpu-s  p99 \(.p99_ms) ms  steal \(.steal_pct) %  client \(.client_cpu_pct) %\(if .not_200 > 0 then "  \(.not_200) not 200" else "" end)\(if .log_dropped > 0 then "  \(.log_dropped) log lines dropped" else "" end)"' <<<"$(tail -1 "$LOAD_RUN/results.jsonl")")"
   check "$(jq -r 'if .not_200 == 0 then 0 else 1 end' <<<"$(tail -1 "$LOAD_RUN/results.jsonl")")" "ab: round $round $case $label: every answer 200"
   local want_ktls=0
-  if [ "$label" = nginx-cache-ktls ] && [ "$(cut -d- -f2 <<<"$case")" != plain ]; then want_ktls=1; fi
+  if [[ " $KTLS " == *" $label "* ]] && [ "$(cut -d- -f2 <<<"$case")" != plain ]; then want_ktls=1; fi
   check "$(jq -r --argjson w "$want_ktls" 'if (.ktls_conns > 0) == ($w == 1) then 0 else 1 end' <<<"$(tail -1 "$LOAD_RUN/results.jsonl")")" \
     "ab: round $round $case $label: kernel TLS $([ "$want_ktls" = 1 ] && echo used || echo unused)"
   case $label in

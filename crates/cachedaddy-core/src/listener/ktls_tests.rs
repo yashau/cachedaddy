@@ -53,23 +53,20 @@ impl Service for Files {
             .and_then(|i| self.files.get(i.parse::<usize>().ok()?))
             .map(|(file, len)| (Arc::clone(file), *len));
         Box::pin(async move {
-            match file {
-                Some((file, len)) => {
-                    let mut response = http::Response::new(Body::file(file, 0, len, Box::new(())));
+            if let Some((file, len)) = file {
+                let mut response = http::Response::new(Body::file(file, 0, len, Box::new(())));
+                response
+                    .headers_mut()
+                    .insert(http::header::CONTENT_LENGTH, len.into());
+                response
+            } else {
+                let mut response = http::Response::new(Body::full("ok"));
+                if path == "/close" {
                     response
                         .headers_mut()
-                        .insert(http::header::CONTENT_LENGTH, len.into());
-                    response
+                        .insert(http::header::CONNECTION, "close".parse().unwrap());
                 }
-                None => {
-                    let mut response = http::Response::new(Body::full("ok"));
-                    if path == "/close" {
-                        response
-                            .headers_mut()
-                            .insert(http::header::CONNECTION, "close".parse().unwrap());
-                    }
-                    response
-                }
+                response
             }
         })
     }
@@ -266,10 +263,10 @@ fn series(text: &str, name: &str, labels: &[&str]) -> Option<u64> {
 
 #[tokio::test]
 async fn with_kernel_tls_each_cipher_carries_every_size_whole() {
+    use rustls::CipherSuite as S;
     if !kernel_here("each cipher") {
         return;
     }
-    use rustls::CipherSuite as S;
     for (name, suite) in [
         ("ktls-aes128", S::TLS13_AES_128_GCM_SHA256),
         ("ktls-aes256", S::TLS13_AES_256_GCM_SHA384),

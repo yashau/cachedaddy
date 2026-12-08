@@ -72,7 +72,7 @@ async fn unbounded_it_hands_on_what_it_holds_then_reads_freely() {
     let whole = record(b"abcdef");
     client.write_all(&whole[..8]).await.unwrap();
     let mut records = Records::new(server, true);
-    assert!(read_available(&mut records).await.is_empty());
+    assert_eq!(read_available(&mut records).await, Vec::<u8>::new());
     records.unbound();
     client.write_all(&whole[8..]).await.unwrap();
     client.write_all(b"more").await.unwrap();
@@ -95,7 +95,7 @@ async fn a_record_longer_than_tls_allows_is_refused() {
 async fn nothing_begun_finishes_with_nothing_and_an_early_end_is_an_error() {
     let (client, server) = tokio::io::duplex(64);
     let (_server, rest) = Records::new(server, true).finish().await.unwrap();
-    assert!(rest.is_empty());
+    assert_eq!(rest, Vec::<u8>::new());
     drop(client);
 
     let (mut client, server) = tokio::io::duplex(64);

@@ -570,26 +570,25 @@ async fn plain(
     phase: &Watch,
 ) {
     let peer = conn.peer;
-    let (seen, http2) = match http2 {
-        Some(http2) => (seen, http2),
-        None => {
-            let sniff =
-                tokio::time::timeout(conn.settings.header_timeout, sniff_from(seen, &mut stream));
-            let sniffed = tokio::select! {
-                biased;
-                () = stopping(phase) => return,
-                sniffed = sniff => sniffed,
-            };
-            match sniffed {
-                Ok(Ok(sniffed)) => sniffed,
-                Ok(Err(error)) => {
-                    debug!(%peer, %error, "connection closed before its first request");
-                    return;
-                }
-                Err(_) => {
-                    debug!(%peer, "connection closed: no request head in time");
-                    return;
-                }
+    let (seen, http2) = if let Some(http2) = http2 {
+        (seen, http2)
+    } else {
+        let sniff =
+            tokio::time::timeout(conn.settings.header_timeout, sniff_from(seen, &mut stream));
+        let sniffed = tokio::select! {
+            biased;
+            () = stopping(phase) => return,
+            sniffed = sniff => sniffed,
+        };
+        match sniffed {
+            Ok(Ok(sniffed)) => sniffed,
+            Ok(Err(error)) => {
+                debug!(%peer, %error, "connection closed before its first request");
+                return;
+            }
+            Err(_) => {
+                debug!(%peer, "connection closed: no request head in time");
+                return;
             }
         }
     };

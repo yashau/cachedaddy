@@ -204,12 +204,14 @@ impl Linger {
     }
 
     fn wrote(&mut self, result: Poll<io::Result<usize>>) -> Poll<io::Result<usize>> {
-        if let Poll::Ready(Ok(_n)) = result {
+        if let Poll::Ready(Ok(n)) = result {
             self.written = Coarse::now();
             #[cfg(target_os = "linux")]
             if let Some(kernel) = &mut self.kernel {
-                kernel.sent += _n as u64;
+                kernel.sent += n as u64;
             }
+            #[cfg(not(target_os = "linux"))]
+            let _ = n;
         }
         result
     }
