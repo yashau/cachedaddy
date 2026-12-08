@@ -300,8 +300,9 @@ async fn with_kernel_tls_each_cipher_carries_every_size_whole() {
 #[tokio::test]
 async fn a_request_sent_with_the_clients_finished_is_answered() {
     // The client's request is written before its handshake ends, so it goes out in the same
-    // flight as its `Finished`: the record must reach rustls, not be lost between it and the
-    // kernel.
+    // flight as its `Finished`; and that flight arrives in two parts, the request's record cut
+    // short a moment: the record begun must reach rustls whole, not be split between rustls and
+    // the kernel.
     let name = "ktls-finished";
     let (server, roots) = start(name, true, KeyExchange::PqOnly);
     let config = client(roots, &[], &[b"http/1.1"]);
@@ -313,8 +314,24 @@ async fn a_request_sent_with_the_clients_finished_is_answered() {
         tls.writer()
             .write_all(b"GET /file/1 HTTP/1.1\r\nhost: localhost\r\n\r\n")
             .unwrap();
+        while tls.is_handshaking() {
+            while tls.wants_write() {
+                tls.write_tls(&mut tcp).unwrap();
+            }
+            if tls.is_handshaking() {
+                tls.read_tls(&mut tcp).unwrap();
+                tls.process_new_packets().unwrap();
+            }
+        }
+        let mut flight = Vec::new();
+        while tls.wants_write() {
+            tls.write_tls(&mut flight).unwrap();
+        }
+        let cut = flight.len() - 7;
+        tcp.write_all(&flight[..cut]).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        tcp.write_all(&flight[cut..]).unwrap();
         let mut stream = rustls::Stream::new(&mut tls, &mut tcp);
-        stream.flush().unwrap();
         let mut response = Vec::new();
         let mut chunk = [0u8; 16 << 10];
         loop {
