@@ -33,7 +33,8 @@ sidebar:
   the PostgreSQL store and coordinator (`meta-pg.sh`: one instance, then two sharing PostgreSQL and
   S3). It is not part of the gate or CI.
 - **Load tests** in [tests/load](https://github.com/yashau/cachedaddy/tree/main/tests/load), on the same two hosts. `ab.sh` compares
-  warm hits with nginx as a caching proxy on the same server and CPUs ([*Performance*](/concepts/performance)
+  warm hits with nginx as a caching proxy on the same server and CPUs, over plain HTTP and TLS
+  ([*Performance*](/concepts/performance)
   has the method and the numbers). `serve.sh` measures a warm hit's cost: MB and requests per
   CPU-second of the server, plain HTTP, TLS with each cipher and HTTP/2, one stream and 32; small
   files; a small request's latency alone and beside 32 large downloads; and `perf` profiles (with
