@@ -65,36 +65,6 @@ touches and the pins. Each map's hasher follows from who can choose its keys:
 The standard library's SipHash on every map operation was about 2,800 instructions of a small
 hit's 41,000 under Callgrind.
 
-Measured with [tests/load/serve.sh](https://github.com/yashau/cachedaddy/blob/main/tests/load/serve.sh) on the test VMs (4 vCPUs, the host's
-CPU model with AES-NI, VAES and carry-less multiply; a 1 GB object, warm), against nginx 1.28 with
-`sendfile on` serving the same file with the same certificate on the same VM; MB per CPU-second
-of the server process, 32 streams at once (one stream in brackets):
-
-| | before (853043d) | now | nginx |
-|---|---|---|---|
-| plain HTTP | 1,350 (1,395) | 19,900-22,100 (21,400-25,000) | 19,500-26,900 (20,000-25,000) |
-| TLS, AES-256-GCM | 1,009 (984) | 1,546-1,746 (1,540-1,960) | 1,520-1,752 (1,630-1,830) |
-| TLS, ChaCha20-Poly1305 | 743 (763) | 900-1,060 (1,040-1,130) | 1,150-1,270 (1,180-1,240) |
-| TLS by default, HTTP/2 | 802 | 1,190-1,320 | 1,474-1,720 |
-| 10 KiB files, plain (requests) | 9,357 | 20,000-22,200 | 42,700-52,500 |
-| 10 KiB files, TLS (requests) | 8,602 | 15,900-17,700 | 30,200-37,600 |
-
-Before, a hit was read through `tokio::fs` 64 KiB at a time, each read a hand-off to a blocking
-pool thread and back (a third of a busy server's time in futex wake-ups and the pool's lock),
-copied twice in user space and written through hyper: 1.35 GB per CPU-second on plain HTTP. Plain
-HTTP now matches nginx. TLS with AES-GCM matches it too: what is left is the cipher and the
-kernel's copies (a TLS record must be encrypted in memory). With ChaCha20, *ring*'s AVX2 code is
-about half as fast as OpenSSL's AVX-512 code on this CPU, and that is the whole gap: the cost per
-byte outside the cipher is nginx's. On a CPU without carry-less multiply (QEMU's plain x86-64-v3
-model hides it), AES-GCM falls back to portable code in *ring* (143 MB per CPU-second) and OpenSSL
-(333); there ChaCha20-Poly1305 served 880 MB per CPU-second, against nginx's 772. These figures
-were taken with *ring*; the provider is now aws-lc-rs (see [*Post-quantum key exchange*](/network/post-quantum)), whose
-AES-256-GCM sealed 490 MB per CPU-second on such a CPU against *ring*'s 174. AES-GCM itself
-comes from whichever of the two is faster on the CPU ([*Cipher suites*](/network/post-quantum), under *Post-quantum key
-exchange*). Small files are
-the open gap: the request's own work (routing, the lookup, the access line's JSON, the metric
-point) costs about as much again as the kernel's, the access line alone a fifth of it.
-
 The comparison in the chart above (at 98f75ec, [tests/load/ab.sh](https://github.com/yashau/cachedaddy/blob/main/tests/load/ab.sh)) sets cachedaddy
 beside nginx doing the same job: a caching reverse proxy in front of the same origin
 (`nginx-cache`: `proxy_cache` on the same disk as cachedaddy's store, `sendfile` on, every
@@ -154,24 +124,22 @@ unit's lines past its rate limit (10,000 per 30 seconds by default) after the se
 them. cachedaddy dropped none of its own.
 
 Where a small hit's CPU goes, from a profile of every process on the 4 CPUs (`profile.sh` with
-`LOAD_PROFILE_CPUS`), 32 clients of warm 10 KiB hits: nginx about 23 µs per request (8 in user
-space, 15 in the kernel), cachedaddy about 31 (19 in user space, 11 in the kernel: it makes half
-nginx's system calls). The user-space part is spread thin: the fetcher's lookup and pins, the
+`LOAD_PROFILE_CPUS`), 32 clients of warm 10 KiB hits: about 31 µs per request, 19 in user space
+and 11 in the kernel. The user-space part is spread thin: the fetcher's lookup and pins, the
 router, the access line and its metric point, reading and parsing the head, the runtime's
 scheduling and I/O driver, each 7 to 12% of the server's samples, with no single function above
-2%. On one CPU the same load costs 24 µs per request, 85% of nginx's rate: a saturated thread
-finds many connections ready at each wake-up, where 4 CPUs at a third busy each sleep and wake
-for nearly every request (0.9 context switches per request, nginx's 0.5). Serving each
-connection on one of a thread per CPU, each with a runtime of its own, as nginx's workers do,
-was tried: it traded the scheduler's work-stealing for more I/O driver wake-ups and measured
-the same within the rounds' spread, so it was not kept. What was kept trims the per-request
-work: the clocks of a connection's timers read the kernel's coarse clock (a precise read is
-about 100 ns on a VM's clock source), the filesystem store's open files are kept in 16 maps
-with a lock each rather than one, a fetch looks for a flight to join without a lock when none
-is in flight, and a hit's futures are copied fewer times (a future is copied whole into its box
-and into its caller's state; memmove was 4% of the server's samples). A warm 10 KiB hit went
-from 39,231 to 38,653 instructions under Cachegrind; the ten rounds after it are within their
-spread of those before it.
+2%. On one CPU the same load costs 24 µs per request: a saturated thread finds many connections
+ready at each wake-up, where 4 CPUs at a third busy each sleep and wake for nearly every request
+(0.9 context switches per request). Serving each connection on one of a thread per CPU, each
+with a runtime of its own, was tried: it traded the scheduler's work-stealing for more I/O
+driver wake-ups and measured the same within the rounds' spread, so it was not kept. What was
+kept trims the per-request work: the clocks of a connection's timers read the kernel's coarse
+clock (a precise read is about 100 ns on a VM's clock source), the filesystem store's open files
+are kept in 16 maps with a lock each rather than one, a fetch looks for a flight to join without
+a lock when none is in flight, and a hit's futures are copied fewer times (a future is copied
+whole into its box and into its caller's state; memmove was 4% of the server's samples). A warm
+10 KiB hit went from 39,231 to 38,653 instructions under Cachegrind; the ten rounds after it are
+within their spread of those before it.
 
 A request's future is allocated whole, once, and the C library's allocator keeps freed blocks of
 up to 1,032 bytes in a per-thread cache; a larger block goes to its shared arena, several hundred
@@ -188,65 +156,3 @@ put the throughput per CPU-second within the rounds' spread of the build before 
 size the difference is under the noise of a run. The fetcher's future (2,712 bytes) has the same
 parameter copies; holding them once took it to 1,992 bytes, still past the cache, and measured
 no fewer instructions, so it was not kept.
-
-[tests/load/pinned.sh](https://github.com/yashau/cachedaddy/blob/main/tests/load/pinned.sh) measures small hits on one host, nginx and
-cachedaddy each a unit pinned to the same 4 CPUs and the curl clients on others, rounds
-alternating, with the instructions and cycles per request from `perf stat`. On a 32-CPU build VM
-(Xeon Gold 6426Y), 32 clients × 1,000 kept-alive 10 KiB hits, access lines on, medians of five
-rounds:
-
-| | requests per CPU-second | cycles per request (user + kernel) | instructions per request (user + kernel) |
-|---|---|---|---|
-| nginx | 53,600-56,100 | 9,200-10,400 + 36,400-41,800 | 13,600 + 36,200 |
-| cachedaddy at b2a9c1b | 23,500 (44%) | 80,000 + 48,000 | 97,800 + 39,900 |
-| cachedaddy at c06c909 | 30,800 (57%) | 63,100 + 36,500 | 63,300 + 21,400 |
-| cachedaddy at fc76827 | 31,400 (56%) | 61,700 + 36,800 | 57,000 + 21,300 |
-| cachedaddy at 1814db8 | 33,400-35,000 | 42,700-53,700 + 32,800-39,500 | 51,700 + 22,400 |
-| cachedaddy at 8805796 | 32,300-36,100 | 39,900-53,800 + 35,200-45,600 | 43,800 + 22,700 |
-| cachedaddy at 895c485 | 32,200-38,800 | 40,900-54,500 + 33,800-40,300 | 43,800 + 21,900 |
-| cachedaddy now | 32,200-41,700 | 40,400-54,800 + 29,900-39,300 | 40,500 + 21,900 |
-
-What changed: the access line's JSON is written by a formatter of the core's own into a
-thread-local buffer, byte for byte `tracing-subscriber`'s format, and reaches stdout through a
-writer thread that gathers lines (see [*The JSON lines*](/operations/log-levels)); a small body goes out with its head (above); a read's
-lease is a slot in a table rather than a task ([*Eviction*](/concepts/eviction/overview)); a connection's timers note the time
-when bytes move and are reset only when they fire early, and its wait for a drain or a cut is an
-atomic load and a waker kept per connection, not a lock per poll; the per-request metric
-attributes share interned strings rather than reference counts every core writes to. Since
-c06c909, the hit path's own work is leaner: a request path is normalised into one string and
-matched against patterns without a vector, the `Cache-Control`, `ETag` and base URL are written
-without `format!`, and the lookup shares its entry and skips the reordering of a hot one ([*Look up*](/concepts/fetcher/overview),
-[*Hot index*](/concepts/storage/memory)); a tenth fewer instructions per request, within the rounds' spread in requests per
-CPU-second. Since 1814db8 (per-thread metric counts, [*Metrics on the hot path*](/operations/observability), came before it),
-a hit's response fields are made once per entry rather than per request ([*Hot index*](/concepts/storage/memory)), the
-plain HTTP/1 path writes its `date` field last from a string made once a second per thread
-and keeps a handler's own `Content-Length` rather than inserting another, and a request head is
-copied once, its target and field values views of that copy rather than an allocation each:
-15% fewer instructions per request. On that build VM the cycles per request and nginx's own
-requests per CPU-second (34,500 to 52,700 within an hour) varied too much from round to round
-to show the change; by instructions per request (user + kernel), nginx's 51,000 are now 77% of
-cachedaddy's 66,500, against 68% before. Since 895c485, the access line costs two fifths fewer
-instructions (8,000 to 4,600 per warm 10 KiB hit under Cachegrind, `mise run bench:insn`): its
-strings are escaped a word at a time rather than through `serde_json` a byte at a time, a
-callsite's keys and target are written once per thread and copied after, the line goes straight
-into the writer's buffer, and its method, path, trace id and client are recorded as text rather
-than formatted ([*The JSON lines*](/operations/log-levels)). 7% fewer user-space instructions per request on the build VM
-(rounds at about 3 CPUs; cycles within the same spread), and by instructions per request nginx's
-49,900 are 80% of cachedaddy's 62,500. The pins and read marks then lost their per-hit work: a
-pin's count stays in its map at zero when its last pin goes (swept once such counts outnumber
-the pinned ones and a floor), so a hot entry's pin looks its key up once and shares the map's
-copy rather than copying and freeing it; and the read-mark watcher lingers rather than starting
-anew for each hit; and the hot index's newest entry keeps its place in an index of any size.
-4,900 fewer instructions per warm 10 KiB hit under Cachegrind (65,700 to 60,800); on the build
-VM, 1.5% fewer user-space instructions per request and about 4% fewer cycles (medians of rounds
-at about 3 CPUs). Striping the pins and read marks by thread then took the lock contention out:
-their share of the server's cycles under `pinned.sh` fell from 5.6% and 5.0% to 1.5% and 1.1%,
-for about 5% fewer cycles per request. The kernel's
-share is now below nginx's (one `recvfrom`, one `preadv2` and one `sendto` per hit, where nginx
-also opens and `sendfile`s); the gap is user space, about 60,000 cycles to nginx's 9,000: the hit
-path's lookups, pins and read marks (about a fifth of it), the access line (about a tenth of the
-user-space instructions: its fields gathered through `tracing`, then the JSON), the router,
-the clone of the entry's response fields and the request's `HeaderMap`, allocation and the
-runtime's scheduling. A small
-request's latency while 32 large downloads ran on the same server was as nginx's (TLS p99 3.9 to
-7.6 ms against 5.2 to 6.9; plain 7.9 to 8.3 against 7.5 to 8.0, both at the link's limit).

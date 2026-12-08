@@ -17,7 +17,7 @@ into [the design](/concepts/overview). Numbers stay with their question once set
    with the cold fills and uploads (hashing once as they stream). Hits no longer read this way
    (measured 2026-12-04): reading a blob through the blocking pool 64 KiB at a time cost a third
    of a busy server's time in hand-offs, so a hit is now read on the request's own thread with
-   `RWF_NOWAIT`, or sent with `sendfile` on plain HTTP, and matches nginx per CPU-second (see
+   `RWF_NOWAIT`, or sent with `sendfile` on plain HTTP (see
    [*Serving a hit*](/concepts/performance)). If the spool falls short, its readers take the same path.
 ## Settled
 
