@@ -59,7 +59,8 @@
 # caching reverse proxy in front of the same origin, the comparison, each its own unit on the same
 # CPUs: `nginx-cache` (LOAD_AB_NGINX_PORT + 2 and + 3) logs a JSON line per request to the
 # journal through syslog, as cachedaddy's units log theirs to the journal through stdout;
-# `nginx-cache-nolog` (+ 4 and + 5) is the same with the access log off. Their cache (proxy_cache_path, sendfile, the lock and revalidation on, 200s fresh
+# `nginx-cache-nolog` (+ 4 and + 5) is the same with the access log off; `nginx-cache-ktls`
+# (+ 6 and + 7) is nginx-cache with kernel TLS (below). Their cache (proxy_cache_path, sendfile, the lock and revalidation on, 200s fresh
 # for a week, so every warm request is a hit) is on the same disk as the builds' stores, warmed by
 # setup's fetch like theirs, and every measured response must say HIT (X-Cache-Status, counted by
 # the clients; the journal's own rate limit may drop log lines, so the log cannot be counted).
@@ -72,7 +73,14 @@
 # could resume with: the clients here never do, every measured connection being a new curl
 # process's one connection, so every handshake is a full one); and no kernel TLS (cachedaddy
 # encrypts in user space, and nginx does too without `ssl_conf_command Options KTLS`). The `tls`
-# step shows what is agreed.
+# step shows what is agreed. Without kernel TLS nginx reads a cached file into `output_buffers`
+# and encrypts from them: 4 x 256k (rather than the default 2 x 32k) and `ssl_buffer_size 64k`
+# (rather than 16k) were its best on the large file over TLS (about a tenth more MB per
+# CPU-second than the defaults). `nginx-cache-ktls` adds `ssl_conf_command Options KTLS` to its
+# TLS listener: OpenSSL hands the records' encryption to the kernel after the handshake, and
+# `sendfile` serves TLS too. It is nginx's best case for TLS, which cachedaddy has no counterpart
+# to. Each run counts the connections the kernel took over (`ktls_conns`, from TlsTxSw in
+# /proc/net/tls_stat), which must be more than 0 for nginx-cache-ktls over TLS and 0 otherwise.
 # compare ends by reporting, per unit, the access lines the journal kept against the requests
 # answered: its rate limit (journald.conf's RateLimitBurst, 10,000 lines per 30 s per unit by
 # default) discards the rest after the unit has written them, the builds' and nginx-cache's alike.
@@ -93,7 +101,8 @@
 # mb_per_cpu_s, req_per_cpu_s, steal_pct, client_cpu_pct, p50_ms, p99_ms (responses under 1 MiB),
 # not_200, cs_per_req (the server's context switches per request, voluntary and not, from its
 # unit's threads), log_dropped (the JSON lines a build's stdout writer dropped during the run,
-# `[log] overflow = "drop"`, the default; 0 for nginx), cache_hits (responses whose X-Cache-Status
+# `[log] overflow = "drop"`, the default; 0 for nginx), ktls_conns (connections the host handed to
+# kernel TLS during the run), cache_hits (responses whose X-Cache-Status
 # was HIT: every one of nginx-cache's).
 # Remote snippets are single-quoted on purpose: they expand on the hosts.
 # shellcheck disable=SC2016
@@ -114,7 +123,7 @@ NGINX_PORT=${LOAD_AB_NGINX_PORT:-18290}
 ORIGIN_PORT=${LOAD_AB_ORIGIN_PORT:-18299}
 NGINX_CACHE=${LOAD_AB_NGINX_CACHE-nginx-cache}
 for v in $NGINX_CACHE; do
-  case $v in nginx-cache | nginx-cache-nolog) ;; *) echo "LOAD_AB_NGINX_CACHE: unknown $v (nginx-cache, nginx-cache-nolog)" >&2; exit 1 ;; esac
+  case $v in nginx-cache | nginx-cache-nolog | nginx-cache-ktls) ;; *) echo "LOAD_AB_NGINX_CACHE: unknown $v (nginx-cache, nginx-cache-nolog, nginx-cache-ktls)" >&2; exit 1 ;; esac
 done
 SERVER_CPUS=${LOAD_AB_SERVER_CPUS:-0-3}
 STREAMS=${LOAD_AB_STREAMS:-32}
@@ -140,6 +149,7 @@ servers() {
     case $entry in
       nginx-cache) echo "nginx-cache $((NGINX_PORT + 2)) $((NGINX_PORT + 3)) $UNIT-nginx-cache" ;;
       nginx-cache-nolog) echo "nginx-cache-nolog $((NGINX_PORT + 4)) $((NGINX_PORT + 5)) $UNIT-nginx-cache-nolog" ;;
+      nginx-cache-ktls) echo "nginx-cache-ktls $((NGINX_PORT + 6)) $((NGINX_PORT + 7)) $UNIT-nginx-cache-ktls" ;;
     esac
   done
   for entry in $BUILDS; do
@@ -220,6 +230,9 @@ EOF
     on_server "$UNIT" "$DIR" "$variant" "$plain" "$tls" "$ORIGIN_PORT" "$SERVER_CPUS" "$KX" <<'EOF' | tee -a "$LOAD_RUN/setup.txt"
 set -eu
 unit=$1 dir=$HOME/$2 variant=$3 plain=$4 tls=$5 origin=$6 cpus=$7 kx=$8
+# A server's ssl_conf_command lines replace the http block's (an http-level `Options KTLS` is
+# ignored there), so kernel TLS goes beside the suites.
+ktls=''; if [ "$variant" = nginx-cache-ktls ]; then ktls='ssl_conf_command Options KTLS;'; fi
 case $kx in
   "" | pq-only) tls_policy='ssl_protocols TLSv1.3;
         ssl_ecdh_curve X25519MLKEM768;' ;;
@@ -232,7 +245,7 @@ p=$dir/$variant
 mkdir -p "$p/temp" "$p/cache"
 # One JSON line per request to the journal (syslog on /dev/log, which journald reads), with the
 # fields of cachedaddy's access line that nginx has; or none.
-if [ "$variant" = nginx-cache ]; then
+if [ "$variant" != nginx-cache-nolog ]; then
   log='log_format json escape=json '"'"'{"time":"$time_iso8601","method":"$request_method","host":"$host","path":"$uri","status":$status,"bytes":$body_bytes_sent,"request_time":$request_time,"upstream_cache_status":"$upstream_cache_status","upstream_status":"$upstream_status","upstream_response_time":"$upstream_response_time","remote_addr":"$remote_addr"}'"'"';
     access_log syslog:server=unix:/dev/log,tag=nginx_cache,nohostname json;'
 else
@@ -256,6 +269,9 @@ http {
     fastcgi_temp_path $p/temp/fastcgi;
     uwsgi_temp_path $p/temp/uwsgi;
     scgi_temp_path $p/temp/scgi;
+    # TLS reads the cached file through these buffers (sendfile serves plain HTTP alone): larger
+    # ones than the default 2 x 32k cost less per byte (the header).
+    output_buffers 4 256k;
     proxy_cache_path $p/cache levels=1:2 keys_zone=ab:16m max_size=20g inactive=7d use_temp_path=off;
     upstream origin { server 127.0.0.1:$origin; keepalive 16; }
     server {
@@ -264,6 +280,8 @@ http {
         # The builds' TLS (the header): protocols, groups and suites as their listener's.
         $tls_policy
         ssl_conf_command Ciphersuites TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256;
+        $ktls
+        ssl_buffer_size 64k;
         ssl_certificate $dir/tls/cert.pem;
         ssl_certificate_key $dir/tls/key.pem;
         location /files/ {
@@ -443,7 +461,8 @@ EOF
 
 # The unit's cgroup CPU in µs, the host's steal and total jiffies, the unit's context switches
 # and, for a cachedaddy build, the JSON lines its stdout writer has dropped so far
-# (`cachedaddy_log_dropped_total` from its admin listener; 0 for nginx).
+# (`cachedaddy_log_dropped_total` from its admin listener; 0 for nginx), and the host's
+# connections handed to kernel TLS so far (TlsTxSw).
 server_cpu() { # <unit>
   on_server "$1" "$DIR" <<'EOF'
 cg=/sys/fs/cgroup$(systemctl show -p ControlGroup --value "$1")
@@ -453,7 +472,8 @@ if [ -f "$config" ]; then
   admin=$(sed -n 's/^address = "\(127\.0\.0\.1:[0-9]*\)"$/\1/p' "$config")
   dropped=$(curl -fsS "http://$admin/metrics" | awk '/^cachedaddy_log_dropped_total[{ ]/ { n += $NF } END { print n + 0 }')
 fi
-echo "$(awk '/^usage_usec/ { print $2 }' "$cg/cpu.stat") $(awk '/^cpu / { print $9, $2 + $3 + $4 + $5 + $6 + $7 + $8 + $9 }' /proc/stat) $cs $dropped"
+ktls=$(awk '$1 == "TlsTxSw" { print $2 }' /proc/net/tls_stat 2>/dev/null)
+echo "$(awk '/^usage_usec/ { print $2 }' "$cg/cpu.stat") $(awk '/^cpu / { print $9, $2 + $3 + $4 + $5 + $6 + $7 + $8 + $9 }' /proc/stat) $cs $dropped ${ktls:-0}"
 EOF
 }
 
@@ -484,14 +504,18 @@ measure() { # <round> <case> <label> <plain> <tls> <unit>
   background stop "$tls"
   echo "$round $case $label $line $before $after" >>"$LOAD_RUN/runs.txt"
   result "$(awk '{
-    n = $4; b = $5; s = $6; cpu = ($17 - $12) / 1e6; if (cpu <= 0) cpu = 1e-6
-    steal = ($19 - $14) > 0 ? 100 * ($18 - $13) / ($19 - $14) : 0; cs = n > 0 ? ($20 - $15) / n : 0
+    n = $4; b = $5; s = $6; cpu = ($18 - $12) / 1e6; if (cpu <= 0) cpu = 1e-6
+    steal = ($20 - $14) > 0 ? 100 * ($19 - $13) / ($20 - $14) : 0; cs = n > 0 ? ($21 - $15) / n : 0
     printf "{\"round\":%d,\"case\":\"%s\",\"server\":\"%s\",\"requests\":%d,\"bytes\":%d,\"seconds\":%s,\"cpu_seconds\":%.3f,", $1, $2, $3, n, b, s, cpu
     printf "\"mb_per_cpu_s\":%.1f,\"req_per_cpu_s\":%.0f,\"steal_pct\":%.2f,\"client_cpu_pct\":%s,\"p50_ms\":%s,\"p99_ms\":%s,\"not_200\":%d,\"cs_per_req\":%.3f,", b / 1e6 / cpu, n / cpu, steal, $7, $8, $9, $10, cs
-    printf "\"log_dropped\":%d,\"cache_hits\":%d}", $21 - $16, $11
+    printf "\"log_dropped\":%d,\"cache_hits\":%d,\"ktls_conns\":%d}", $22 - $16, $11, $23 - $17
   }' <<<"$round $case $label $line $before $after")"
   log "$(jq -r '"round \(.round) \(.case | . + " " * (14 - length)) \(.server | . + " " * (10 - length)) \(.bytes / 1e6 / .seconds | floor | tostring | " " * (6 - length) + .) MB/s \(.requests / .seconds | floor | tostring | " " * (6 - length) + .) req/s \(.cpu_seconds / .seconds * 100 | floor / 100) cores \(.mb_per_cpu_s | floor | tostring | " " * (6 - length) + .) MB/cpu-s \(.req_per_cpu_s | tostring | " " * (7 - length) + .) req/cpu-s  p99 \(.p99_ms) ms  steal \(.steal_pct) %  client \(.client_cpu_pct) %\(if .not_200 > 0 then "  \(.not_200) not 200" else "" end)\(if .log_dropped > 0 then "  \(.log_dropped) log lines dropped" else "" end)"' <<<"$(tail -1 "$LOAD_RUN/results.jsonl")")"
   check "$(jq -r 'if .not_200 == 0 then 0 else 1 end' <<<"$(tail -1 "$LOAD_RUN/results.jsonl")")" "ab: round $round $case $label: every answer 200"
+  local want_ktls=0
+  if [ "$label" = nginx-cache-ktls ] && [ "$(cut -d- -f2 <<<"$case")" != plain ]; then want_ktls=1; fi
+  check "$(jq -r --argjson w "$want_ktls" 'if (.ktls_conns > 0) == ($w == 1) then 0 else 1 end' <<<"$(tail -1 "$LOAD_RUN/results.jsonl")")" \
+    "ab: round $round $case $label: kernel TLS $([ "$want_ktls" = 1 ] && echo used || echo unused)"
   case $label in
     nginx-cache*) check "$(jq -r 'if .cache_hits == .requests then 0 else 1 end' <<<"$(tail -1 "$LOAD_RUN/results.jsonl")")" \
       "ab: round $round $case $label: every answer a cache HIT" ;;
