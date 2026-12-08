@@ -34,6 +34,9 @@ use crate::{Drained, InProcessCoordinator, Metrics, Route, RouteTable, Server, S
 
 use upstream::upstream_answer;
 
+/// The requests the server has recorded, each once its response has gone out.
+const REQUESTS: &str = "http_server_request_duration_seconds_count";
+
 mod answers;
 mod classes;
 mod credentials;
@@ -567,11 +570,26 @@ impl Harness {
     }
 
     /// A whole response; then waits for the fetch it started, if any, to commit, so the next
-    /// request sees the entry rather than joining the fetch.
+    /// request sees the entry rather than joining the fetch, and for the server to have counted
+    /// the request ([`Harness::recorded`]).
     pub(crate) async fn get_with(&self, path: &str, headers: &[(&str, &str)]) -> Reply {
+        let before = self.metric(REQUESTS);
         let reply = Reply::read(self.send("GET", path, headers).await).await;
         self.fetcher.idle().await;
+        self.recorded(before).await;
         reply
+    }
+
+    /// Waits until the server has recorded a request past the `before` it had: a request's
+    /// counts (its result, the bytes served) are added after its last byte has gone out, which
+    /// the client can read before the server's thread (a connection worker's) gets that far.
+    async fn recorded(&self, before: u64) {
+        for _ in 0..500 {
+            if self.metric(REQUESTS) > before {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     pub(crate) async fn get(&self, path: &str) -> Reply {
@@ -592,8 +610,10 @@ impl Harness {
             .header("host", "cache.test")
             .body(Full::new(Bytes::from_static(body.as_bytes())))
             .unwrap();
+        let before = self.metric(REQUESTS);
         let reply = Reply::read(sender.send_request(request).await.unwrap()).await;
         self.fetcher.idle().await;
+        self.recorded(before).await;
         reply
     }
 
