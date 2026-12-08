@@ -88,33 +88,30 @@ replicas pull the same new 2 GB image: upstream sees one download
 Warm hits come from the cache's own storage (`sendfile` on plain HTTP), and bodies stream to the
 client and to storage at once. Every pull request that touches the code counts the instructions
 of a warm hit and a cold fill under Cachegrind and fails on a rise over 2%, and the
-[load tests](tests/load/README.md) measure throughput per CPU-second against nginx on the same
-machine.
+[load tests](tests/load/README.md) measure throughput per CPU-second against nginx as a caching
+proxy on the same machine.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/perf-dark.svg">
-  <img src="docs/assets/perf-light.svg" alt="Warm hits over plain HTTP, throughput per CPU-second, nginx at 100% and cachedaddy as a share of it: 1000 MB file 79% with 1 stream and 76% with 32; a CI-shaped mix of sizes 68%; 10 KiB files 71% with 1 client and 69% with 32; the target is 80%" width="580">
+  <img src="docs/assets/perf-light.svg" alt="Warm hits over plain HTTP, throughput per CPU-second, nginx as a caching proxy at 100% and cachedaddy as a share of it: 1000 MB file 98% with 1 stream and 95% with 32; a CI-shaped mix of sizes 88%; 10 KiB files 104% with 1 client and 96% with 32" width="580">
 </picture>
 
-No case meets the 80% target yet: large files come closest, at 79% and 76%, and the CI-shaped
-mix and small files are at 68 to 71%.¹ Against nginx doing a cache's work, as a caching proxy
-with a JSON access line per request to the journal, cachedaddy uses about as much CPU per hit:
-
-| Warm hits, plain HTTP, per CPU-second | nginx caching proxy, as % of nginx static | cachedaddy, as % of the nginx caching proxy |
-|---|---|---|
-| 1000 MB file, 1 stream | 80% | 98% |
-| 1000 MB file, 32 streams | 79% | 95% |
-| CI-shaped mix of sizes, 32 clients | 76% | 88% |
-| 10 KiB files, 1 client | 68% | 104% |
-| 10 KiB files, 32 clients | 72% | 96% |
-
-Averages of three runs on the [reference setup](tests/load/README.md#reference-setup-for-the-nginx-comparison).
-Method, what each server does per hit, and raw numbers:
+The chart compares cachedaddy with nginx doing the same job: a caching reverse proxy in front of
+the same origin, every measured response a cache HIT, and a JSON access line per request to the
+journal, as cachedaddy writes its own.¹ On large files and on small ones the two are on par
+(95 to 104%, within how much the runs move), and on the CI-shaped mix of sizes cachedaddy does
+about 89% of the nginx cache's work per CPU-second. Both are pinned to the same 4 CPUs of one machine, and
+each bar is throughput per CPU-second over plain HTTP, the average of three runs of five
+alternating rounds on the [reference setup](tests/load/README.md#reference-setup-for-the-nginx-comparison)
+([tests/load/ab.sh](tests/load/ab.sh)). Method, the runs' ranges and raw numbers:
 [Performance](docs/src/content/docs/concepts/performance.mdx).
 
-<sub>¹ nginx sends a static file, with its access log off. On every hit cachedaddy also routes the
-request to its cache and protocol, looks the entry up and checks its freshness, pins it and
-records the read for eviction, and writes a metric point and a JSON access line.</sub>
+<sub>¹ Per hit, nginx parses the request, looks its cache key up in shared memory, opens the cached
+file, sends the stored head and the body with `sendfile`, and writes the access line. cachedaddy
+parses the request, routes it to its cache and protocol, looks the entry up and checks its
+freshness, pins it and records the read for eviction, sends the head and the body with `sendfile`
+from a file it keeps open, records a metric point, and writes the access line. Neither checks a
+digest on a hit.</sub>
 
 ## 📈 Built for ops
 

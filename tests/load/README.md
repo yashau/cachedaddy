@@ -1,7 +1,7 @@
 # Load and performance tests
 
 How fast cachedaddy is, measured the same way every time: the performance targets in
-[AGENTS.md](../../AGENTS.md#performance-hard-targets) each have a script here that measures them
+[AGENTS.md](../../AGENTS.md#performance) each have a script here that measures them
 and judges them. Like the end-to-end tests they run from an orchestrating machine over SSH on
 disposable hosts, never on a development machine, and they share
 [tests/e2e/lib.sh](../e2e/lib.sh) and its variables (`E2E_SERVER`, `E2E_CLIENT`, ...). Set the

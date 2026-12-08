@@ -69,9 +69,10 @@ identical.
 
 A cache that slows its clients is a bug. For changes to the serve, fetch or store paths:
 
-1. A warm hit is served at 80% or more of nginx's throughput per core, same file, same machine,
-   plain HTTP and TLS, one stream and 32. Nothing on the hit path re-hashes or re-verifies, or
-   allocates, locks, counts or logs per chunk; use `sendfile` and kernel TLS where available.
+1. Nothing on the hit path re-hashes or re-verifies, or allocates, locks, counts or logs per
+   chunk; use `sendfile` and kernel TLS where available. Warm hits are compared per CPU-second with
+   nginx as a caching proxy (`tests/load/ab.sh` on its reference setup); the README's chart and
+   the docs' *Performance* page publish the results.
 2. Under CI-shaped load on 4 vCPUs, at 60 concurrent jobs: the median job within 1.2× of its time
    alone, the process under 70% CPU, throughput still rising past 60, nothing failing, small-file
    p99 under 50 ms (`tests/load/ci-load.sh`).

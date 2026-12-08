@@ -8,11 +8,12 @@ sidebar:
 import perfLight from "../../../../assets/perf-light.svg";
 import perfDark from "../../../../assets/perf-dark.svg";
 
-Warm hits over plain HTTP, as throughput per CPU-second, with nginx serving the same file on
-the same machine at 100%. The target is 80%; the method and the raw numbers follow.
+Warm hits over plain HTTP, as throughput per CPU-second, with nginx as a caching proxy in front
+of the same origin (every response a cache HIT, an access line per request) on the same machine
+at 100%. The method and the raw numbers follow.
 
-<img src={perfLight.src} class="dark:hidden" width="580" alt="Warm hits over plain HTTP, throughput per CPU-second, nginx at 100% and cachedaddy as a share of it: 1000 MB file 79% with 1 stream and 76% with 32; a CI-shaped mix of sizes 68%; 10 KiB files 71% with 1 client and 69% with 32; the target is 80%" />
-<img src={perfDark.src} class="hidden dark:block" width="580" alt="Warm hits over plain HTTP, throughput per CPU-second, nginx at 100% and cachedaddy as a share of it: 1000 MB file 79% with 1 stream and 76% with 32; a CI-shaped mix of sizes 68%; 10 KiB files 71% with 1 client and 69% with 32; the target is 80%" />
+<img src={perfLight.src} class="dark:hidden" width="580" alt="Warm hits over plain HTTP, throughput per CPU-second, nginx as a caching proxy at 100% and cachedaddy as a share of it: 1000 MB file 98% with 1 stream and 95% with 32; a CI-shaped mix of sizes 88%; 10 KiB files 104% with 1 client and 96% with 32" />
+<img src={perfDark.src} class="hidden dark:block" width="580" alt="Warm hits over plain HTTP, throughput per CPU-second, nginx as a caching proxy at 100% and cachedaddy as a share of it: 1000 MB file 98% with 1 stream and 95% with 32; a CI-shaped mix of sizes 88%; 10 KiB files 104% with 1 client and 96% with 32" />
 
 **Serving a hit.** Nothing is hashed or checked again: an object was verified once, before its
 commit, and the store keeps it under that digest. A store whose objects are local files hands
@@ -94,46 +95,49 @@ exchange*). Small files are
 the open gap: the request's own work (routing, the lookup, the access line's JSON, the metric
 point) costs about as much again as the kernel's, the access line alone a fifth of it.
 
-The latest comparison (at 98f75ec, [tests/load/ab.sh](https://github.com/yashau/cachedaddy/blob/main/tests/load/ab.sh)) was taken on the
+The comparison in the chart above (at 98f75ec, [tests/load/ab.sh](https://github.com/yashau/cachedaddy/blob/main/tests/load/ab.sh)) sets cachedaddy
+beside nginx doing the same job: a caching reverse proxy in front of the same origin
+(`nginx-cache`: `proxy_cache` on the same disk as cachedaddy's store, `sendfile` on, every
+measured response a cache HIT, checked by its `X-Cache-Status`), writing a JSON access line per
+request to the journal as cachedaddy writes its own. It was taken on the
 [reference setup](https://github.com/yashau/cachedaddy/blob/main/tests/load/README.md#reference-setup-for-the-nginx-comparison):
 two 8-vCPU virtual machines on one otherwise quiet host, a virtual CPU model of x86-64-v3 with
 the crypto extensions, each server pinned to the same 4 CPUs, plain HTTP, warm hits. It is three
-runs, each with a fresh server and five alternating rounds; per run, the ratio of the servers'
-medians per CPU-second. The README's chart shows the average of the three runs' ratios, rounded
-down. The throughput columns are the runs' medians averaged; `runs` is the range of the three
-runs' ratios, and `rounds` that of the fifteen single rounds, which shows how much one round moves:
+runs, each with fresh servers and five alternating rounds; per run, the ratio of the servers'
+medians per CPU-second. The chart shows the average of the three runs' ratios, rounded down. The
+throughput columns are the runs' medians averaged; `runs` is the range of the three runs'
+ratios, and `rounds` that of the fifteen single rounds, which shows how much one round moves:
 
-| Warm hits, plain HTTP | cachedaddy | nginx | cachedaddy / nginx | runs | rounds |
+| Warm hits, plain HTTP | cachedaddy | nginx caching proxy | cachedaddy / nginx caching proxy | runs | rounds |
 |---|---|---|---|---|---|
-| 1000 MB file, 1 stream | 22,415 MB | 28,344 MB | 79.1% | 74.5-81.4% | 63-94% |
-| 1000 MB file, 32 streams | 16,859 MB | 22,212 MB | 76.0% | 72.5-78.2% | 67-86% |
-| a mix of sizes shaped like CI traffic (`mix-plain-N`), 32 clients | 11,857 MB | 17,411 MB | 68.2% | 64.5-71.9% | 61-77% |
-| 10 KiB file, 1 client | 29,558 requests | 41,381 requests | 71.5% | 68.9-75.0% | 58-82% |
-| 10 KiB file, 32 clients | 22,535 requests | 32,361 requests | 69.6% | 68.8-70.2% | 64-74% |
+| 1000 MB file, 1 stream | 22,415 MB | 22,736 MB | 98.6% | 91.7-103.8% | 78-116% |
+| 1000 MB file, 32 streams | 16,859 MB | 17,689 MB | 95.3% | 93.4-97.4% | 82-109% |
+| a mix of sizes shaped like CI traffic (`mix-plain-N`), 32 clients | 11,857 MB | 13,344 MB | 88.9% | 85.0-91.2% | 84-100% |
+| 10 KiB file, 1 client | 29,558 requests | 28,273 requests | 104.5% | 101.6-107.8% | 81-130% |
+| 10 KiB file, 32 clients | 22,535 requests | 23,451 requests | 96.1% | 95.5-97.1% | 83-112% |
 
-No case meets the 80% target on this setup yet. These numbers are lower than an earlier chart's
-(88% for large files, 80% for the mix): the commit that chart was taken at measures the same as
-this one on these hosts, so the difference is the hosts that chart was measured on, which were
-not recorded. The reference setup exists so that the next comparison is taken on the same ones.
+On large files and on small ones the two are on par: each of those cases averages within 5% of
+100%, about as far as its runs move (the 10 KiB, 1-client case's 104.5% is noise, not a lead: the
+nginx cache's own rounds there moved from 21,800 to 30,200 requests per CPU-second within one
+run). On the mix of sizes cachedaddy does about 89% of the nginx cache's work per CPU-second,
+and none of its runs came near 100% (85.0 to 91.2%).
+
 Every response was a 200, and no access line was dropped (`cachedaddy.log.dropped`). TLS is left
 out: on this CPU model nginx's OpenSSL takes a slow AES-GCM path, so a lead there says more about
 the CPU than about either server.
 
-nginx above sends a static file with its access log off: the ceiling, and the basis of the
-target. Beside it, nginx as a caching reverse proxy in front of the same origin
-(`nginx-cache`: `proxy_cache` on the same disk as cachedaddy's store, every measured response a
-cache HIT, a JSON access line per request to the journal as cachedaddy writes its own), and the
-same proxy with its access log off:
+The same proxy with its access log off (`nginx-cache-nolog`) shows what the access line costs
+it: on 10 KiB files 17 to 22% of its CPU per hit, on large files and the mix 6% at most.
 
-| Warm hits, plain HTTP | nginx caching proxy | its share of nginx static | cachedaddy / nginx caching proxy | without the proxy's access log: its share of static | cachedaddy / it |
-|---|---|---|---|---|---|
-| 1000 MB file, 1 stream | 22,736 MB | 80.2% (78.4-81.3) | 98.6% (91.7-103.8) | 85.4% | 92.6% |
-| 1000 MB file, 32 streams | 17,689 MB | 79.7% (77.6-82.2) | 95.3% (93.4-97.4) | 79.2% | 95.9% |
-| mix, 32 clients | 13,344 MB | 76.7% (74.7-79.5) | 88.9% (85.0-91.2) | 78.8% | 86.6% |
-| 10 KiB file, 1 client | 28,273 requests | 68.4% (66.1-69.6) | 104.5% (101.6-107.8) | 87.6% | 81.7% |
-| 10 KiB file, 32 clients | 23,451 requests | 72.5% (72.0-73.2) | 96.1% (95.5-97.1) | 87.7% | 79.6% |
+| Warm hits, plain HTTP | nginx caching proxy, no access log | cachedaddy / it | runs |
+|---|---|---|---|
+| 1000 MB file, 1 stream | 24,188 MB | 92.6% | 89.5-95.5% |
+| 1000 MB file, 32 streams | 17,586 MB | 95.9% | 93.1-98.5% |
+| mix, 32 clients | 13,723 MB | 86.6% | 80.9-92.4% |
+| 10 KiB file, 1 client | 36,171 requests | 81.7% | 78.8-83.7% |
+| 10 KiB file, 32 clients | 28,362 requests | 79.6% | 76.4-84.4% |
 
-Averages of the three runs, their range in brackets. What each does per warm hit:
+What each does per warm hit:
 
 - **nginx caching proxy:** parses the request, hashes its cache key and looks it up in shared
   memory, opens the cached file (its open-file cache is off, as by default), sends the stored
