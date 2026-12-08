@@ -9,8 +9,9 @@
 //! from the page cache to the socket. The first request that is anything else (another method, a
 //! body, `Expect`, `Upgrade`, a head this parser refuses or that is too large) hands the
 //! connection to hyper for the rest of its life, with every byte read so far replayed first, so
-//! hyper answers it exactly as it would have from the start, its errors included. TLS connections
-//! and HTTP/2 always go to hyper.
+//! hyper answers it exactly as it would have from the start, its errors included. A TLS
+//! connection comes here once the kernel encrypts its records (the docs, *Kernel TLS*); one
+//! rustls encrypts, and HTTP/2, always go to hyper.
 //!
 //! What the response says follows hyper's rules: `HTTP/1.0` to an HTTP/1.0 request; the body's
 //! length as `Content-Length` when it is known, else chunked to HTTP/1.1 and delimited by the
@@ -98,7 +99,9 @@ pub(super) async fn serve(
             return Ended::Closed;
         };
         let running = phase.now() == Phase::Running;
-        let keep_alive = head.keep_alive && running;
+        // A connection the kernel encrypts ends after the response that takes it past what its
+        // keys should carry (the docs, *Kernel TLS*).
+        let keep_alive = head.keep_alive && running && !io.spent();
         let mut watch = Watch {
             buffer: &mut buffer,
             limit,

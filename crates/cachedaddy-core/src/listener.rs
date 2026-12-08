@@ -39,17 +39,25 @@ use crate::net::{AddrPrefix, allowed};
 use crate::settings::{self, KeyExchange, TlsSource};
 use cachedaddy_api::clock::Coarse;
 
-/// A listener's TLS: the acceptor, and its handshakes' counters.
+/// A listener's TLS: the acceptor, its handshakes' counters, and kernel TLS's when its
+/// connections may move into the kernel (`tls.kernel`, on Linux).
 #[derive(Clone)]
 pub(crate) struct Tls {
     acceptor: TlsAcceptor,
     handshakes: Arc<cachedaddy_tls::ServerHandshakes>,
+    kernel: Option<Arc<cachedaddy_tls::kernel::Counts>>,
 }
 
 impl Tls {
     /// TLS answering with `resolver`'s certificate and accepting `kx`'s groups, its handshakes
-    /// counted as `listener`'s. The mode in effect is logged.
-    fn new(resolver: Arc<dyn ResolvesServerCert>, kx: KeyExchange, listener: &str) -> Self {
+    /// counted as `listener`'s; with `kernel`, its HTTP/1.1 connections move into the kernel's
+    /// TLS where it can take them. The mode in effect is logged.
+    fn new(
+        resolver: Arc<dyn ResolvesServerCert>,
+        kx: KeyExchange,
+        listener: &str,
+        kernel: bool,
+    ) -> Self {
         match kx {
             KeyExchange::PqOnly => info!(
                 listener,
@@ -62,14 +70,18 @@ impl Tls {
                 "TLS key exchange: X25519MLKEM768 for clients that offer it, classical groups for the rest"
             ),
         }
+        let kernel = (kernel && cfg!(target_os = "linux"))
+            .then(|| cachedaddy_tls::kernel::Counts::for_listener(listener));
         Self {
-            acceptor: acceptor(resolver, kx),
+            acceptor: acceptor(resolver, kx, kernel.is_some()),
             handshakes: cachedaddy_tls::ServerHandshakes::for_listener(listener),
+            kernel,
         }
     }
 }
 
 pub(crate) mod h1;
+mod kernel;
 mod phase;
 
 use phase::Phases;
@@ -136,7 +148,12 @@ impl Settings {
                         })?)
                     }
                 };
-                Some(Tls::new(resolver, tls.key_exchange, &listener.name()))
+                Some(Tls::new(
+                    resolver,
+                    tls.key_exchange,
+                    &listener.name(),
+                    tls.kernel,
+                ))
             }
             None => None,
         };
@@ -152,7 +169,12 @@ impl Settings {
             Some(tls) => {
                 let failed = |error: String| format!("[internal] TLS: {error}");
                 let resolver = files(&tls.cert, &tls.key).map_err(failed)?;
-                Some(Tls::new(resolver, KeyExchange::PqOnly, "internal"))
+                Some(Tls::new(
+                    resolver,
+                    KeyExchange::PqOnly,
+                    "internal",
+                    tls.kernel,
+                ))
             }
             None => None,
         };
@@ -207,12 +229,14 @@ fn files(cert: &Path, key: &Path) -> Result<Arc<dyn ResolvesServerCert>, String>
 }
 
 /// Builds a TLS acceptor answering with `resolver`'s certificate, accepting `kx`'s key exchange
-/// groups, offering HTTP/2 and HTTP/1.1 by ALPN.
-fn acceptor(resolver: Arc<dyn ResolvesServerCert>, kx: KeyExchange) -> TlsAcceptor {
+/// groups, offering HTTP/2 and HTTP/1.1 by ALPN; its connections' secrets extractable for the
+/// kernel with `kernel`.
+fn acceptor(resolver: Arc<dyn ResolvesServerCert>, kx: KeyExchange, kernel: bool) -> TlsAcceptor {
     let mut config = cachedaddy_tls::server_builder(kx)
         .with_no_client_auth()
         .with_cert_resolver(resolver);
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    config.enable_secret_extraction = kernel;
     TlsAcceptor::from(Arc::new(config))
 }
 
@@ -477,7 +501,7 @@ impl Connection {
         let settings = Arc::clone(&self.settings);
         // While draining, its close waits until the client has every byte (see `linger`).
         let stream = Linger::new(self.stream, settings.idle_timeout, self.phase.clone());
-        let mut stream = IdleIo::new(stream, settings.idle_timeout);
+        let stream = IdleIo::new(stream, settings.idle_timeout);
         let conn = |tls| {
             Arc::new(Conn {
                 peer: self.peer,
@@ -485,51 +509,25 @@ impl Connection {
                 settings: Arc::clone(&settings),
             })
         };
-        if settings.tls.is_none() {
-            // Plain: HTTP/2 with prior knowledge goes to hyper; HTTP/1 is served by `h1` until
-            // a request needs hyper.
-            let sniff = tokio::time::timeout(settings.header_timeout, sniff(&mut stream));
-            let sniffed = tokio::select! {
-                biased;
-                () = stopping(&self.phase) => return,
-                sniffed = sniff => sniffed,
-            };
-            let (seen, http2) = match sniffed {
-                Ok(Ok(sniffed)) => sniffed,
-                Ok(Err(error)) => {
-                    debug!(peer = %self.peer, %error, "connection closed before its first request");
-                    return;
-                }
-                Err(_) => {
-                    debug!(peer = %self.peer, "connection closed: no request head in time");
-                    return;
-                }
-            };
-            let conn = conn(false);
-            let seen = if http2 {
-                seen
-            } else {
-                let ended = tokio::select! {
-                    biased;
-                    () = self.phase.reached(Phase::Abort) => return,
-                    ended = h1::serve(&mut stream, seen, &conn, &self.service, &self.phase) => ended,
-                };
-                match ended {
-                    h1::Ended::Closed => return,
-                    h1::Ended::HandOff(rest) => rest,
-                }
-            };
-            let io = Prefixed::new(seen, Box::new(stream) as Box<dyn Io>);
-            hyper_serve(io, http2, conn, self.service, &self.phase, self.peer).await;
+        let Some(tls) = &settings.tls else {
+            plain(
+                stream,
+                Vec::new(),
+                None,
+                conn(false),
+                &self.service,
+                &self.phase,
+            )
+            .await;
             return;
-        }
-        let setup = tokio::time::timeout(settings.header_timeout, setup(stream, &settings));
+        };
+        let setup = tokio::time::timeout(settings.header_timeout, setup(stream, tls));
         let setup = tokio::select! {
             biased;
             () = stopping(&self.phase) => return,
             setup = setup => setup,
         };
-        let (io, tls, http2) = match setup {
+        let ready = match setup {
             Ok(Ok(ready)) => ready,
             Ok(Err(error)) => {
                 debug!(peer = %self.peer, %error, "connection closed before its first request");
@@ -540,8 +538,85 @@ impl Connection {
                 return;
             }
         };
-        hyper_serve(io, http2, conn(tls), self.service, &self.phase, self.peer).await;
+        match ready {
+            Ready::Hyper(io, http2) => {
+                let service = Arc::clone(&self.service);
+                hyper_serve(io, http2, conn(true), service, &self.phase, self.peer).await;
+            }
+            Ready::Kernel(stream, seen, alpn) => {
+                plain(
+                    stream,
+                    seen,
+                    alpn.map(|_| false),
+                    conn(true),
+                    &self.service,
+                    &self.phase,
+                )
+                .await;
+            }
+        }
     }
+}
+
+/// Serves a connection whose socket carries plaintext (plain HTTP, or TLS the kernel encrypts):
+/// `seen` is what was read of it already; `http2` the protocol if ALPN told (else the first
+/// bytes do). HTTP/2 goes to hyper; HTTP/1 is served by `h1` until a request needs hyper.
+async fn plain(
+    mut stream: IdleIo<Linger>,
+    seen: Vec<u8>,
+    http2: Option<bool>,
+    conn: Arc<Conn>,
+    service: &Arc<dyn Service>,
+    phase: &Watch,
+) {
+    let peer = conn.peer;
+    let (seen, http2) = match http2 {
+        Some(http2) => (seen, http2),
+        None => {
+            let sniff =
+                tokio::time::timeout(conn.settings.header_timeout, sniff_from(seen, &mut stream));
+            let sniffed = tokio::select! {
+                biased;
+                () = stopping(phase) => return,
+                sniffed = sniff => sniffed,
+            };
+            match sniffed {
+                Ok(Ok(sniffed)) => sniffed,
+                Ok(Err(error)) => {
+                    debug!(%peer, %error, "connection closed before its first request");
+                    return;
+                }
+                Err(_) => {
+                    debug!(%peer, "connection closed: no request head in time");
+                    return;
+                }
+            }
+        }
+    };
+    let seen = if http2 {
+        seen
+    } else {
+        let ended = tokio::select! {
+            biased;
+            () = phase.reached(Phase::Abort) => return,
+            ended = h1::serve(&mut stream, seen, &conn, service, phase) => ended,
+        };
+        match ended {
+            h1::Ended::Closed => return,
+            h1::Ended::HandOff(rest) => rest,
+        }
+    };
+    let io = Prefixed::new(seen, Box::new(stream) as Box<dyn Io>);
+    hyper_serve(io, http2, conn, Arc::clone(service), phase, peer).await;
+}
+
+/// A TLS connection after its handshake: served by hyper over rustls (HTTP/2 by ALPN), or with
+/// its records in the kernel, as a plain one ([`plain`]): the plaintext rustls read already, and
+/// whether ALPN agreed HTTP/2, if it agreed anything.
+enum Ready {
+    Hyper(Prefixed<Box<dyn Io>>, bool),
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Kernel(IdleIo<Linger>, Vec<u8>, Option<bool>),
 }
 
 /// Serves the rest of a connection with hyper.
@@ -575,44 +650,63 @@ async fn hyper_serve(
     }
 }
 
-/// The TLS handshake, if any, and the protocol: by ALPN, or by the first bytes.
-async fn setup(
-    stream: IdleIo<Linger>,
-    settings: &Settings,
-) -> io::Result<(Prefixed<Box<dyn Io>>, bool, bool)> {
-    let (mut io, tls, alpn): (Box<dyn Io>, bool, Option<bool>) = match &settings.tls {
-        Some(tls) => {
-            let stream = match tls.acceptor.accept(stream).await {
-                Ok(stream) => stream,
-                Err(error) => {
-                    if tls.handshakes.failed(&error) {
-                        debug!(
-                            listener = %settings.address,
-                            "TLS handshake refused: the client offers no key exchange group this \
-                             listener accepts (under pq-only, no X25519MLKEM768)"
-                        );
-                    }
-                    return Err(error);
-                }
-            };
-            tls.handshakes.completed(stream.get_ref().1);
-            let alpn = stream.get_ref().1.alpn_protocol().map(|p| p == b"h2");
-            (Box::new(stream), true, alpn)
+/// The TLS handshake, then the connection's records into the kernel where it can take them,
+/// else the protocol: by ALPN, or by the first bytes.
+async fn setup(stream: IdleIo<Linger>, tls: &Tls) -> io::Result<Ready> {
+    let support = cachedaddy_tls::kernel::support();
+    // Read a record at a time only for a connection that may move.
+    let bounded = tls.kernel.is_some() && support.why_unavailable().is_none();
+    let mut stream = match tls
+        .acceptor
+        .accept(kernel::Records::new(stream, bounded))
+        .await
+    {
+        Ok(stream) => stream,
+        Err(error) => {
+            if tls.handshakes.failed(&error) {
+                debug!(
+                    "TLS handshake refused: the client offers no key exchange group this \
+                     listener accepts (under pq-only, no X25519MLKEM768)"
+                );
+            }
+            return Err(error);
         }
-        None => (Box::new(stream), false, None),
     };
-    if let Some(http2) = alpn {
-        return Ok((Prefixed::new(Vec::new(), io), tls, http2));
+    tls.handshakes.completed(stream.get_ref().1);
+    let alpn = stream.get_ref().1.alpn_protocol().map(|p| p == b"h2");
+    if let Some(counts) = &tls.kernel {
+        match cachedaddy_tls::kernel::eligible(support, stream.get_ref().1) {
+            #[cfg(target_os = "linux")]
+            Ok(()) => return kernel::into_kernel(stream, Arc::clone(counts), alpn).await,
+            #[cfg(not(target_os = "linux"))]
+            Ok(()) => {}
+            Err(why) => counts.fell_back(why),
+        }
     }
-    let (seen, http2) = sniff(&mut io).await?;
-    Ok((Prefixed::new(seen, io), tls, http2))
+    stream.get_mut().0.unbound();
+    let mut io: Box<dyn Io> = Box::new(stream);
+    if let Some(http2) = alpn {
+        return Ok(Ready::Hyper(Prefixed::new(Vec::new(), io), http2));
+    }
+    let (seen, http2) = sniff_from(Vec::new(), &mut io).await?;
+    Ok(Ready::Hyper(Prefixed::new(seen, io), http2))
 }
 
-/// Reads the first bytes, as many as tell HTTP/2's preface from anything else: the bytes, and
-/// whether they are the preface.
-async fn sniff(io: &mut (impl AsyncRead + Unpin)) -> io::Result<(Vec<u8>, bool)> {
-    let mut seen = vec![0; H2_PREFACE.len()];
-    let mut filled = 0;
+/// Reads the first bytes after `seen` (read already), as many as tell HTTP/2's preface from
+/// anything else: the bytes, and whether they are the preface.
+async fn sniff_from(
+    mut seen: Vec<u8>,
+    io: &mut (impl AsyncRead + Unpin),
+) -> io::Result<(Vec<u8>, bool)> {
+    let mut filled = seen.len();
+    let known = filled.min(H2_PREFACE.len());
+    if seen[..known] != H2_PREFACE[..known] {
+        return Ok((seen, false));
+    }
+    if filled >= H2_PREFACE.len() {
+        return Ok((seen, true));
+    }
+    seen.resize(H2_PREFACE.len(), 0);
     while filled < seen.len() {
         let read = io.read(&mut seen[filled..]).await?;
         if read == 0 {
@@ -729,6 +823,13 @@ impl<T> IdleIo<T> {
                 .as_mut()
                 .reset(Instant::now() + self.timeout.saturating_sub(idle));
         }
+    }
+}
+
+impl IdleIo<Linger> {
+    /// [`Linger::spent`]: whether the next response should be the connection's last.
+    pub(crate) fn spent(&mut self) -> bool {
+        self.inner.spent()
     }
 }
 
@@ -890,6 +991,8 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Prefixed<T> {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod ktls_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

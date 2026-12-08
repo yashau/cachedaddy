@@ -112,6 +112,9 @@ listenfd = "1.0.2"
 # MD5, only for the ETag of a RubyGems compact index file written without its held versions:
 # Bundler 2.4 takes that ETag for the file's MD5. Already in the build through sqlx.
 md-5 = "0.11.0"
+# Kernel TLS without unsafe code of our own (the docs, *Kernel TLS*): the TCP_ULP, TLS_TX and
+# TLS_RX socket options and the record type of what `recvmsg` reads. Linux only.
+nix = { version = "0.32.0", default-features = false }
 object_store = { version = "0.14.2", default-features = false }
 # Exact: the core uses the experimental bound instruments (the docs, *Metrics on the hot path*),
 # whose API an update may change.

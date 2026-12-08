@@ -714,6 +714,67 @@ fn tls(meter: &Meter) {
             }
         })
         .build();
+    kernel_tls(meter);
+}
+
+/// Kernel TLS's counters, by listener: connections moved into the kernel, those left in rustls
+/// by reason, and those closed because the kernel cannot follow (the docs, *Kernel TLS*).
+fn kernel_tls(meter: &Meter) {
+    use cachedaddy_tls::kernel::{Close, Fallback, counts};
+    meter
+        .u64_observable_counter("cachedaddy.tls.kernel.connections")
+        .with_description(
+            "TLS connections a listener moved into the kernel's TLS after the handshake.",
+        )
+        .with_callback(|observer| {
+            for listener in counts() {
+                observer.observe(
+                    listener.connections(),
+                    &[KeyValue::new("listener", listener.listener().to_owned())],
+                );
+            }
+        })
+        .build();
+    meter
+        .u64_observable_counter("cachedaddy.tls.kernel.fallbacks")
+        .with_description(
+            "TLS connections a listener kept in user space, by reason: unavailable, cipher, \
+             version, http2; failed when the kernel refused the keys and the connection closed.",
+        )
+        .with_callback(|observer| {
+            for listener in counts() {
+                for reason in Fallback::ALL {
+                    observer.observe(
+                        listener.fallbacks(reason),
+                        &[
+                            KeyValue::new("listener", listener.listener().to_owned()),
+                            KeyValue::new("reason", reason.as_str()),
+                        ],
+                    );
+                }
+            }
+        })
+        .build();
+    meter
+        .u64_observable_counter("cachedaddy.tls.kernel.closes")
+        .with_description(
+            "Kernel TLS connections cachedaddy closed because the kernel cannot follow, by \
+             reason: key-update (the client updated its keys) or limit (its keys carried enough).",
+        )
+        .with_callback(|observer| {
+            for listener in counts() {
+                for reason in Close::ALL {
+                    observer.observe(
+                        listener.closes(reason),
+                        &[
+                            KeyValue::new("listener", listener.listener().to_owned()),
+                            KeyValue::new("reason", reason.as_str()),
+                        ],
+                    );
+                }
+            }
+        })
+        .build();
 }
 
 #[cfg(test)]

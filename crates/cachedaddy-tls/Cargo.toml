@@ -22,6 +22,12 @@ serde.workspace = true
 tower-service.workspace = true
 tracing.workspace = true
 
+# Kernel TLS (src/kernel.rs): the socket options and `recvmsg` from nix, the alert a closing
+# connection sends from socket2's `sendmsg`.
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { workspace = true, features = ["socket", "uio"] }
+socket2.workspace = true
+
 [dev-dependencies]
 hyper-rustls = { workspace = true, features = ["aws-lc-rs", "http1", "tls12"] }
 hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }

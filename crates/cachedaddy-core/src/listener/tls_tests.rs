@@ -205,6 +205,7 @@ async fn the_internal_listener_is_post_quantum_only() {
                 key: dir.path().join("key.pem"),
                 ca_file: None,
                 server_name: None,
+                kernel: true,
             }),
         };
         Settings::internal(&internal).unwrap()

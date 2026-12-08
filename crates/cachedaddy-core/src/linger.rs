@@ -58,6 +58,21 @@ pub(crate) struct Linger {
     /// older, and is read again.
     written: Coarse,
     state: State,
+    /// The connection's records, once the kernel encrypts them (the docs, *Kernel TLS*).
+    #[cfg(target_os = "linux")]
+    kernel: Option<Box<Kernel>>,
+}
+
+/// A connection the kernel encrypts: what it sent, and how its end went.
+#[cfg(target_os = "linux")]
+struct Kernel {
+    counts: Arc<cachedaddy_tls::kernel::Counts>,
+    /// Bytes sent since the keys were installed, against the limits.
+    sent: u64,
+    /// Whether its closing by a limit is counted.
+    limited: bool,
+    /// Whether `close_notify` was sent (or could not be).
+    notified: bool,
 }
 
 enum State {
@@ -83,7 +98,83 @@ impl Linger {
             phase,
             written: Coarse::now(),
             state: State::Open,
+            #[cfg(target_os = "linux")]
+            kernel: None,
         }
+    }
+
+    /// Moves `connection`, whose handshake is done and whose output is all written, into the
+    /// kernel's TLS on this socket: from now on it reads and writes plaintext, its records the
+    /// kernel's (the docs, *Kernel TLS*).
+    ///
+    /// # Errors
+    ///
+    /// rustls's or the kernel's: the connection is spent either way.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn kernel_tls(
+        &mut self,
+        connection: rustls::ServerConnection,
+        counts: Arc<cachedaddy_tls::kernel::Counts>,
+    ) -> io::Result<()> {
+        cachedaddy_tls::kernel::install(&self.stream, connection)?;
+        self.kernel = Some(Box::new(Kernel {
+            counts,
+            sent: 0,
+            limited: false,
+            notified: false,
+        }));
+        Ok(())
+    }
+
+    /// As if the kernel encrypted this connection and it had sent `sent` bytes, for the tests
+    /// of the limits.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn pretend_kernel_tls(
+        &mut self,
+        counts: Arc<cachedaddy_tls::kernel::Counts>,
+        sent: u64,
+    ) {
+        self.kernel = Some(Box::new(Kernel {
+            counts,
+            sent,
+            limited: false,
+            // A pretend connection has no keys to send an alert under.
+            notified: true,
+        }));
+    }
+
+    /// Whether this connection has sent as much as its keys should carry
+    /// ([`cachedaddy_tls::kernel::SOFT_LIMIT`]), so its next response should be its last. Counted
+    /// once, when it first says so.
+    pub(crate) fn spent(&mut self) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(kernel) = &mut self.kernel
+            && kernel.sent >= cachedaddy_tls::kernel::SOFT_LIMIT
+        {
+            if !kernel.limited {
+                kernel.limited = true;
+                kernel.counts.closed(cachedaddy_tls::kernel::Close::Limit);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// An error once the kernel's keys have carried [`cachedaddy_tls::kernel::HARD_LIMIT`].
+    fn writable(&mut self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(kernel) = &mut self.kernel
+            && kernel.sent >= cachedaddy_tls::kernel::HARD_LIMIT
+        {
+            if !kernel.limited {
+                kernel.limited = true;
+                kernel.counts.closed(cachedaddy_tls::kernel::Close::Limit);
+            }
+            return Err(io::Error::other(
+                "the connection sent as much as its TLS keys may carry",
+            ));
+        }
+        Ok(())
     }
 
     /// Sends up to `count` bytes of `file` from `*offset` straight from the page cache
@@ -96,6 +187,7 @@ impl Linger {
         offset: &mut u64,
         count: usize,
     ) -> Poll<io::Result<usize>> {
+        self.writable()?;
         loop {
             ready!(self.stream.poll_write_ready(cx))?;
             let stream = &self.stream;
@@ -111,11 +203,84 @@ impl Linger {
         }
     }
 
-    fn wrote<T>(&mut self, result: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
-        if let Poll::Ready(Ok(_)) = result {
+    fn wrote(&mut self, result: Poll<io::Result<usize>>) -> Poll<io::Result<usize>> {
+        if let Poll::Ready(Ok(_n)) = result {
             self.written = Coarse::now();
+            #[cfg(target_os = "linux")]
+            if let Some(kernel) = &mut self.kernel {
+                kernel.sent += _n as u64;
+            }
         }
         result
+    }
+
+    /// Reads what the kernel decrypted: application data, or the end of the connection.
+    #[cfg(target_os = "linux")]
+    fn poll_read_kernel(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        use cachedaddy_tls::kernel::{Close, Received, receive};
+        loop {
+            ready!(self.stream.poll_read_ready(cx))?;
+            let stream = &self.stream;
+            let unfilled = buf.initialize_unfilled();
+            let received =
+                stream.try_io(tokio::io::Interest::READABLE, || receive(stream, unfilled));
+            let received = match received {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                received => received?,
+            };
+            return Poll::Ready(match received {
+                Received::Data(n) => {
+                    buf.advance(n);
+                    Ok(())
+                }
+                Received::Closed => Ok(()),
+                Received::KeyUpdate => {
+                    if let Some(kernel) = &self.kernel {
+                        kernel.counts.closed(Close::KeyUpdate);
+                    }
+                    Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "the client updated its TLS keys, which kernel TLS cannot follow; it \
+                         reconnects",
+                    ))
+                }
+                Received::Alert(description) => Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    format!("the client sent the TLS alert {description}"),
+                )),
+                Received::Unexpected(kind) => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("a TLS record of type {kind} after the handshake"),
+                )),
+            });
+        }
+    }
+
+    /// Sends `close_notify` once, before the write side is shut down; a failure to is left to
+    /// the shutdown that follows.
+    #[cfg(target_os = "linux")]
+    fn poll_close_notify(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        let Some(kernel) = &mut self.kernel else {
+            return Poll::Ready(());
+        };
+        while !kernel.notified {
+            if ready!(self.stream.poll_write_ready(cx)).is_err() {
+                kernel.notified = true;
+                break;
+            }
+            let stream = &self.stream;
+            match stream.try_io(tokio::io::Interest::WRITABLE, || {
+                cachedaddy_tls::kernel::send_close_notify(stream)
+            }) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Ok(()) | Err(_) => kernel.notified = true,
+            }
+        }
+        Poll::Ready(())
     }
 }
 
@@ -125,6 +290,10 @@ impl AsyncRead for Linger {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        #[cfg(target_os = "linux")]
+        if self.kernel.is_some() {
+            return self.poll_read_kernel(cx, buf);
+        }
         Pin::new(&mut self.stream).poll_read(cx, buf)
     }
 }
@@ -135,6 +304,7 @@ impl AsyncWrite for Linger {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        self.writable()?;
         let written = Pin::new(&mut self.stream).poll_write(cx, buf);
         self.wrote(written)
     }
@@ -144,6 +314,7 @@ impl AsyncWrite for Linger {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
+        self.writable()?;
         let written = Pin::new(&mut self.stream).poll_write_vectored(cx, bufs);
         self.wrote(written)
     }
@@ -161,6 +332,9 @@ impl AsyncWrite for Linger {
         loop {
             match &mut this.state {
                 State::Open => {
+                    // TLS's own end first, for a connection the kernel encrypts.
+                    #[cfg(target_os = "linux")]
+                    ready!(this.poll_close_notify(cx));
                     let draining = this.phase.now() != Phase::Running;
                     let socket = draining.then(|| Socket::of(&this.stream)).flatten();
                     // Nothing in flight (an idle keep-alive connection): close at once, without
