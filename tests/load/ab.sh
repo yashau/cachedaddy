@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# Warm hits of several cachedaddy builds and nginx side by side on one host, rounds alternating:
-# MB and requests per CPU-second of each server, requests/s and the p99 of small responses, per
-# case (plain HTTP or TLS, cipher suite, key exchange, one stream or many, large files, small ones
-# or a mix shaped like CI traffic). For an A/B of builds (a regression, a fix) and for the
-# comparison with nginx (AGENTS.md, target 1), on the same files, certificate and CPUs.
+# Warm hits of several cachedaddy builds and nginx as a caching proxy side by side on one host,
+# rounds alternating: MB and requests per CPU-second of each server, requests/s and the p99 of
+# small responses, per case (plain HTTP or TLS, cipher suite, key exchange, one stream or many,
+# large files, small ones or a mix shaped like CI traffic). For an A/B of builds (a regression, a
+# fix) and for the comparison with nginx as a caching proxy (the README's chart; tests/load/
+# README.md, *Reference setup for the nginx comparison*), on the same files, certificate and CPUs.
 #   setup    nginx unpacked from the distribution's packages into the host's run directory
 #            (`apt-get download`, `dpkg -x`; nothing installed), a test CA and certificate, the
 #            files (LOAD_AB_BIG_MB of one large file and the mix's sizes), nginx (the origin on
-#            loopback, and plain and TLS listeners) and one transient unit per build, each pinned
+#            loopback, and plain and TLS listeners serving the files itself), the nginx caching
+#            proxies (LOAD_AB_NGINX_CACHE) and one transient unit per build, each pinned
 #            to LOAD_AB_SERVER_CPUS with plain and TLS listeners of its own, its own data; every
 #            file fetched once through each build and checked by SHA-256
 #   compare  LOAD_AB_ROUNDS rounds; in each, every case, and in each case every server in turn
@@ -35,9 +37,9 @@
 # N is LOAD_AB_STREAMS (32).
 #
 # Builds (LOAD_AB_BUILDS): space-separated `label=path`, the path a cachedaddy binary on the host
-# relative to the SSH user's home; nginx is always a contestant unless LOAD_AB_NGINX=false. Build
-# i listens on LOAD_AB_PORT + 2i (plain) and + 2i + 1 (TLS), its admin on 127.0.0.1:
-# LOAD_AB_ADMIN_PORT + i; nginx on LOAD_AB_NGINX_PORT and + 1, its origin on LOAD_AB_ORIGIN_PORT.
+# relative to the SSH user's home. Build i listens on LOAD_AB_PORT + 2i (plain) and + 2i + 1
+# (TLS), its admin on 127.0.0.1:LOAD_AB_ADMIN_PORT + i; nginx on LOAD_AB_NGINX_PORT and + 1, its
+# origin on LOAD_AB_ORIGIN_PORT.
 # LOAD_AB_KX, when set, is every build's listener `key_exchange` (builds that predate the setting
 # refuse it). LOAD_AB_ENV_<label> (the label with any character but letters, digits and `_` as
 # `_`), when set, is space-separated NAME=value pairs in that build's environment, to compare one
@@ -45,17 +47,20 @@
 # `StandardOutput=` (`null`, or `append:<file>`): by default the units log to the journal, whose
 # work per access line can cap a fast host's requests/s (the docs, *When stdout's reader falls
 # behind*), so set it when the server rather than the journal is to be measured.
-# LOAD_AB_NGINX_CACHE, space-separated, adds nginx as a caching reverse proxy in front of the same
-# origin as contestants, each its own unit on the same CPUs: `nginx-cache` (LOAD_AB_NGINX_PORT + 2
-# and + 3) logs a JSON line per request to the journal through syslog, as cachedaddy's units log
-# theirs to the journal through stdout; `nginx-cache-nolog` (+ 4 and + 5) is the same with the
-# access log off. Their cache (proxy_cache_path, sendfile, the lock and revalidation on, 200s fresh
+# LOAD_AB_NGINX_CACHE, space-separated (`nginx-cache` by default; empty for none), is nginx as a
+# caching reverse proxy in front of the same origin, the comparison, each its own unit on the same
+# CPUs: `nginx-cache` (LOAD_AB_NGINX_PORT + 2 and + 3) logs a JSON line per request to the
+# journal through syslog, as cachedaddy's units log theirs to the journal through stdout;
+# `nginx-cache-nolog` (+ 4 and + 5) is the same with the access log off. Their cache (proxy_cache_path, sendfile, the lock and revalidation on, 200s fresh
 # for a week, so every warm request is a hit) is on the same disk as the builds' stores, warmed by
 # setup's fetch like theirs, and every measured response must say HIT (X-Cache-Status, counted by
 # the clients; the journal's own rate limit may drop log lines, so the log cannot be counted).
 # compare ends by reporting, per unit, the access lines the journal kept against the requests
 # answered: its rate limit (journald.conf's RateLimitBurst, 10,000 lines per 30 s per unit by
 # default) discards the rest after the unit has written them, the builds' and nginx-cache's alike.
+# LOAD_AB_NGINX=true adds nginx serving the files itself, its access log off (`nginx`), as a
+# contestant: a ceiling, since it does none of a cache's work; off by default. Its unit runs either
+# way, as the origin.
 #
 # Clients (LOAD_AB_CLIENTS): space-separated SSH targets that each run every case's
 # LOAD_AB_STREAMS streams at once, for a server one client host cannot saturate; E2E_CLIENT
@@ -86,10 +91,10 @@ UNIT=${LOAD_AB_UNIT:-cachedaddy-ab}
 DIR=${LOAD_AB_DIR:-load-ab}
 PORT=${LOAD_AB_PORT:-18300}
 ADMIN_PORT=${LOAD_AB_ADMIN_PORT:-28300}
-NGINX=${LOAD_AB_NGINX:-true}
+NGINX=${LOAD_AB_NGINX:-false}
 NGINX_PORT=${LOAD_AB_NGINX_PORT:-18290}
 ORIGIN_PORT=${LOAD_AB_ORIGIN_PORT:-18299}
-NGINX_CACHE=${LOAD_AB_NGINX_CACHE:-}
+NGINX_CACHE=${LOAD_AB_NGINX_CACHE-nginx-cache}
 for v in $NGINX_CACHE; do
   case $v in nginx-cache | nginx-cache-nolog) ;; *) echo "LOAD_AB_NGINX_CACHE: unknown $v (nginx-cache, nginx-cache-nolog)" >&2; exit 1 ;; esac
 done
@@ -317,7 +322,7 @@ EOF
   for c in $CLIENTS $BG_CLIENT; do
     E2E_CLIENT=$c on_client "$CLIENT_DIR" "$ca" <<<'mkdir -p "$HOME/$1"; printf "%s\n" "$2" > "$HOME/$1/ca.pem"'
   done
-  local want got file label plain tls unit
+  local want got label plain tls unit
   want=$(on_server "$DIR" <<<'cd "$HOME/$1/files" && sha256sum -- *.bin | sort -k2')
   while read -r label plain tls unit; do
     got=$(on_client "$CLIENT_DIR" "$NAME" "$E2E_SERVER_ADDR" "$plain" <<'EOF'
