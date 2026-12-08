@@ -1,6 +1,7 @@
 //! Connection workers: one thread per CPU the process may use, each running a single-threaded
-//! runtime with its own I/O driver, and accepted connections spread over them. A connection
-//! stays on the worker it was given, so its sends always start on that worker's thread, rather
+//! runtime with its own I/O driver. A connection is accepted on the shared runtime and moves to
+//! a worker once the core's own HTTP/1 path serves it without rustls (`plain`); it stays on the
+//! worker it was given until hyper takes it over, so its sends always start on that worker's thread, rather
 //! than on whichever thread of a shared runtime last polled the I/O driver, which with cheap
 //! sends (kernel TLS) gathers every connection's sends on one CPU and so on one transmit queue
 //! (the docs, *Connection workers*). Each connection goes to the worker with the fewest open

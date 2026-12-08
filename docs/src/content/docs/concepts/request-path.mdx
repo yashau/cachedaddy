@@ -8,8 +8,11 @@ sidebar:
 1. **Accept.** A listener accepts TCP, with TLS if configured, up to its connection cap. A peer
    outside the listener's allowlist that is not a trusted proxy is closed at once. The client
    address and scheme are the socket's, or the forwarded headers' when the peer is a configured
-   trusted proxy (R44, see [*TLS and access*](/network/tls)). Plain HTTP/1 requests without a body are parsed by
-   the core itself and the rest by hyper (see [*TLS and access*](/network/tls), [*Listeners*](/network/tls)).
+   trusted proxy (R44, see [*TLS and access*](/network/tls)). HTTP/1 requests without a body, plain or
+   over TLS the kernel can take, are parsed by the core itself and the rest by hyper (see [*TLS
+   and access*](/network/tls), [*Kernel TLS*](/network/kernel-tls)). A connection the core
+   serves without rustls runs on one of the connection workers, a runtime per CPU; the rest run
+   on the shared runtime ([*Performance*](/concepts/performance), *Connection workers*).
 2. **Route.** Methods other than GET, HEAD, POST and PUT get 405. The router picks one cache by
    Host (HTTP/2's authority, or a trusted proxy's forwarded host) and the longest matching path
    prefix, matched by whole segments (`/pypi` matches `/pypi/x`, not `/pypix`). Unknown names and

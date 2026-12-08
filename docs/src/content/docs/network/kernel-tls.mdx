@@ -5,30 +5,33 @@ sidebar:
   order: 8
 ---
 
-On Linux, a TLS listener hands a connection's record encryption to the kernel once rustls has
-finished the handshake. From then on the socket carries plaintext, and the connection is served
-like a plain HTTP one: the core's own HTTP/1 path, and a hit's file sent with `sendfile` straight
-from the page cache, the kernel encrypting it on the way out. Without this, a TLS hit is read into
-the process, sealed record by record by rustls and written out, and every TLS connection is served
-by hyper. It is on by default (`tls.kernel`, per listener and on `[internal]`; see
+On Linux, a TLS listener hands an HTTP/1 connection's record encryption to the kernel when the
+connection first sends a file of 64 KiB or more. From then on the socket carries plaintext, and
+the connection is served like a plain HTTP one: a hit's file sent with `sendfile` straight from
+the page cache, the kernel encrypting it on the way out, on one of the server's connection
+workers ([*Performance*](/concepts/performance), *Connection workers*). Until then, rustls
+encrypts it and the core's own HTTP/1 path serves it, since a small body costs less to seal in
+the process than the move costs. Without kernel TLS, a TLS hit is read into the process, sealed
+record by record by rustls and written out, and every TLS connection is served by hyper. It is on by default (`tls.kernel`, per listener and on `[internal]`; see
 [*Listeners*](/reference/configuration/listeners)); the numbers are on
 [*Performance*](/concepts/performance).
 
 ## What moves, and what stays in user space
 
 The handshake is rustls's, unchanged (X25519MLKEM768, the certificate, ALPN). After it, a
-connection moves into the kernel when all of these hold:
+connection can move into the kernel when all of these hold:
 
 - the kernel has the `tls` upper layer protocol: the `tls` module is loaded, or built in;
 - TLS 1.3 was agreed, with AES-128-GCM, AES-256-GCM or ChaCha20-Poly1305, and the kernel takes
   that cipher both ways (Linux 5.11 and later take all three);
-- ALPN agreed HTTP/1.1, or nothing.
+- ALPN agreed HTTP/1.1, or nothing and the client's first bytes are not HTTP/2's.
 
-Otherwise the connection stays in rustls, as every connection did before, and is counted in
+It moves before the first response that is a file of 64 KiB or more; one that never sends such a
+file stays in rustls and is counted nowhere. Otherwise the connection stays in rustls, as every connection did before, and is counted in
 `cachedaddy.tls.kernel.fallbacks` by `reason`: `unavailable`, `cipher`, `version` (TLS 1.2, under
 `key_exchange = "pq-first"`) or `http2`. HTTP/2 stays in user space by design: hyper frames every
 body in user space, so there is no `sendfile` to gain, and the kernel would only move the cipher.
-Moved connections are counted in `cachedaddy.tls.kernel.connections`. Elsewhere than Linux nothing
+Connections that moved are counted in `cachedaddy.tls.kernel.connections`. Elsewhere than Linux nothing
 moves and nothing is counted.
 
 What the kernel offers is probed once, at startup, on a loopback connection of the process's own,
@@ -44,11 +47,11 @@ cannot go on in either place: it is closed, warned of and counted as `failed`, a
 reconnects.
 
 The move itself: the kernel takes each direction's keys with the sequence number of the next
-record, so nothing may be read off the socket that rustls has not decrypted when they move.
-During the handshake the socket is read one TLS record at a time, never past the record being
-read. A record the client sent with its `Finished` (its first request, often) is read to its end
-and decrypted by rustls, and that plaintext is replayed before the socket is read again. Anything
-rustls still had to send (its session tickets) is written first.
+record, so nothing may be read off the socket that rustls has not decrypted when they move. The
+reads of a connection that may move note where each record the client sends ends. When the keys
+move, a record begun (a pipelined request, half arrived) is read to its end and decrypted by
+rustls, and what rustls decrypted and the server has not read yet is served before the socket is
+read again. Anything rustls still had to send is written first.
 
 ## Loading the module
 
@@ -94,12 +97,13 @@ is loaded, and its `TlsCurrTxSw` and `TlsCurrRxSw` count the connections the ker
   Clients update keys rarely: Java's (Maven, Gradle) once 128 GiB is encrypted under one key in
   either direction by default (`jdk.tls.keyLimits` in `java.security`, AES-GCM and
   ChaCha20-Poly1305 alike), most others only near their own sending limit, which a client that
-  downloads never reaches.
+  downloads never reaches. Before the move rustls follows a KeyUpdate, as it always has.
 - **The limits of one key:** the kernel neither counts records nor rekeys. AES-GCM is safe for
   about 2^24.5 full records (some 389 GB) under one key (RFC 8446, *Limits on Key Usage*), so a
   connection that has sent or received 64 GiB ends after the response under way
   (`connection: close`), below Java's 128 GiB, and one that sends 256 GiB within a single response
-  is cut. Both are counted as `cachedaddy.tls.kernel.closes{reason="limit"}`.
+  is cut. Each record rustls sent or received under the keys before the move counts as a full one
+  (16 KiB), so the count is never below what the keys carried. Both are counted as `cachedaddy.tls.kernel.closes{reason="limit"}`.
 - **Draining and handover:** a connection in the kernel drains and lingers as a plain one does
   ([*Shutdown*](/operations/shutdown)); during a [handover](/operations/handover) the old process
   keeps serving the connections it holds, kernel TLS or not, until they finish.

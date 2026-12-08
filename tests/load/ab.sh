@@ -89,7 +89,9 @@
 # `sendfile` serves TLS too: nginx's best case for TLS, as kernel TLS is cachedaddy's. Each run
 # counts the connections the kernel took over (`ktls_conns`, from TlsTxSw in /proc/net/tls_stat),
 # which must be more than 0 over TLS for the servers in LOAD_AB_KTLS (space-separated labels;
-# `nginx-cache-ktls` by default) and 0 for every other server and over plain HTTP.
+# `nginx-cache-ktls` by default) and 0 for every other server and over plain HTTP. A cachedaddy
+# build moves a connection into the kernel only before a file response of 64 KiB or more, so
+# its 10 KiB and new-connection cases must have none, unless a background of TLS downloads runs.
 # compare ends by reporting, per unit, the access lines the journal kept against the requests
 # answered: its rate limit (journald.conf's RateLimitBurst, 10,000 lines per 30 s per unit by
 # default) discards the rest after the unit has written them, the builds' and nginx-cache's alike.
@@ -109,8 +111,8 @@
 # cold fills, hashed while streamed and written (LOAD_AB_CACHE_EXTRA keeps the store's size in
 # bounds). Each run's result counts the background's downloads finished while it ran
 # (`bg_done`) and their rate (`bg_per_s`), so that a build's small requests are compared at the
-# background work it got through. LOAD_AB_CACHE_EXTRA, when set, is TOML added to every build's cache (e.g.
-# `max_size = "8GiB"`). Everything runs as the SSH user; the host needs systemd, passwordless sudo, curl,
+# background work it got through. LOAD_AB_CACHE_EXTRA, when set, is TOML added to every
+# build's cache (e.g. `max_size = "8GiB"`). Everything runs as the SSH user; the host needs systemd, passwordless sudo, curl,
 # openssl, apt-get and dpkg; the client curl (with OpenSSL 3.5 or later for the hs-pq case) and
 # mise (tests/e2e/lib.sh: the mix's URL list).
 # results.jsonl, one object per run: round, case, server, requests, bytes, seconds, cpu_seconds,
@@ -118,8 +120,8 @@
 # not_200, cs_per_req (the server's context switches per request, voluntary and not, from its
 # unit's threads), log_dropped (the JSON lines a build's stdout writer dropped during the run,
 # `[log] overflow = "drop"`, the default; 0 for nginx), ktls_conns (connections the host handed to
-# kernel TLS during the run), cache_hits (responses whose X-Cache-Status
-# was HIT: every one of nginx-cache's).
+# kernel TLS during the run), cache_hits (responses whose X-Cache-Status was HIT: every one of
+# nginx-cache's), bg_done and bg_per_s (the background's downloads finished, and per second).
 # Remote snippets are single-quoted on purpose: they expand on the hosts.
 # shellcheck disable=SC2016
 
@@ -546,9 +548,12 @@ measure() { # <round> <case> <label> <plain> <tls> <unit>
   }' <<<"$round $case $label $line $before $after ${bg:-0 0}")"
   log "$(jq -r '"round \(.round) \(.case | . + " " * (14 - length)) \(.server | . + " " * (10 - length)) \(.bytes / 1e6 / .seconds | floor | tostring | " " * (6 - length) + .) MB/s \(.requests / .seconds | floor | tostring | " " * (6 - length) + .) req/s \(.cpu_seconds / .seconds * 100 | floor / 100) cores \(.mb_per_cpu_s | floor | tostring | " " * (6 - length) + .) MB/cpu-s \(.req_per_cpu_s | tostring | " " * (7 - length) + .) req/cpu-s  p99 \(.p99_ms) ms  steal \(.steal_pct) %  client \(.client_cpu_pct) %\(if .not_200 > 0 then "  \(.not_200) not 200" else "" end)\(if .log_dropped > 0 then "  \(.log_dropped) log lines dropped" else "" end)"' <<<"$(tail -1 "$LOAD_RUN/results.jsonl")")"
   check "$(jq -r 'if .not_200 == 0 then 0 else 1 end' <<<"$(tail -1 "$LOAD_RUN/results.jsonl")")" "ab: round $round $case $label: every answer 200"
-  local want_ktls=0
-  # HTTP/2 stays in user space; the background's downloads are over TLS whatever the case.
-  if [[ " $KTLS " == *" $label "* ]] && { { [ "$(cut -d- -f2 <<<"$case")" != plain ] && [[ $case != *-h2-* ]]; } || [ -n "$BG_CLIENT" ]; }; then
+  local want_ktls=0 files
+  files=$(cut -d- -f1 <<<"$case")
+  # HTTP/2 stays in user space, and cachedaddy keeps a connection there until it sends a large
+  # file (small.bin is not); the background's large downloads are over TLS whatever the case.
+  if [[ " $KTLS " == *" $label "* ]] && { { [ "$(cut -d- -f2 <<<"$case")" != plain ] && [[ $case != *-h2-* ]] &&
+    { [[ $label == nginx* ]] || [ "$files" = big ] || [ "$files" = mix ]; }; } || [ -n "$BG_CLIENT" ]; }; then
     want_ktls=1
   fi
   check "$(jq -r --argjson w "$want_ktls" 'if (.ktls_conns > 0) == ($w == 1) then 0 else 1 end' <<<"$(tail -1 "$LOAD_RUN/results.jsonl")")" \

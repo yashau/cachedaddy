@@ -32,7 +32,12 @@ pin and read lease until it ends:
   thread's own, kept from response to response at its length, so a small hit neither allocates
   nor zeroes one (zeroing 10 KiB before each read was a sixth of a small hit's count under
   Cachegrind, below).
-- *TLS and HTTP/2*: read 64 KiB at a time on the request's own thread, with `preadv2` and
+- *TLS HTTP/1 the kernel encrypts* ([*Kernel TLS*](/network/kernel-tls)): as plain HTTP/1, the
+  kernel sealing the records on their way out. A connection stays in rustls, served by the same
+  path, until its first response that is a file of 64 KiB or more; then its keys move to the
+  kernel, and that response and every one after it go out with `sendfile`. Smaller bodies cost
+  less through rustls than the move does.
+- *TLS in rustls and HTTP/2*: read 64 KiB at a time on the request's own thread, with `preadv2` and
   `RWF_NOWAIT`, which copies what the page cache holds and never waits for the disk; only bytes
   not cached go to the blocking pool. A 64 KiB step is one of the two chunks a connection's
   memory allows for its body ([*Memory cap*](/concepts/fetcher/responses)); 256 KiB steps served TLS at the same rate per
@@ -40,6 +45,22 @@ pin and read lease until it ends:
 - Another store (S3) streams through `BlobStore::get`, as before.
 The access line and the request's metric point are written once, when the body ends (step 10 of
 [*A request, end to end*](/concepts/request-path)); nothing is counted, logged or allocated per chunk.
+
+**Connection workers.** A runtime's I/O driver wakes the task of every socket that is ready on
+the thread that polled it, so a connection's next write runs where its last readiness arrived.
+When sending costs little (a file with `sendfile`, plain or encrypted by the kernel), the sends of
+many connections gather on one CPU, and on the network card's transmit queue that CPU is mapped
+to (XPS), whose one queue then caps them all. So the server runs a connection worker per CPU
+(`available_parallelism`, nothing fixed): a thread with a single-threaded runtime and an I/O
+driver of its own. Every connection is accepted, its TLS handshake done and its protocol told on
+the shared runtime. An HTTP/1 connection the core serves itself, plain or encrypted by the
+kernel, then moves to the worker with the fewest open connections and stays there; the first
+request hyper takes over (one with a body) moves it back. HTTP/2, TLS that rustls encrypts,
+fetches and cold fills, uploads, the admin listener and the background tasks (eviction, metrics,
+exporters, lease renewals) stay on the shared runtime, whose threads steal work from each other,
+so heavy work never holds a light connection behind it on one thread. The log writer has a
+thread of its own, as before. An idle worker is a parked thread with an epoll descriptor and its
+timers: nothing wakes it, and a host with many CPUs pays a thread and a few kilobytes for each.
 
 **The access line's reader.** The access line costs the server little, but its reader pays for
 every one: at tens of thousands of hits per second, the journal (and a syslog daemon forwarding
@@ -188,8 +209,8 @@ scheduling and I/O driver, each 7 to 12% of the server's samples, with no single
 2%. On one CPU the same load costs 24 µs per request: a saturated thread finds many connections
 ready at each wake-up, where 4 CPUs at a third busy each sleep and wake for nearly every request
 (0.9 context switches per request). Serving each connection on one of a thread per CPU, each
-with a runtime of its own, was tried: it traded the scheduler's work-stealing for more I/O
-driver wake-ups and measured the same within the rounds' spread, so it was not kept. What was
+with a runtime of its own, measured the same for small hits within the rounds' spread; it was
+kept later for large files (*Connection workers*, above). What was
 kept trims the per-request work: the clocks of a connection's timers read the kernel's coarse
 clock (a precise read is about 100 ns on a VM's clock source), the filesystem store's open files
 are kept in 16 maps with a lock each rather than one, a fetch looks for a flight to join without
