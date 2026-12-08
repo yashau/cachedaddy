@@ -13,8 +13,8 @@ origin (every response a cache HIT, an access line per request) on the same mach
 scaled to that proxy over plain HTTP: over plain HTTP, and over the same TLS on both, with and
 without nginx's kernel TLS. The method and the raw numbers follow.
 
-<img src={perfLight.src} class="dark:hidden" width="580" alt="Warm hits, throughput per CPU-second, each case scaled to nginx as a caching proxy over plain HTTP at 100%. Plain HTTP, cachedaddy: 1000 MB file 99% with 1 stream and 96% with 32; a CI-shaped mix of sizes 87%; 10 KiB files 101% with 1 client and 94% with 32. TLS 1.3 with X25519MLKEM768 and AES-256-GCM, the nginx cache, the nginx cache with kernel TLS and cachedaddy: 1000 MB file, 1 stream, 3.9%, 11% and 8.1%; 32 streams, 4.7%, 11% and 8.6%; the mix, 5.6%, 13% and 10%; 10 KiB files, 1 client, 76%, 66% and 78%; 32 clients, 80%, 66% and 73%" />
-<img src={perfDark.src} class="hidden dark:block" width="580" alt="Warm hits, throughput per CPU-second, each case scaled to nginx as a caching proxy over plain HTTP at 100%. Plain HTTP, cachedaddy: 1000 MB file 99% with 1 stream and 96% with 32; a CI-shaped mix of sizes 87%; 10 KiB files 101% with 1 client and 94% with 32. TLS 1.3 with X25519MLKEM768 and AES-256-GCM, the nginx cache, the nginx cache with kernel TLS and cachedaddy: 1000 MB file, 1 stream, 3.9%, 11% and 8.1%; 32 streams, 4.7%, 11% and 8.6%; the mix, 5.6%, 13% and 10%; 10 KiB files, 1 client, 76%, 66% and 78%; 32 clients, 80%, 66% and 73%" />
+<img src={perfLight.src} class="dark:hidden" width="580" alt="Warm hits, throughput per CPU-second, each case scaled to nginx as a caching proxy over plain HTTP at 100%. Plain HTTP, cachedaddy: 1000 MB file 101% with 1 stream and 98% with 32; a CI-shaped mix of sizes 93%; 10 KiB files 103% with 1 client and 103% with 32. TLS 1.3 with X25519MLKEM768 and AES-256-GCM, the nginx cache, the nginx cache with kernel TLS and cachedaddy with kernel TLS: 1000 MB file, 1 stream, 3.9%, 11% and 11%; 32 streams, 4.7%, 11% and 11%; the mix, 5.6%, 13% and 13%; 10 KiB files, 1 client, 76%, 66% and 78%; 32 clients, 80%, 66% and 78%" />
+<img src={perfDark.src} class="hidden dark:block" width="580" alt="Warm hits, throughput per CPU-second, each case scaled to nginx as a caching proxy over plain HTTP at 100%. Plain HTTP, cachedaddy: 1000 MB file 101% with 1 stream and 98% with 32; a CI-shaped mix of sizes 93%; 10 KiB files 103% with 1 client and 103% with 32. TLS 1.3 with X25519MLKEM768 and AES-256-GCM, the nginx cache, the nginx cache with kernel TLS and cachedaddy with kernel TLS: 1000 MB file, 1 stream, 3.9%, 11% and 11%; 32 streams, 4.7%, 11% and 11%; the mix, 5.6%, 13% and 13%; 10 KiB files, 1 client, 76%, 66% and 78%; 32 clients, 80%, 66% and 78%" />
 
 **Serving a hit.** Nothing is hashed or checked again: an object was verified once, before its
 commit, and the store keeps it under that digest. A store whose objects are local files hands
@@ -98,8 +98,10 @@ the crypto extensions, each server pinned to the same 4 CPUs, warm hits. Every r
 servers and five alternating rounds; per run, the ratio of the servers' medians per CPU-second.
 A figure is the average of the runs' ratios (the chart rounds it down), the throughput columns
 are the runs' medians averaged, `runs` is the range of the runs' ratios, and `rounds` that of the
-single rounds, which shows how much one round moves. All of it is one binary (built at 98f75ec,
-byte for byte the same as one built at 1dba51a).
+single rounds, which shows how much one round moves. Sessions 1 and 2 measured one binary from
+before kernel TLS and the connection workers (built at 98f75ec, byte for byte the same as one
+built at 1dba51a); session 3, on fresh machines, measured the build with them beside the build
+before.
 
 **Plain HTTP**, six runs in two sessions on fresh virtual machines a day apart: the first three
 (session 1) and the second three (session 2) average as shown, and the table's figure is the
@@ -121,7 +123,25 @@ the mix of sizes about 88%, the runs between 77% and 95%. Session 2 came out low
 on the 10 KiB cases, by more than session 1's own runs moved, with the same binary and setup: so
 a session's three runs understate how much a figure moves, which is why both are given.
 
-**TLS**, three runs in session 2 that measured three servers side by side: cachedaddy, the nginx
+**Plain HTTP, session 3**, three runs on the machines of the TLS runs below, measuring the nginx
+cache, cachedaddy and the build before side by side:
+
+| Warm hits, plain HTTP, session 3 | cachedaddy | nginx caching proxy | cachedaddy / it | runs | the build before | cachedaddy / it | runs |
+|---|---|---|---|---|---|---|---|
+| 1000 MB file, 1 stream | 21,214 MB | 17,203 MB | 123.4% | 120.6-127.5% | 20,801 MB | 102.0% | 99.7-103.8% |
+| 1000 MB file, 32 streams | 15,635 MB | 13,358 MB | 117.1% | 116.4-118.0% | 15,343 MB | 102.0% | 98.5-106.2% |
+| mix, 32 clients | 11,942 MB | 10,927 MB | 109.4% | 105.1-112.9% | 11,218 MB | 106.5% | 101.6-112.1% |
+| 10 KiB file, 1 client | 29,610 requests | 29,334 requests | 101.0% | 99.4-103.3% | 29,120 requests | 101.7% | 98.5-105.5% |
+| 10 KiB file, 32 clients | 25,440 requests | 24,422 requests | 104.2% | 101.9-108.2% | 23,137 requests | 110.1% | 105.1-114.0% |
+
+The nginx cache measured lower on large files in this session than in sessions 1 and 2 (17,203
+MB per CPU-second on the large file with one stream, against 21,849), with the same
+configuration, so the ratios to it run high here: the build before came out at 121%, 115%, 103%,
+99% and 95% of it. Against the build before, in the same runs, cachedaddy is on par on large
+files and on 10 KiB files with one client (102%), and does more on the mix (107%) and on 10 KiB
+files with 32 clients (110%), its connections served on the connection workers' runtimes.
+
+**TLS**, three runs in session 3 that measured three servers side by side: cachedaddy, the nginx
 cache, and the nginx cache with kernel TLS. All three agree the same TLS, checked from the
 client for each (`openssl s_client` and curl, ab.sh's `tls` step): TLS 1.3, the key exchange
 X25519MLKEM768 (cachedaddy's default `pq-only` listener; nginx's `ssl_ecdh_curve
@@ -129,38 +149,56 @@ X25519MLKEM768`, refusing X25519 alone and TLS 1.2 as cachedaddy does), TLS_AES_
 (nginx offers cachedaddy's suites through `ssl_conf_command Ciphersuites`, and the client
 offers AES-256-GCM alone), the same P-256 certificate, HTTP/1.1, and session tickets as each
 server's default (two per connection, which both resume; no measured connection resumes, each
-being a new client's). **cachedaddy has no kernel TLS:** it encrypts in user space and does not
-use `sendfile` over TLS. The nginx cache without kernel TLS does the same (OpenSSL encrypts;
+being a new client's). **cachedaddy uses kernel TLS** ([*Kernel TLS*](/network/kernel-tls)): a
+connection moves into the kernel before its first file of 64 KiB or more, and the large file and
+the mix go out with `sendfile`; 10 KiB files stay in rustls. The nginx cache without kernel TLS
+encrypts in user space (OpenSSL encrypts;
 nginx reads the cached file through `output_buffers 4 256k` with `ssl_buffer_size 64k`, its best
 on the large file over TLS, about a tenth more than the defaults of 2 x 32k and 16k). With
 kernel TLS (`ssl_conf_command Options KTLS`), OpenSSL hands each connection's records to the
 kernel after the handshake and `sendfile` serves TLS too: nginx's best case. Each run counts the
-connections the kernel took over (`/proc/net/tls_stat`): 490 per run, all the nginx cache with
-kernel TLS's, and none for the other two.
+connections the kernel took over (`/proc/net/tls_stat`): the nginx cache with kernel TLS's on
+every case, cachedaddy's on the large file and the mix, and none for the nginx cache without it.
 
 | Warm hits, TLS | cachedaddy | nginx caching proxy | cachedaddy / it | runs | nginx caching proxy, kernel TLS | cachedaddy / it | runs |
 |---|---|---|---|---|---|---|---|
-| 1000 MB file, 1 stream | 1,706 MB | 834 MB | 204.7% | 201.3-211.3% | 2,412 MB | 70.8% | 68.6-74.2% |
-| 1000 MB file, 32 streams | 1,557 MB | 855 MB | 182.2% | 178.9-187.3% | 2,110 MB | 73.9% | 71.6-77.0% |
-| mix, 32 clients | 1,541 MB | 818 MB | 188.3% | 183.5-191.2% | 1,978 MB | 77.9% | 76.2-79.7% |
-| 10 KiB file, 1 client | 22,222 requests | 21,479 requests | 103.6% | 99.4-108.6% | 18,686 requests | 118.9% | 117.7-120.2% |
-| 10 KiB file, 32 clients | 18,570 requests | 20,380 requests | 91.1% | 90.6-91.7% | 16,731 requests | 111.0% | 109.4-114.3% |
+| 1000 MB file, 1 stream | 2,618 MB | 923 MB | 284.3% | 261.0-302.6% | 2,610 MB | 100.3% | 97.2-103.7% |
+| 1000 MB file, 32 streams | 2,052 MB | 859 MB | 239.0% | 235.0-242.4% | 2,072 MB | 99.0% | 97.7-99.9% |
+| mix, 32 clients | 2,011 MB | 827 MB | 243.1% | 240.4-248.2% | 2,015 MB | 99.9% | 97.7-102.3% |
+| 10 KiB file, 1 client | 23,733 requests | 23,190 requests | 102.3% | 98.7-105.5% | 19,754 requests | 120.2% | 113.9-126.8% |
+| 10 KiB file, 32 clients | 19,857 requests | 19,895 requests | 99.9% | 94.8-103.0% | 16,995 requests | 116.8% | 115.2-119.8% |
 
-Against the nginx cache encrypting in user space, cachedaddy does 1.8 to 2 times the work per
-CPU-second on large files and the mix, is on par on 10 KiB files with one client, and does about
-91% of its work with 32 clients. With kernel TLS the nginx cache leads on large files and the
-mix, where cachedaddy does 71 to 78% of its work, and cachedaddy leads on 10 KiB files (111 to
-119%, every run above 109%): kernel TLS saves nginx the copies of a large body, but costs it more
-per small response than its own encryption does (its 10 KiB figures fall from 21,479 and 20,380
-requests per CPU-second to 18,686 and 16,731). The chart's TLS bars are each server's TLS
-throughput over the nginx cache's plain HTTP throughput in session 2 (its plain runs, on the same
-machines a few hours earlier), so they also show what TLS costs: on a large file, about nine
-tenths of a plain hit's throughput per CPU-second for each of the three, since a plain hit is a
-`sendfile` with no copy through user space.
+With kernel TLS on both, the two are on par per CPU-second on large files and the mix (99 to
+100%), and cachedaddy leads on 10 KiB files (117 to 120%, every run above 113%): the kernel's
+encryption costs nginx more per small response than its own does, where cachedaddy keeps small
+responses in rustls. In wall time on 32 streams cachedaddy delivered more, 7,692 MB/s on the
+large file against 6,072 (127%) and 6,272 against 4,674 on the mix (135%), its sends spread over
+the CPUs' transmit queues by the connection workers. Against the nginx cache encrypting in user
+space, cachedaddy does 2.4 to 2.8 times the work per CPU-second on large files and the mix, and
+is on par on 10 KiB files.
+
+Against the build before kernel TLS (the same runs, same machines), cachedaddy's own gain per
+CPU-second: 137% on the large file with one stream, 133% with 32 streams (and 127% in wall time,
+7,692 MB/s against 6,049), 133% on the mix, 105% and 107% on 10 KiB files with one client and 32.
+With the connection workers but kernel TLS off (`tls.kernel = false`), an earlier build of the
+same change measured within 2% of the one before on large files and the mix. On 8 CPUs (two runs) the gain per CPU-second was 145%, 137%
+and 135% on the large file and the mix, and 100% and 103% on 10 KiB files; there the large file's
+wall time was the host's limit, not the server's. New TLS connections (X25519MLKEM768, one
+10 KiB request each, 32 clients) measured 102.5% of the build before: such a connection never
+moves, where moving each into the kernel at once cost about a tenth.
+
+The chart's nginx bars are the earlier measurements: plain HTTP from sessions 1 and 2, and over
+TLS each nginx server's TLS throughput over the nginx cache's plain HTTP throughput in session 2,
+so they also show what TLS costs (the nginx cache from 3.9% on the large file to 80% on 10 KiB
+files, with kernel TLS 11% to 66%). cachedaddy's bars are placed from them by session 3's
+ratios, measured within each run, since the nginx cache itself measured differently between
+sessions: its plain bar is the sessions 1 and 2 figure times its ratio to the build before, and
+its TLS bar the average of its ratio to each nginx server times that server's bar.
 
 Where the nginx cache's TLS CPU goes without kernel TLS, from a profile of the 4 CPUs and their
-system calls during the large file with 32 streams, in CPU-seconds per GB served: nginx 1.16,
-cachedaddy 0.63. In the kernel, 0.69 against 0.38: OpenSSL writes each 16 KB record with its own
+system calls during the large file with 32 streams in session 2, beside cachedaddy's build before
+kernel TLS (both encrypting in user space), in CPU-seconds per GB served: nginx 1.16, cachedaddy
+0.63. In the kernel, 0.69 against 0.38: OpenSSL writes each 16 KB record with its own
 `write`, about 60,000 per GB, where cachedaddy's `writev` calls carry about 53 KB each, about
 19,000 per GB, so nginx pays for about three times the system calls and four times the virtio-net
 notifications (0.12 against 0.03) per GB. In the cipher, 0.31 (libcrypto) against about 0.11
