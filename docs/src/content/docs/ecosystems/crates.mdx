@@ -127,9 +127,10 @@ as a sparse registry. Plain `http` works too: cargo 1.100.0 took `sparse+http://
 on the test VMs. Over plain HTTP, though, cargo asks to upgrade to HTTP/2 (`Upgrade: h2c`),
 which the core's listeners do not do (they speak HTTP/2 on plain TCP only from its connection
 preface; see [*TLS and access*](/network/tls) for why there is no upgrade), so it stays on HTTP/1.1, without
-multiplexing. Where cold resolutions matter, serve cargo over HTTPS and give the crates cache
-`http_version = "http2"`: TLS listeners prefer HTTP/1.1 by default (*Choosing the HTTP
-version* on [*TLS and listeners*](/network/tls)), which would keep cargo on HTTP/1.1 there too. On the test VMs, a direct
+multiplexing. Where cold resolutions matter, serve cargo over HTTPS: there a crates cache prefers HTTP/2
+(the protocol's `http_version` is `http2`), although TLS listeners prefer HTTP/1.1 by default
+(*Choosing the HTTP version* on [*TLS and listeners*](/network/tls)). A crates cache that sets
+`http_version = "http1"` itself takes HTTP/1.1 and kernel TLS instead. On the test VMs, a direct
 cold fetch of a 132-crate tree took 2.4 s with HTTP/2 and 7.7 s with
 `CARGO_HTTP_MULTIPLEXING=false`; through the plain-HTTP cache it took 9.2 s cold and 0.9 s warm
 (`tests/e2e/crates.sh`). The protocol is the difference, not the cache: cargo's HTTP client
@@ -138,6 +139,25 @@ HTTP/1.1 at most two of the cold run's 304 requests are in flight at once, each 
 upstream round trip through the cache (9.2 s over 152 pairs is about 60 ms each). Over HTTP/2
 they share one connection without that limit. The warm run is the same HTTP/1.1 with no
 upstream behind each request, and takes 0.9 s.
+
+**HTTP/2 against HTTP/1.1 over TLS**, measured with `tests/load/cargo.sh`: cargo 1.100.0 against
+one cache over TLS on 4 server CPUs, `http_version` set to each in turn, three runs each in
+alternating order; a lockfile of 486 packages (421 `.crate` files for one target, 864 requests:
+443 index files and 421 downloads). The medians, wall time on the client and CPU seconds of the
+server:
+
+| Run | `http2` | `http1` (kernel TLS) |
+|---|---|---|
+| cold `cargo fetch`, the cache empty | 7.4 s, 4.75 CPU-s | 23.3 s, 5.40 CPU-s |
+| warm `cargo fetch` into an empty `CARGO_HOME` | 3.7 s, 0.71 CPU-s | 4.1 s, 0.20 CPU-s |
+| `cargo update` through the warm index | 0.88 s, 0.12 CPU-s | 0.96 s, 0.10 CPU-s |
+
+HTTP/2 is three times faster cold, where each request waits for crates.io, and no slower warm,
+where the downloads are hits. HTTP/1.1 with kernel TLS spends a quarter of HTTP/2's server CPU
+on a warm fetch (two connections, the `.crate` files sent with `sendfile`), and a little less
+on the index's small files, which never reach the kernel. So `http2` is the protocol's
+preference; a cache whose clients are nearly always warm, on a server short of CPU, can set
+`http1`.
 
 | Client | Setting |
 |---|---|
