@@ -132,7 +132,7 @@ async fn a_listener_on_http1_answers_an_h2_client_over_http1() {
 }
 
 #[tokio::test]
-async fn by_default_an_h2_client_gets_http1_unless_its_cache_asks_for_http2() {
+async fn by_default_a_client_offering_both_gets_http1_unless_its_cache_asks_for_http2() {
     let certificate = Certificate::new();
     let server = start_with(
         certificate.default_listener(),
@@ -152,11 +152,26 @@ async fn by_default_an_h2_client_gets_http1_unless_its_cache_asks_for_http2() {
             "{sni:?}"
         );
     }
-    // A client offering h2 alone agrees nothing with http/1.1 alone, and is refused.
-    let refused = certificate
+    // A client offering h2 alone still gets HTTP/2, and is served over it.
+    let h2_only = certificate
         .try_connect(address, Some("one.localhost"), &[H2])
-        .await;
-    assert!(refused.is_err(), "an h2-only client was accepted");
+        .await
+        .expect("an h2-only client is refused under http1");
+    assert_eq!(h2_only.get_ref().1.alpn_protocol(), Some(H2));
+    let (mut sender, connection) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        TokioIo::new(h2_only),
+    )
+    .await
+    .unwrap();
+    tokio::spawn(connection);
+    let request = http::Request::get(format!("https://one.localhost:{}/x", address.port()))
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let response = sender.send_request(request).await.unwrap();
+    assert_eq!(response.version(), http::Version::HTTP_2);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(String::from_utf8_lossy(&body).contains("cache: one\n"));
     // The cache that asks for HTTP/2 gets it on its host, for both clients.
     assert_eq!(
         certificate

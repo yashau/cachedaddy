@@ -152,9 +152,9 @@ pub struct Tls {
     #[serde(default = "yes")]
     pub kernel: bool,
     /// The HTTP versions offered by ALPN to clients whose SNI names no cache with an
-    /// `http_version` of its own: `http1` (the default: `http/1.1` alone, so a client that
-    /// offers `h2` gets HTTP/1.1, which kernel TLS can carry) or `http2` (`h2`, then
-    /// `http/1.1`). The docs, *TLS and listeners*.
+    /// `http_version` of its own: `http1` (the default: `http/1.1`, then `h2`, so a client that
+    /// offers both gets HTTP/1.1, which kernel TLS can carry, and one that offers `h2` alone
+    /// still gets HTTP/2) or `http2` (`h2`, then `http/1.1`). The docs, *TLS and listeners*.
     #[serde(default)]
     pub http_version: HttpVersion,
 }
@@ -167,9 +167,10 @@ pub struct Tls {
 pub enum HttpVersion {
     /// `h2` first, then `http/1.1`: HTTP/2 for every client that offers it.
     Http2,
-    /// `http/1.1` alone: HTTP/1.1 for every client, so a hit can go out with `sendfile` under
-    /// kernel TLS (the docs, *Kernel TLS*), at the cost of HTTP/2's multiplexing. The default:
-    /// clients that offer `h2` cost about half the CPU per byte or request this way.
+    /// `http/1.1` first, then `h2`: HTTP/1.1 for every client that offers it, so a hit can go out
+    /// with `sendfile` under kernel TLS (the docs, *Kernel TLS*), at the cost of HTTP/2's
+    /// multiplexing; HTTP/2 for a client that offers `h2` alone. The default: clients that offer
+    /// both cost about half the CPU per byte or request this way.
     #[default]
     Http1,
 }
@@ -180,7 +181,7 @@ impl HttpVersion {
     pub fn alpn(self) -> Vec<Vec<u8>> {
         match self {
             Self::Http2 => vec![b"h2".to_vec(), b"http/1.1".to_vec()],
-            Self::Http1 => vec![b"http/1.1".to_vec()],
+            Self::Http1 => vec![b"http/1.1".to_vec(), b"h2".to_vec()],
         }
     }
 }

@@ -31,8 +31,8 @@ file stays in rustls and is counted nowhere. Otherwise the connection stays in r
 `cachedaddy.tls.kernel.fallbacks` by `reason`: `unavailable`, `cipher`, `version` (TLS 1.2, under
 `key_exchange = "pq-first"`) or `http2`. HTTP/2 stays in user space by design: hyper frames every
 body in user space, so there is no `sendfile` to gain, and the kernel would only move the cipher.
-A listener offers HTTP/1.1 alone by default, so clients that offer `h2` as well come into the
-kernel too (*Kernel TLS for clients that offer HTTP/2*, below).
+A listener prefers HTTP/1.1 by default, so clients that offer `h2` as well come into the kernel
+too (*Kernel TLS for clients that offer HTTP/2*, below).
 Connections that moved are counted in `cachedaddy.tls.kernel.connections`. Elsewhere than Linux nothing
 moves and nothing is counted.
 
@@ -64,8 +64,8 @@ read again. Anything rustls still had to send is written first.
 ## Kernel TLS for clients that offer HTTP/2
 
 Most clients offer `h2` and `http/1.1` by ALPN (container engines, curl, most HTTP libraries).
-A TLS listener offers `http/1.1` alone by default (`tls.http_version = "http1"`), so they agree
-HTTP/1.1 and their connections move into the kernel as any HTTP/1.1 one does. HTTP/2 keeps them
+A TLS listener prefers HTTP/1.1 by default (`tls.http_version = "http1"`: ALPN offers
+`http/1.1`, then `h2`, for clients that speak only `h2`), so they agree HTTP/1.1 and their connections move into the kernel as any HTTP/1.1 one does. HTTP/2 keeps them
 in user space (`http2` above): even with the cipher in the kernel, its frames are built in the
 process, so there would be no `sendfile` and little to gain. To give some clients HTTP/2 anyway,
 offer `h2` on a listener or for one cache's hosts:
