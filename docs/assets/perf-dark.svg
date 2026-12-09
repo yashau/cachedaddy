@@ -1,82 +1,124 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 580 649" width="580" height="649" role="img" aria-labelledby="t d" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
-<title id="t">Warm hits per CPU-second; nginx cache, plain HTTP = 100%</title>
-<desc id="d">Five bars per case, each a share of the throughput per CPU-second of nginx as a caching proxy over plain HTTP in that case (every response a cache HIT, a JSON access line per request): over plain HTTP, the nginx cache and cachedaddy; over TLS 1.3 with X25519MLKEM768 and AES-256-GCM, the nginx cache, the nginx cache with kernel TLS, and cachedaddy with kernel TLS. Both servers pinned to the same 4 CPUs; each run the medians of 5 alternating rounds; the nginx bars from earlier sessions (plain HTTP 6 runs, TLS 3), cachedaddy's placed from them by its ratios measured in 3 later runs each. 1000 MB file, 1 stream: plain, nginx cache 100%, cachedaddy 101%; TLS, nginx cache 3.9%, nginx cache with kernel TLS 11%, cachedaddy 11%; 1000 MB file, 32 streams: plain, nginx cache 100%, cachedaddy 98%; TLS, nginx cache 4.7%, nginx cache with kernel TLS 11%, cachedaddy 11%; CI-shaped mix of sizes, 32 clients: plain, nginx cache 100%, cachedaddy 93%; TLS, nginx cache 5.6%, nginx cache with kernel TLS 13%, cachedaddy 13%; 10 KiB files, 1 client: plain, nginx cache 100%, cachedaddy 103%; TLS, nginx cache 76%, nginx cache with kernel TLS 66%, cachedaddy 78%; 10 KiB files, 32 clients: plain, nginx cache 100%, cachedaddy 103%; TLS, nginx cache 80%, nginx cache with kernel TLS 66%, cachedaddy 78%.</desc>
-<defs><pattern id="hatch" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="5" height="5" fill="#5f6670"/><rect width="2" height="5" fill="#8c959f"/></pattern></defs>
-<text x="12" y="22" font-size="16" font-weight="600" fill="#f0f6fc">Warm hits per CPU-second; nginx cache, plain HTTP = 100%</text>
-<text x="12" y="42" font-size="13" fill="#9198a1">Same machine, both on the same 4 CPUs; runs of 5 alternating rounds, averaged</text>
-<text x="12" y="60" font-size="13" fill="#9198a1">TLS 1.3, X25519MLKEM768, AES-256-GCM on both; cachedaddy with kernel TLS</text>
-<rect x="12" y="72" width="12" height="12" rx="2" fill="#8c959f"/>
-<text x="30" y="82.5" font-size="13" fill="#f0f6fc">nginx-cache, plain HTTP</text>
-<rect x="210" y="72" width="12" height="12" rx="2" fill="#dd5801"/>
-<text x="228" y="82.5" font-size="13" fill="#f0f6fc">cachedaddy, plain HTTP</text>
-<rect x="12" y="92" width="12" height="12" rx="2" fill="#5f6670"/>
-<text x="30" y="102.5" font-size="13" fill="#f0f6fc">nginx-cache, TLS</text>
-<rect x="210" y="92" width="12" height="12" rx="2" fill="url(#hatch)"/>
-<text x="228" y="102.5" font-size="13" fill="#f0f6fc">nginx-cache, TLS + kernel TLS</text>
-<rect x="12" y="112" width="12" height="12" rx="2" fill="#a3460c"/>
-<text x="30" y="122.5" font-size="13" fill="#f0f6fc">cachedaddy, TLS</text>
-<path d="M122 128V621" stroke="#3d444d" stroke-width="1"/>
-<path d="M232 128V621" stroke="#3d444d" stroke-width="1"/>
-<path d="M342 128V621" stroke="#3d444d" stroke-width="1"/>
-<path d="M452 128V621" stroke="#3d444d" stroke-width="1"/>
-<text x="12" y="636" font-size="12" fill="#9198a1" text-anchor="middle">0%</text>
-<text x="122" y="636" font-size="12" fill="#9198a1" text-anchor="middle">25%</text>
-<text x="232" y="636" font-size="12" fill="#9198a1" text-anchor="middle">50%</text>
-<text x="342" y="636" font-size="12" fill="#9198a1" text-anchor="middle">75%</text>
-<text x="452" y="636" font-size="12" fill="#9198a1" text-anchor="middle">100%</text>
-<text x="12" y="142" font-size="14" fill="#f0f6fc">1000 MB file, 1 stream</text>
-<path d="M12 150H449a3 3 0 0 1 3 3v4a3 3 0 0 1 -3 3H12Z" fill="#8c959f"/>
-<text x="457" y="159" font-size="11.5" font-weight="600" fill="#f0f6fc">100%</text>
-<path d="M12 162H457.36a3 3 0 0 1 3 3v4a3 3 0 0 1 -3 3H12Z" fill="#dd5801"/>
-<text x="465.36" y="171" font-size="11.5" font-weight="600" fill="#f0f6fc">101%</text>
-<path d="M12 179H26.5a3 3 0 0 1 3 3v4a3 3 0 0 1 -3 3H12Z" fill="#5f6670"/>
-<text x="34.5" y="188" font-size="11.5" font-weight="600" fill="#f0f6fc">3.9%</text>
-<path d="M12 191H59.62a3 3 0 0 1 3 3v4a3 3 0 0 1 -3 3H12Z" fill="url(#hatch)"/>
-<text x="67.62" y="200" font-size="11.5" font-weight="600" fill="#f0f6fc">11%</text>
-<path d="M12 203H59.29a3 3 0 0 1 3 3v4a3 3 0 0 1 -3 3H12Z" fill="#a3460c"/>
-<text x="67.29" y="212" font-size="11.5" font-weight="600" fill="#f0f6fc">11%</text>
-<text x="12" y="243" font-size="14" fill="#f0f6fc">1000 MB file, 32 streams</text>
-<path d="M12 251H449a3 3 0 0 1 3 3v4a3 3 0 0 1 -3 3H12Z" fill="#8c959f"/>
-<text x="457" y="260" font-size="11.5" font-weight="600" fill="#f0f6fc">100%</text>
-<path d="M12 263H440.2a3 3 0 0 1 3 3v4a3 3 0 0 1 -3 3H12Z" fill="#dd5801"/>
-<text x="448.2" y="272" font-size="11.5" font-weight="600" fill="#f0f6fc">98%</text>
-<path d="M12 280H29.89a3 3 0 0 1 3 3v4a3 3 0 0 1 -3 3H12Z" fill="#5f6670"/>
-<text x="37.89" y="289" font-size="11.5" font-weight="600" fill="#f0f6fc">4.7%</text>
-<path d="M12 292H60.57a3 3 0 0 1 3 3v4a3 3 0 0 1 -3 3H12Z" fill="url(#hatch)"/>
-<text x="68.57" y="301" font-size="11.5" font-weight="600" fill="#f0f6fc">11%</text>
-<path d="M12 304H59.47a3 3 0 0 1 3 3v4a3 3 0 0 1 -3 3H12Z" fill="#a3460c"/>
-<text x="67.47" y="313" font-size="11.5" font-weight="600" fill="#f0f6fc">11%</text>
-<text x="12" y="344" font-size="14" fill="#f0f6fc">CI-shaped mix of sizes, 32 clients</text>
-<path d="M12 352H449a3 3 0 0 1 3 3v4a3 3 0 0 1 -3 3H12Z" fill="#8c959f"/>
-<text x="457" y="361" font-size="11.5" font-weight="600" fill="#f0f6fc">100%</text>
-<path d="M12 364H421.28a3 3 0 0 1 3 3v4a3 3 0 0 1 -3 3H12Z" fill="#dd5801"/>
-<text x="429.28" y="373" font-size="11.5" font-weight="600" fill="#f0f6fc">93%</text>
-<path d="M12 381H33.81a3 3 0 0 1 3 3v4a3 3 0 0 1 -3 3H12Z" fill="#5f6670"/>
-<text x="41.81" y="390" font-size="11.5" font-weight="600" fill="#f0f6fc">5.6%</text>
-<path d="M12 393H68.99a3 3 0 0 1 3 3v4a3 3 0 0 1 -3 3H12Z" fill="url(#hatch)"/>
-<text x="76.99" y="402" font-size="11.5" font-weight="600" fill="#f0f6fc">13%</text>
-<path d="M12 405H69.06a3 3 0 0 1 3 3v4a3 3 0 0 1 -3 3H12Z" fill="#a3460c"/>
-<text x="77.06" y="414" font-size="11.5" font-weight="600" fill="#f0f6fc">13%</text>
-<text x="12" y="445" font-size="14" fill="#f0f6fc">10 KiB files, 1 client</text>
-<path d="M12 453H449a3 3 0 0 1 3 3v4a3 3 0 0 1 -3 3H12Z" fill="#8c959f"/>
-<text x="457" y="462" font-size="11.5" font-weight="600" fill="#f0f6fc">100%</text>
-<path d="M12 465H463.52a3 3 0 0 1 3 3v4a3 3 0 0 1 -3 3H12Z" fill="#dd5801"/>
-<text x="471.52" y="474" font-size="11.5" font-weight="600" fill="#f0f6fc">103%</text>
-<path d="M12 482H343.44a3 3 0 0 1 3 3v4a3 3 0 0 1 -3 3H12Z" fill="#5f6670"/>
-<text x="351.44" y="491" font-size="11.5" font-weight="600" fill="#f0f6fc">76%</text>
-<path d="M12 494H299.96a3 3 0 0 1 3 3v4a3 3 0 0 1 -3 3H12Z" fill="url(#hatch)"/>
-<text x="307.96" y="503" font-size="11.5" font-weight="600" fill="#f0f6fc">66%</text>
-<path d="M12 506H354.84a3 3 0 0 1 3 3v4a3 3 0 0 1 -3 3H12Z" fill="#a3460c"/>
-<text x="362.84" y="515" font-size="11.5" font-weight="600" fill="#f0f6fc">78%</text>
-<text x="12" y="546" font-size="14" fill="#f0f6fc">10 KiB files, 32 clients</text>
-<path d="M12 554H449a3 3 0 0 1 3 3v4a3 3 0 0 1 -3 3H12Z" fill="#8c959f"/>
-<text x="457" y="563" font-size="11.5" font-weight="600" fill="#f0f6fc">100%</text>
-<path d="M12 566H466.16a3 3 0 0 1 3 3v4a3 3 0 0 1 -3 3H12Z" fill="#dd5801"/>
-<text x="474.16" y="575" font-size="11.5" font-weight="600" fill="#f0f6fc">103%</text>
-<path d="M12 583H363.31a3 3 0 0 1 3 3v4a3 3 0 0 1 -3 3H12Z" fill="#5f6670"/>
-<text x="371.31" y="592" font-size="11.5" font-weight="600" fill="#f0f6fc">80%</text>
-<path d="M12 595H299.87a3 3 0 0 1 3 3v4a3 3 0 0 1 -3 3H12Z" fill="url(#hatch)"/>
-<text x="307.87" y="604" font-size="11.5" font-weight="600" fill="#f0f6fc">66%</text>
-<path d="M12 607H355.72a3 3 0 0 1 3 3v4a3 3 0 0 1 -3 3H12Z" fill="#a3460c"/>
-<text x="363.72" y="616" font-size="11.5" font-weight="600" fill="#f0f6fc">78%</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 865" width="1000" height="865" role="img" aria-labelledby="t d" font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,'Liberation Mono',monospace">
+<title id="t">Warm hits per CPU-second, cachedaddy beside nginx as a caching proxy</title>
+<desc id="d">Warm hits, throughput per CPU-second, each case scaled to nginx as a caching proxy = 100%. Plain HTTP, cachedaddy: 1000 MB file, 1 stream: 101.9%; 1000 MB file, 32 streams: 98.0%; CI-shaped mix of sizes, 32 clients: 93.7%; 10 KiB file, 1 client: 103.3%; 10 KiB file, 32 clients: 103.9%. TLS, against nginx with kernel TLS, both using kernel TLS: 1000 MB file, 1 stream: 100.3% (runs ranged 97–104%); 1000 MB file, 32 streams: 99.0% (runs ranged 98–100%); CI-shaped mix of sizes, 32 clients: 99.9% (runs ranged 98–102%); 10 KiB file, 1 client: 120.2% (runs ranged 114–127%); 10 KiB file, 32 clients: 116.8% (runs ranged 115–120%).</desc>
+<path d="M8 10L14 5L20 10L26 5L32 10L38 5L44 10L50 5L56 10L62 5L68 10L74 5L80 10L86 5L92 10L98 5L104 10L110 5L116 10L122 5L128 10L134 5L140 10L146 5L152 10L158 5L164 10L170 5L176 10L182 5L188 10L194 5L200 10L206 5L212 10L218 5L224 10L230 5L236 10L242 5L248 10L254 5L260 10L266 5L272 10L278 5L284 10L290 5L296 10L302 5L308 10L314 5L320 10L326 5L332 10L338 5L344 10L350 5L356 10L362 5L368 10L374 5L380 10L386 5L392 10L398 5L404 10L410 5L416 10L422 5L428 10L434 5L440 10L446 5L452 10L458 5L464 10L470 5L476 10L482 5L488 10L494 5L500 10L506 5L512 10L518 5L524 10L530 5L536 10L542 5L548 10L554 5L560 10L566 5L572 10L578 5L584 10L590 5L596 10L602 5L608 10L614 5L620 10L626 5L632 10L638 5L644 10L650 5L656 10L662 5L668 10L674 5L680 10L686 5L692 10L698 5L704 10L710 5L716 10L722 5L728 10L734 5L740 10L746 5L752 10L758 5L764 10L770 5L776 10L782 5L788 10L794 5L800 10L806 5L812 10L818 5L824 10L830 5L836 10L842 5L848 10L854 5L860 10L866 5L872 10L878 5L884 10L890 5L896 10L902 5L908 10L914 5L920 10L926 5L932 10L938 5L944 10L950 5L956 10L962 5L968 10L974 5L980 10L986 5L986 10L986 851L980 856L974 851L968 856L962 851L956 856L950 851L944 856L938 851L932 856L926 851L920 856L914 851L908 856L902 851L896 856L890 851L884 856L878 851L872 856L866 851L860 856L854 851L848 856L842 851L836 856L830 851L824 856L818 851L812 856L806 851L800 856L794 851L788 856L782 851L776 856L770 851L764 856L758 851L752 856L746 851L740 856L734 851L728 856L722 851L716 856L710 851L704 856L698 851L692 856L686 851L680 856L674 851L668 856L662 851L656 856L650 851L644 856L638 851L632 856L626 851L620 856L614 851L608 856L602 851L596 856L590 851L584 856L578 851L572 856L566 851L560 856L554 851L548 856L542 851L536 856L530 851L524 856L518 851L512 856L506 851L500 856L494 851L488 856L482 851L476 856L470 851L464 856L458 851L452 856L446 851L440 856L434 851L428 856L422 851L416 856L410 851L404 856L398 851L392 856L386 851L380 856L374 851L368 856L362 851L356 856L350 851L344 856L338 851L332 856L326 851L320 856L314 851L308 856L302 851L296 856L290 851L284 856L278 851L272 856L266 851L260 856L254 851L248 856L242 851L236 856L230 851L224 856L218 851L212 856L206 851L200 856L194 851L188 856L182 851L176 856L170 851L164 856L158 851L152 856L146 851L140 856L134 851L128 856L122 851L116 856L110 851L104 856L98 851L92 856L86 851L80 856L74 851L68 856L62 851L56 856L50 851L44 856L38 851L32 856L26 851L20 856L14 851L8 856L8 851Z" fill="#000000" transform="translate(6 6)" opacity="0.6"/>
+<path d="M8 10L14 5L20 10L26 5L32 10L38 5L44 10L50 5L56 10L62 5L68 10L74 5L80 10L86 5L92 10L98 5L104 10L110 5L116 10L122 5L128 10L134 5L140 10L146 5L152 10L158 5L164 10L170 5L176 10L182 5L188 10L194 5L200 10L206 5L212 10L218 5L224 10L230 5L236 10L242 5L248 10L254 5L260 10L266 5L272 10L278 5L284 10L290 5L296 10L302 5L308 10L314 5L320 10L326 5L332 10L338 5L344 10L350 5L356 10L362 5L368 10L374 5L380 10L386 5L392 10L398 5L404 10L410 5L416 10L422 5L428 10L434 5L440 10L446 5L452 10L458 5L464 10L470 5L476 10L482 5L488 10L494 5L500 10L506 5L512 10L518 5L524 10L530 5L536 10L542 5L548 10L554 5L560 10L566 5L572 10L578 5L584 10L590 5L596 10L602 5L608 10L614 5L620 10L626 5L632 10L638 5L644 10L650 5L656 10L662 5L668 10L674 5L680 10L686 5L692 10L698 5L704 10L710 5L716 10L722 5L728 10L734 5L740 10L746 5L752 10L758 5L764 10L770 5L776 10L782 5L788 10L794 5L800 10L806 5L812 10L818 5L824 10L830 5L836 10L842 5L848 10L854 5L860 10L866 5L872 10L878 5L884 10L890 5L896 10L902 5L908 10L914 5L920 10L926 5L932 10L938 5L944 10L950 5L956 10L962 5L968 10L974 5L980 10L986 5L986 10L986 851L980 856L974 851L968 856L962 851L956 856L950 851L944 856L938 851L932 856L926 851L920 856L914 851L908 856L902 851L896 856L890 851L884 856L878 851L872 856L866 851L860 856L854 851L848 856L842 851L836 856L830 851L824 856L818 851L812 856L806 851L800 856L794 851L788 856L782 851L776 856L770 851L764 856L758 851L752 856L746 851L740 856L734 851L728 856L722 851L716 856L710 851L704 856L698 851L692 856L686 851L680 856L674 851L668 856L662 851L656 856L650 851L644 856L638 851L632 856L626 851L620 856L614 851L608 856L602 851L596 856L590 851L584 856L578 851L572 856L566 851L560 856L554 851L548 856L542 851L536 856L530 851L524 856L518 851L512 856L506 851L500 856L494 851L488 856L482 851L476 856L470 851L464 856L458 851L452 856L446 851L440 856L434 851L428 856L422 851L416 856L410 851L404 856L398 851L392 856L386 851L380 856L374 851L368 856L362 851L356 856L350 851L344 856L338 851L332 856L326 851L320 856L314 851L308 856L302 851L296 856L290 851L284 856L278 851L272 856L266 851L260 856L254 851L248 856L242 851L236 856L230 851L224 856L218 851L212 856L206 851L200 856L194 851L188 856L182 851L176 856L170 851L164 856L158 851L152 856L146 851L140 856L134 851L128 856L122 851L116 856L110 851L104 856L98 851L92 856L86 851L80 856L74 851L68 856L62 851L56 856L50 851L44 856L38 851L32 856L26 851L20 856L14 851L8 856L8 851Z" fill="#1c1815" stroke="#f3eadc2e"/>
+<text x="36" y="50" font-size="15" fill="#f3eadc" font-weight="800" letter-spacing="1.5">PACKING SLIP · WARM HITS</text>
+<text x="958" y="50" font-size="13" fill="#d3c6b6" font-weight="600" text-anchor="end">throughput per CPU-second</text>
+<path d="M36 64H958" stroke="#f3eadc" stroke-width="2" stroke-dasharray="7 5"/>
+<text x="36" y="88" font-size="13" fill="#d3c6b6">Every response a cache HIT and a 200, one JSON access line per request; both servers pinned to the same 4 CPUs.</text>
+<rect x="36" y="110" width="113" height="26" rx="4" fill="#f3eadc"/>
+<text x="47" y="128" font-size="14" fill="#1c1815" font-weight="800" letter-spacing="1.2">PLAIN HTTP</text>
+<text x="36" y="158" font-size="12.5" fill="#d3c6b6">nginx as a caching proxy = 100%</text>
+<text x="36" y="192" font-size="13.5" fill="#f3eadc"><tspan font-weight="800">1000 MB file</tspan><tspan fill="#d3c6b6"> · 1 stream</tspan></text>
+<text x="36" y="217" font-size="12.5" fill="#d3c6b6">nginx</text>
+<rect x="128" y="201" width="342" height="22" rx="5" fill="none" stroke="#f3eadc2e" stroke-width="2"/>
+<rect x="129" y="202" width="261.08" height="20" rx="4" fill="#e2b27a" stroke="#f3eadc" stroke-width="2"/>
+<text x="384.08" y="217" font-size="13" font-weight="800" fill="#1c1815" text-anchor="end">100%</text>
+<text x="36" y="244" font-size="12.5" fill="#d3c6b6">cachedaddy</text>
+<rect x="128" y="228" width="342" height="22" rx="5" fill="none" stroke="#f3eadc2e" stroke-width="2"/>
+<rect x="129" y="229" width="266.08" height="20" rx="4" fill="#f0701a" stroke="#f3eadc" stroke-width="2"/>
+<text x="389.08" y="244" font-size="13" font-weight="800" fill="#1c1815" text-anchor="end">101.9%</text>
+<text x="36" y="297" font-size="13.5" fill="#f3eadc"><tspan font-weight="800">1000 MB file</tspan><tspan fill="#d3c6b6"> · 32 streams</tspan></text>
+<text x="36" y="322" font-size="12.5" fill="#d3c6b6">nginx</text>
+<rect x="128" y="306" width="342" height="22" rx="5" fill="none" stroke="#f3eadc2e" stroke-width="2"/>
+<rect x="129" y="307" width="261.08" height="20" rx="4" fill="#e2b27a" stroke="#f3eadc" stroke-width="2"/>
+<text x="384.08" y="322" font-size="13" font-weight="800" fill="#1c1815" text-anchor="end">100%</text>
+<text x="36" y="349" font-size="12.5" fill="#d3c6b6">cachedaddy</text>
+<rect x="128" y="333" width="342" height="22" rx="5" fill="none" stroke="#f3eadc2e" stroke-width="2"/>
+<rect x="129" y="334" width="255.82" height="20" rx="4" fill="#f0701a" stroke="#f3eadc" stroke-width="2"/>
+<text x="378.82" y="349" font-size="13" font-weight="800" fill="#1c1815" text-anchor="end">98.0%</text>
+<text x="36" y="402" font-size="13.5" fill="#f3eadc"><tspan font-weight="800">CI-shaped mix of sizes</tspan><tspan fill="#d3c6b6"> · 32 clients</tspan></text>
+<text x="36" y="427" font-size="12.5" fill="#d3c6b6">nginx</text>
+<rect x="128" y="411" width="342" height="22" rx="5" fill="none" stroke="#f3eadc2e" stroke-width="2"/>
+<rect x="129" y="412" width="261.08" height="20" rx="4" fill="#e2b27a" stroke="#f3eadc" stroke-width="2"/>
+<text x="384.08" y="427" font-size="13" font-weight="800" fill="#1c1815" text-anchor="end">100%</text>
+<text x="36" y="454" font-size="12.5" fill="#d3c6b6">cachedaddy</text>
+<rect x="128" y="438" width="342" height="22" rx="5" fill="none" stroke="#f3eadc2e" stroke-width="2"/>
+<rect x="129" y="439" width="244.50" height="20" rx="4" fill="#f0701a" stroke="#f3eadc" stroke-width="2"/>
+<text x="367.50" y="454" font-size="13" font-weight="800" fill="#1c1815" text-anchor="end">93.7%</text>
+<text x="36" y="507" font-size="13.5" fill="#f3eadc"><tspan font-weight="800">10 KiB file</tspan><tspan fill="#d3c6b6"> · 1 client</tspan></text>
+<text x="36" y="532" font-size="12.5" fill="#d3c6b6">nginx</text>
+<rect x="128" y="516" width="342" height="22" rx="5" fill="none" stroke="#f3eadc2e" stroke-width="2"/>
+<rect x="129" y="517" width="261.08" height="20" rx="4" fill="#e2b27a" stroke="#f3eadc" stroke-width="2"/>
+<text x="384.08" y="532" font-size="13" font-weight="800" fill="#1c1815" text-anchor="end">100%</text>
+<text x="36" y="559" font-size="12.5" fill="#d3c6b6">cachedaddy</text>
+<rect x="128" y="543" width="342" height="22" rx="5" fill="none" stroke="#f3eadc2e" stroke-width="2"/>
+<rect x="129" y="544" width="269.76" height="20" rx="4" fill="#f0701a" stroke="#f3eadc" stroke-width="2"/>
+<text x="392.76" y="559" font-size="13" font-weight="800" fill="#1c1815" text-anchor="end">103.3%</text>
+<text x="36" y="612" font-size="13.5" fill="#f3eadc"><tspan font-weight="800">10 KiB file</tspan><tspan fill="#d3c6b6"> · 32 clients</tspan></text>
+<text x="36" y="637" font-size="12.5" fill="#d3c6b6">nginx</text>
+<rect x="128" y="621" width="342" height="22" rx="5" fill="none" stroke="#f3eadc2e" stroke-width="2"/>
+<rect x="129" y="622" width="261.08" height="20" rx="4" fill="#e2b27a" stroke="#f3eadc" stroke-width="2"/>
+<text x="384.08" y="637" font-size="13" font-weight="800" fill="#1c1815" text-anchor="end">100%</text>
+<text x="36" y="664" font-size="12.5" fill="#d3c6b6">cachedaddy</text>
+<rect x="128" y="648" width="342" height="22" rx="5" fill="none" stroke="#f3eadc2e" stroke-width="2"/>
+<rect x="129" y="649" width="271.34" height="20" rx="4" fill="#f0701a" stroke="#f3eadc" stroke-width="2"/>
+<text x="394.34" y="664" font-size="13" font-weight="800" fill="#1c1815" text-anchor="end">103.9%</text>
+<text x="36" y="717" font-size="12" fill="#d3c6b6">nginx: 6 runs in two sessions. cachedaddy is placed from</text>
+<text x="36" y="734" font-size="12" fill="#d3c6b6">them by its ratio to its build before kernel TLS, measured</text>
+<text x="36" y="751" font-size="12" fill="#d3c6b6">within 3 later runs. Runs of 5 alternating rounds.</text>
+<rect x="524" y="110" width="49.3" height="26" rx="4" fill="#f3eadc"/>
+<text x="535" y="128" font-size="14" fill="#1c1815" font-weight="800" letter-spacing="1.2">TLS</text>
+<text x="524" y="158" font-size="12.5" fill="#d3c6b6">nginx as a caching proxy, kernel TLS = 100%</text>
+<text x="524" y="192" font-size="13.5" fill="#f3eadc"><tspan font-weight="800">1000 MB file</tspan><tspan fill="#d3c6b6"> · 1 stream</tspan></text>
+<text x="524" y="217" font-size="12.5" fill="#d3c6b6">nginx</text>
+<rect x="616" y="201" width="342" height="22" rx="5" fill="none" stroke="#f3eadc2e" stroke-width="2"/>
+<rect x="617" y="202" width="261.08" height="20" rx="4" fill="#e2b27a" stroke="#f3eadc" stroke-width="2"/>
+<text x="872.08" y="217" font-size="13" font-weight="800" fill="#1c1815" text-anchor="end">100%</text>
+<text x="524" y="244" font-size="12.5" fill="#d3c6b6">cachedaddy</text>
+<rect x="616" y="228" width="342" height="22" rx="5" fill="none" stroke="#f3eadc2e" stroke-width="2"/>
+<rect x="617" y="229" width="261.87" height="20" rx="4" fill="#f0701a" stroke="#f3eadc" stroke-width="2"/>
+<text x="872.87" y="244" font-size="13" font-weight="800" fill="#1c1815" text-anchor="end">100.3%</text>
+<text x="616" y="267" font-size="12" fill="#a89a8b">runs ranged 97–104%</text>
+<text x="524" y="297" font-size="13.5" fill="#f3eadc"><tspan font-weight="800">1000 MB file</tspan><tspan fill="#d3c6b6"> · 32 streams</tspan></text>
+<text x="524" y="322" font-size="12.5" fill="#d3c6b6">nginx</text>
+<rect x="616" y="306" width="342" height="22" rx="5" fill="none" stroke="#f3eadc2e" stroke-width="2"/>
+<rect x="617" y="307" width="261.08" height="20" rx="4" fill="#e2b27a" stroke="#f3eadc" stroke-width="2"/>
+<text x="872.08" y="322" font-size="13" font-weight="800" fill="#1c1815" text-anchor="end">100%</text>
+<text x="524" y="349" font-size="12.5" fill="#d3c6b6">cachedaddy</text>
+<rect x="616" y="333" width="342" height="22" rx="5" fill="none" stroke="#f3eadc2e" stroke-width="2"/>
+<rect x="617" y="334" width="258.45" height="20" rx="4" fill="#f0701a" stroke="#f3eadc" stroke-width="2"/>
+<text x="869.45" y="349" font-size="13" font-weight="800" fill="#1c1815" text-anchor="end">99.0%</text>
+<text x="616" y="372" font-size="12" fill="#a89a8b">runs ranged 98–100%</text>
+<text x="524" y="402" font-size="13.5" fill="#f3eadc"><tspan font-weight="800">CI-shaped mix of sizes</tspan><tspan fill="#d3c6b6"> · 32 clients</tspan></text>
+<text x="524" y="427" font-size="12.5" fill="#d3c6b6">nginx</text>
+<rect x="616" y="411" width="342" height="22" rx="5" fill="none" stroke="#f3eadc2e" stroke-width="2"/>
+<rect x="617" y="412" width="261.08" height="20" rx="4" fill="#e2b27a" stroke="#f3eadc" stroke-width="2"/>
+<text x="872.08" y="427" font-size="13" font-weight="800" fill="#1c1815" text-anchor="end">100%</text>
+<text x="524" y="454" font-size="12.5" fill="#d3c6b6">cachedaddy</text>
+<rect x="616" y="438" width="342" height="22" rx="5" fill="none" stroke="#f3eadc2e" stroke-width="2"/>
+<rect x="617" y="439" width="260.81" height="20" rx="4" fill="#f0701a" stroke="#f3eadc" stroke-width="2"/>
+<text x="871.81" y="454" font-size="13" font-weight="800" fill="#1c1815" text-anchor="end">99.9%</text>
+<text x="616" y="477" font-size="12" fill="#a89a8b">runs ranged 98–102%</text>
+<text x="524" y="507" font-size="13.5" fill="#f3eadc"><tspan font-weight="800">10 KiB file</tspan><tspan fill="#d3c6b6"> · 1 client</tspan></text>
+<text x="524" y="532" font-size="12.5" fill="#d3c6b6">nginx</text>
+<rect x="616" y="516" width="342" height="22" rx="5" fill="none" stroke="#f3eadc2e" stroke-width="2"/>
+<rect x="617" y="517" width="261.08" height="20" rx="4" fill="#e2b27a" stroke="#f3eadc" stroke-width="2"/>
+<text x="872.08" y="532" font-size="13" font-weight="800" fill="#1c1815" text-anchor="end">100%</text>
+<text x="524" y="559" font-size="12.5" fill="#d3c6b6">cachedaddy</text>
+<rect x="616" y="543" width="342" height="22" rx="5" fill="none" stroke="#f3eadc2e" stroke-width="2"/>
+<rect x="617" y="544" width="314.22" height="20" rx="4" fill="#f0701a" stroke="#f3eadc" stroke-width="2"/>
+<text x="925.22" y="559" font-size="13" font-weight="800" fill="#1c1815" text-anchor="end">120.2%</text>
+<text x="616" y="582" font-size="12" fill="#a89a8b">runs ranged 114–127%</text>
+<text x="524" y="612" font-size="13.5" fill="#f3eadc"><tspan font-weight="800">10 KiB file</tspan><tspan fill="#d3c6b6"> · 32 clients</tspan></text>
+<text x="524" y="637" font-size="12.5" fill="#d3c6b6">nginx</text>
+<rect x="616" y="621" width="342" height="22" rx="5" fill="none" stroke="#f3eadc2e" stroke-width="2"/>
+<rect x="617" y="622" width="261.08" height="20" rx="4" fill="#e2b27a" stroke="#f3eadc" stroke-width="2"/>
+<text x="872.08" y="637" font-size="13" font-weight="800" fill="#1c1815" text-anchor="end">100%</text>
+<text x="524" y="664" font-size="12.5" fill="#d3c6b6">cachedaddy</text>
+<rect x="616" y="648" width="342" height="22" rx="5" fill="none" stroke="#f3eadc2e" stroke-width="2"/>
+<rect x="617" y="649" width="305.27" height="20" rx="4" fill="#f0701a" stroke="#f3eadc" stroke-width="2"/>
+<text x="916.27" y="664" font-size="13" font-weight="800" fill="#1c1815" text-anchor="end">116.8%</text>
+<text x="616" y="687" font-size="12" fill="#a89a8b">runs ranged 115–120%</text>
+<text x="524" y="717" font-size="12" fill="#d3c6b6">TLS 1.3, X25519MLKEM768, AES-256-GCM. Both use kernel TLS:</text>
+<text x="524" y="734" font-size="12" fill="#d3c6b6">nginx for every response, cachedaddy for files of 64 KiB</text>
+<text x="524" y="751" font-size="12" fill="#d3c6b6">and up, encrypting smaller ones itself. 3 runs of 5</text>
+<text x="524" y="768" font-size="12" fill="#d3c6b6">alternating rounds, both servers in each run.</text>
+<path d="M36 791H958" stroke="#f3eadc" stroke-width="2" stroke-dasharray="7 5"/>
+<rect x="36" y="809" width="13" height="13" rx="2" fill="#e2b27a" stroke="#f3eadc" stroke-width="2"/>
+<text x="57" y="821" font-size="13.5" fill="#f3eadc" font-weight="600">nginx, a caching proxy</text>
+<rect x="276" y="809" width="13" height="13" rx="2" fill="#f0701a" stroke="#f3eadc" stroke-width="2"/>
+<text x="297" y="821" font-size="13.5" fill="#f3eadc" font-weight="600">cachedaddy</text>
+<path d="M848 802h2v26h-2ZM854.2 802h3v26h-3ZM861.4000000000001 802h1v26h-1ZM867.6000000000001 802h3v26h-3ZM874.8000000000002 802h2v26h-2ZM881.0000000000002 802h1v26h-1ZM888.2000000000003 802h2v26h-2ZM894.4000000000003 802h2v26h-2ZM900.6000000000004 802h3v26h-3ZM907.8000000000004 802h1v26h-1ZM914.0000000000005 802h1v26h-1ZM921.2000000000005 802h2v26h-2ZM927.4000000000005 802h1v26h-1ZM933.6000000000006 802h2v26h-2ZM939.8000000000006 802h3v26h-3Z" fill="#f3eadc"/>
 </svg>
