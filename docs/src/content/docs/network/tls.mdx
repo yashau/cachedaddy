@@ -15,8 +15,43 @@ sidebar:
   (`cachedaddy-dns-route53`), signed with Signature Version 4. An acme-dns server
   (`cachedaddy-dns-acmedns`), for a zone delegated to it by CNAME.
   A renewed certificate is swapped in without a restart.
-  TLS uses rustls's `aws-lc-rs` provider, with ALPN offering `h2` and `http/1.1`, and
+  TLS uses rustls's `aws-lc-rs` provider, with ALPN offering `h2` and `http/1.1` by default
+  (*Choosing the HTTP version*, below), and
   post-quantum key exchange everywhere (X25519MLKEM768; see [*Post-quantum key exchange*](/network/post-quantum)).
+- **Choosing the HTTP version** a TLS client gets: a listener's `tls.http_version` is `http2`
+  (the default: ALPN offers `h2`, then `http/1.1`, so every client that offers `h2` gets HTTP/2)
+  or `http1` (ALPN offers `http/1.1` alone, so a client that offers `h2` as well gets HTTP/1.1,
+  which [kernel TLS](/network/kernel-tls) can carry with `sendfile`). A client that offers no
+  ALPN, or only `http/1.1`, gets HTTP/1.1 under either. A cache's `http_version` overrides the
+  listener's for the clients that name one of its `hosts`:
+  - The version is agreed in the TLS handshake, before any request, so the only thing a
+    connection can be told apart by there is the name its client asks for (SNI). On a listener
+    where some cache sets a version other than the listener's, the server reads the client's
+    `ClientHello` first and then picks one of two server configurations, built once when the
+    listener's settings are (at startup and on every reload), by whether SNI is one of those
+    caches' `hosts`. A listener where no cache does accepts as before, with one configuration
+    and no look at the `ClientHello` first.
+  - A client that sends no SNI (one that dials an IP address), or names a host no cache on the
+    listener has, gets the listener's `tls.http_version`. A cache's hosts are exact names, so
+    what decides is the cache's `hosts`, whatever names the certificate covers: a wildcard
+    certificate is fine.
+  - Several caches on one host (each its own `path_prefix`) share a connection, so on each TLS
+    listener they share they must come out the same, counting a cache that sets no
+    `http_version` as the listener's: otherwise the configuration is refused at load (and a
+    reload keeps the running one), naming the host, the listener and both caches. Caches of one
+    host on different listeners may differ.
+  - A cache's `http_version` applies on the TLS listeners it answers on (its `listeners`); on
+    another listener it changes nothing, even for its hosts.
+  - A reload applies both keys to connections accepted from then on; an open connection keeps
+    the version it agreed.
+  - On a plain-HTTP listener the keys mean nothing: HTTP/2 there is by prior knowledge alone
+    (the client's choice, seen in its first bytes), and nothing is offered. The `[internal]`
+    listener always offers `h2` and `http/1.1`.
+
+  HTTP/1.1 costs HTTP/2's multiplexing: a client that fetches many files at once opens a
+  connection for each request in flight instead of one for all (so more handshakes and more
+  open connections against `max_connections`), and a client limited to a few connections per
+  host queues the rest. The gain is [kernel TLS](/network/kernel-tls), which HTTP/2 never gets.
 - **Listeners** serve HTTP/1.1 and HTTP/2 on every listener: by ALPN over TLS, by HTTP/2's
   connection preface on plain TCP (prior knowledge). A plain HTTP/1 connection is served by the
   core's own HTTP/1 path (`listener/h1.rs`) for as long as its requests are `GET` or `HEAD`
