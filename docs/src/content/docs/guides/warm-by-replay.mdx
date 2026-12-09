@@ -1,0 +1,203 @@
+---
+title: "Warm a new cache by replaying traffic"
+description: "Before clients move to a new cachedaddy, replay the downloads an existing cache's access log records against it, compare the answers with the old cache's, then move the names one at a time."
+sidebar:
+  order: 12.5
+  label: "Warm a cache by replay"
+---
+
+A new cache starts empty, and its first day of clients pays a miss for everything. To avoid that,
+take the successful downloads an existing cache has served, request each from the new instance
+before any client is moved, compare the answers with the old cache's, and only then switch. This
+needs no tool beyond `journalctl`, `jq`, `curl` and `xargs`. It fits:
+
+- moving from another caching proxy to cachedaddy;
+- moving one cachedaddy to another: a new host, or new storage started fresh (see
+  [*Or start fresh*](/guides/backup-and-migration#or-start-fresh));
+- warming a second instance, or one in another region, beside a running one.
+
+The examples use an old cache at `192.0.2.10` and a new one at `192.0.2.20`, both answering for
+`npm.cache.example.org` and `pypi.cache.example.org` with TLS on port 443.
+
+## Before you start
+
+- The new instance runs with the same caches and hosts as the old one, and answers
+  `/readyz` (see [Add a cache](/guides/add-a-cache) and [*Check it works*](/guides/backup-and-migration#check-it-works)).
+- **Room for what you replay.** A replay fetches every URL through the new instance's fetcher once
+  and stores it. Estimate the volume (step 1 prints it) and check it fits under each cache's
+  `max_size` and the global `[limits] max_size` ([cache keys](/reference/configuration/caches),
+  [server and limits](/reference/configuration/server)), with room to spare: past a limit the
+  evictor drops the least recently used entries, which may be the ones you just warmed.
+- **Upstream's patience.** Every URL is a miss on the new instance, so a replay sends upstream as
+  many requests as its list has lines, from one address. Public registries limit how fast and how
+  much one client may fetch ([upstreams that slow the cache down](/concepts/fetcher/slow-down)),
+  and the egress is billed somewhere. Replay at modest concurrency (4 below), outside the busiest
+  hours, and split a long list over several days if you need to.
+- Run the commands on a machine that reaches both instances: the old one, or an administration
+  host. Keep the working files in a directory of their own; they list what your clients download.
+
+## 1. Extract the URLs
+
+cachedaddy writes one access line per request to standard output, as JSON, with target
+`cachedaddy::access` ([*Observability*](/operations/observability)). Its fields are under
+`fields`; the ones used here are `method`, `host` (without the port), `path` (without the query),
+`status`, `bytes` and `cache`. A line looks like this:
+
+```json
+{"timestamp":"2026-12-04T19:08:17.309819Z","level":"INFO","fields":{"message":"request","method":"GET","host":"npm.cache.example.org","path":"/lodash/-/lodash-4.18.1.tgz","status":200,"bytes":315640,"complete":true,"duration_ms":0.205206,"ttfb_ms":0.161925,"cache":"npm","result":"hit","key":"/lodash/-/lodash-4.18.1.tgz","fetched_at_ms":1796411297302,"client":"192.0.2.55","trace_id":"344bab662e7914ecd0d3d35933380e81"},"target":"cachedaddy::access"}
+```
+
+Take the `GET` lines a cache answered with 200, or with 304 (a client revalidating a copy it
+had, so a download all the same), unique by host and path, with the most bytes seen for each.
+`HEAD` lines are left out: they download nothing, and replaying them as `GET`s would fetch bytes
+no client asked for. With the server under systemd, the last seven days of the journal:
+
+```sh
+journalctl -u cachedaddy -o cat --since '7 days ago' \
+  | jq -R -r 'fromjson? | select(.target == "cachedaddy::access") | .fields
+      | select(.method == "GET" and (.status == 200 or .status == 304) and .cache != "")
+      | [.host, .path, .bytes] | @tsv' \
+  | awk -F'\t' '{ k = $1 FS $2; if (!(k in b) || $3 > b[k]) b[k] = $3 } END { for (k in b) print k FS b[k] }' \
+  | sort > urls.tsv
+awk -F'\t' '{ n++; s += $3 } END { printf "%d URLs, %.1f GiB\n", n, s / 2^30 }' urls.tsv
+```
+
+`fromjson?` skips the lines that are not JSON, such as systemd's own. If standard output goes to a
+file instead (`StandardOutput=append:`, see
+[*When stdout's reader falls behind*](/operations/observability#when-stdouts-reader-falls-behind)),
+read the file and its rotated copies, and filter on the timestamp, which is UTC and sorts as text:
+
+```sh
+since=$(date -u -d '7 days ago' +%Y-%m-%dT%H:%M:%S)
+zcat -f /var/log/cachedaddy/out.log* \
+  | jq -R -r --arg since "$since" 'fromjson? | select(.target == "cachedaddy::access" and .timestamp >= $since) | .fields
+      | select(.method == "GET" and (.status == 200 or .status == 304) and .cache != "")
+      | [.host, .path, .bytes] | @tsv' \
+  | awk -F'\t' '{ k = $1 FS $2; if (!(k in b) || $3 > b[k]) b[k] = $3 } END { for (k in b) print k FS b[k] }' \
+  | sort > urls.tsv
+```
+
+Then trim the list:
+
+- **Leave out caches that take writes.** An [Actions cache](/actions-cache/overview) is written by
+  CI and read with signed URLs whose signature is in the query, which the access line does not
+  keep: drop its lines by its cache name (`and .cache != "actions"` in the `select`), and let CI
+  fill it.
+- **Paths whose answer depends on the query** are replayed without it, so they may answer
+  differently; downloads of packages and images rarely have one.
+- **Mutable documents** (indexes, package documents, tags) are fetched as they are now, which is
+  what a client would get too; only their warm copies help on the first day.
+
+From **another caching proxy**, any access log that records the host, the path and the status
+works: map its fields to these three (and the size, if it has one) and keep the rest of the
+recipe.
+
+## 2. Replay against the new instance
+
+Request each URL from the new instance with curl, four at a time. `--resolve` sends the request to
+the new address under the real name, so TLS's SNI, the certificate check and `Host` are what a
+client would send; `-g` keeps curl from reading `[` and `{` in a path as a pattern. Each answer is
+written as its status, host and path:
+
+```sh
+replay() {   # replay <address> <output file>
+  cut -f1,2 urls.tsv | tr '\t' '\n' \
+    | ADDR=$1 xargs -d '\n' -n 2 -P 4 sh -c '
+        code=$(curl -s -g -K replay.curlrc -o /dev/null -w "%{http_code}" --max-time 900 \
+          --resolve "$1:443:$ADDR" "https://$1$2")
+        printf "%s\t%s\t%s\n" "$code" "$1" "$2"' replay > "$2"
+}
+replay 192.0.2.20 new.tsv
+cut -f1 new.tsv | sort | uniq -c
+```
+
+The last command counts the answers by status: on a healthy run nearly every line is a 200, and
+the rest are the subject of [step 3](#3-compare-with-the-old-instance).
+
+For a listener on plain HTTP or another port, change both the scheme and the port:
+`--resolve "$1:8080:$ADDR" "http://$1:8080$2"`. An IPv6 address goes in brackets:
+`replay '[2001:db8::20]' new.tsv`. A status of `000` is a request that got no answer at all (a
+timeout, a refused connection, a certificate the name does not match).
+
+**Credentials.** `replay.curlrc` is a curl configuration file, read by `-K`. For caches anyone on
+your network may read, leave it empty (`: > replay.curlrc`). A cache with `auth` schemes needs the
+same credential from the replay as from its clients
+([client authentication](/security/client-authentication)): put it in the file, readable by you
+alone, so it is not on the command line every other user can see:
+
+```sh
+umask 077
+printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" > replay.curlrc
+```
+
+or point it at a netrc file with the principal's name and token, as a client would use
+(`netrc-file = "/home/ops/.netrc"`). Use a principal of its own for the replay, so the access log's
+`principal` tells its requests from the clients'.
+
+While it runs, watch the new instance's metrics ([monitoring](/guides/monitoring)): `cachedaddy.misses`
+and `cachedaddy.upstream_bytes` rise, and `cachedaddy.upstream.holds` or `cachedaddy.held` rising
+means an upstream is pushing back: stop (`Ctrl-C` ends `xargs` and the requests under way) and go
+on later, or with less concurrency. A second run of the same list is the check that it worked:
+the downloads are now `hit`s in the new instance's access log, and only documents that have gone
+stale since go upstream.
+
+## 3. Compare with the old instance
+
+Make the same requests against the old instance, then list the URLs it answers with 200 and the
+new one does not. On the old instance these are hits, so they cost upstream nothing (one evicted
+since is fetched again):
+
+```sh
+replay 192.0.2.10 old.tsv
+awk -F'\t' 'NR == FNR { old[$2 FS $3] = $1; next } old[$2 FS $3] == "200" && $1 != "200"' old.tsv new.tsv
+```
+
+It prints each such URL as the new instance's status, the host and the path, such as
+`404 pypi.cache.example.org /simple/example-internal/` (separated by tabs).
+
+Each line is one to explain before clients move. The new instance's access line for it says what
+happened: grep its journal for the path, and read `result`, `upstream_status` and `error`
+([*Observability*](/operations/observability)). The usual causes:
+
+- **A missing cache or host.** `result` is `no_route` (404): the new configuration has no cache
+  for that host and path. Add it, or the name to its `hosts`.
+- **A difference upstream.** `upstream_status` is 401, 403 or 404: the new instance reaches
+  upstream with other credentials, or none (`fetch.headers`, see
+  [upstream credentials](/security/credentials)), or from an address upstream treats
+  differently, or points at another upstream (a mirror that lacks the file).
+- **A refusal of its own.** `unauthorized` or `forbidden` (the replay's credential is not admitted
+  there), `not_allowed` (a path no rule of the cache allows), or `filtered` and `withheld` (a
+  [minimum release age](/concepts/min-age) or [denylist](/concepts/denylist) the old cache did not
+  have).
+- **A path the protocol serves differently.** When the old cache was another proxy, a URL layout
+  it accepted may not be the one cachedaddy's plugin for that ecosystem serves; the ecosystem's
+  page under [Ecosystems](/ecosystems/overview) lists the paths and client settings. Clients
+  configured for the old layout need the new settings, not a replay.
+
+Fix the cause, then replay only the lines that differed.
+
+## 4. Switch
+
+Move the names one at a time, the least risky first: a cache whose clients retry well or few
+clients use, before the one every CI job needs. For each:
+
+1. Point the name at the new instance (DNS, or the load balancer's pool), with a short TTL set
+   well before, so a move back is quick.
+2. Watch for a day: the new instance's hit ratio (`cachedaddy.hits` against `cachedaddy.misses`),
+   its 5xx answers and `cachedaddy.upstream.holds`, and its access log for 4xx and 5xx lines from
+   real clients (`select(.status >= 400)` in the `jq` above). The old instance's access log for the
+   name should fall to nothing as caches and resolvers expire.
+3. Move the next name.
+
+Keep the old instance running and its data in place until every name has moved and a day has
+passed without a reason to go back: a move back is the name pointed at it again. Then retire it,
+deleting its data by exact path.
+
+## Next
+
+- [Back up, restore and migrate](/guides/backup-and-migration): move a cachedaddy's own metadata
+  and blobs instead of refetching them.
+- [Monitor cachedaddy](/guides/monitoring): the metrics to watch during the switch.
+- [Upstreams that slow the cache down](/concepts/fetcher/slow-down): rate limits, holds and request
+  budgets.
+- [Observability](/operations/observability): every field of the access line.
