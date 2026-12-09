@@ -11,11 +11,11 @@ import perfDark from "../../../../assets/perf-dark.svg";
 Warm hits as throughput per CPU-second, beside nginx as a caching proxy in front of the same
 origin (every response a cache HIT, an access line per request) on the same machine. Each case
 has two bars, nginx at 100% and cachedaddy as a share of it: over plain HTTP, and over the same
-TLS on both with kernel TLS on both, under each TLS case the range of the runs' ratios. The
-method and the raw numbers follow, nginx without kernel TLS among them.
+TLS on both with kernel TLS on both. The method and the raw numbers follow, nginx without
+kernel TLS among them.
 
-<img src={perfLight.src} class="dark:hidden" width="800" alt="Warm hits, throughput per CPU-second, two bars per case: nginx as a caching proxy at 100% and cachedaddy as a share of it. Plain HTTP, cachedaddy: 1000 MB file, 1 stream, 101.9%; 32 streams, 98.0%; a CI-shaped mix of sizes, 32 clients, 93.7%; 10 KiB file, 1 client, 103.3%; 32 clients, 103.9%. TLS 1.3 with X25519MLKEM768 and AES-256-GCM, against nginx with kernel TLS, both using kernel TLS: 1000 MB file, 1 stream, 100.3% (runs ranged 97 to 104%); 32 streams, 99.0% (98 to 100%); the mix, 99.9% (98 to 102%); 10 KiB file, 1 client, 120.2% (114 to 127%); 32 clients, 116.8% (115 to 120%)" />
-<img src={perfDark.src} class="hidden dark:block" width="800" alt="Warm hits, throughput per CPU-second, two bars per case: nginx as a caching proxy at 100% and cachedaddy as a share of it. Plain HTTP, cachedaddy: 1000 MB file, 1 stream, 101.9%; 32 streams, 98.0%; a CI-shaped mix of sizes, 32 clients, 93.7%; 10 KiB file, 1 client, 103.3%; 32 clients, 103.9%. TLS 1.3 with X25519MLKEM768 and AES-256-GCM, against nginx with kernel TLS, both using kernel TLS: 1000 MB file, 1 stream, 100.3% (runs ranged 97 to 104%); 32 streams, 99.0% (98 to 100%); the mix, 99.9% (98 to 102%); 10 KiB file, 1 client, 120.2% (114 to 127%); 32 clients, 116.8% (115 to 120%)" />
+<img src={perfLight.src} class="dark:hidden" width="800" alt="Warm hits, throughput per CPU-second, two bars per case: nginx as a caching proxy at 100% and cachedaddy as a share of it. Plain HTTP, cachedaddy: 1000 MB file, 1 stream, 101.9%; 32 streams, 98.0%; a CI-shaped mix of sizes, 32 clients, 93.7%; 10 KiB file, 1 client, 103.3%; 32 clients, 103.9%. TLS 1.3 with X25519MLKEM768 and AES-256-GCM, against nginx with kernel TLS, both using kernel TLS: 1000 MB file, 1 stream, 100.3%; 32 streams, 99.0%; the mix, 99.9%; 10 KiB file, 1 client, 120.2%; 32 clients, 116.8%" />
+<img src={perfDark.src} class="hidden dark:block" width="800" alt="Warm hits, throughput per CPU-second, two bars per case: nginx as a caching proxy at 100% and cachedaddy as a share of it. Plain HTTP, cachedaddy: 1000 MB file, 1 stream, 101.9%; 32 streams, 98.0%; a CI-shaped mix of sizes, 32 clients, 93.7%; 10 KiB file, 1 client, 103.3%; 32 clients, 103.9%. TLS 1.3 with X25519MLKEM768 and AES-256-GCM, against nginx with kernel TLS, both using kernel TLS: 1000 MB file, 1 stream, 100.3%; 32 streams, 99.0%; the mix, 99.9%; 10 KiB file, 1 client, 120.2%; 32 clients, 116.8%" />
 
 **Serving a hit.** Nothing is hashed or checked again: an object was verified once, before its
 commit, and the store keeps it under that digest. A store whose objects are local files hands
@@ -189,10 +189,10 @@ wall time was the host's limit, not the server's. New TLS connections (X25519MLK
 moves, where moving each into the kernel at once cost about a tenth.
 
 The chart's TLS bars are session 3's ratios to the nginx cache with kernel TLS, from the table
-above, with the range of the runs' ratios under each case. Its plain HTTP bars are placed from
-sessions 1 and 2, since the nginx cache itself measured differently in session 3: cachedaddy's
-bar is the sessions 1 and 2 figure times its ratio to the build before, measured within each run
-of session 3 (on the large file with one stream, 99.9% times 1.020 is 101.9%).
+above. Its plain HTTP bars are placed from sessions 1 and 2, since the nginx cache itself
+measured differently in session 3: cachedaddy's bar is the sessions 1 and 2 figure times its
+ratio to the build before, measured within each run of session 3 (on the large file with one
+stream, 99.9% times 1.020 is 101.9%).
 
 Where the nginx cache's TLS CPU goes without kernel TLS, from a profile of the 4 CPUs and their
 system calls during the large file with 32 streams in session 2, beside cachedaddy's build before

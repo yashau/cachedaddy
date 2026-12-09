@@ -93,7 +93,7 @@ proxy on the same machine.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/perf-dark.svg">
-  <img src="docs/assets/perf-light.svg" alt="Warm hits, throughput per CPU-second, two bars per case: nginx as a caching proxy at 100% and cachedaddy as a share of it. Plain HTTP, cachedaddy: 1000 MB file, 1 stream, 101.9%; 32 streams, 98.0%; a CI-shaped mix of sizes, 32 clients, 93.7%; 10 KiB file, 1 client, 103.3%; 32 clients, 103.9%. TLS 1.3 with X25519MLKEM768 and AES-256-GCM, against nginx with kernel TLS, both using kernel TLS: 1000 MB file, 1 stream, 100.3% (runs ranged 97 to 104%); 32 streams, 99.0% (98 to 100%); the mix, 99.9% (98 to 102%); 10 KiB file, 1 client, 120.2% (114 to 127%); 32 clients, 116.8% (115 to 120%)" width="800">
+  <img src="docs/assets/perf-light.svg" alt="Warm hits, throughput per CPU-second, two bars per case: nginx as a caching proxy at 100% and cachedaddy as a share of it. Plain HTTP, cachedaddy: 1000 MB file, 1 stream, 101.9%; 32 streams, 98.0%; a CI-shaped mix of sizes, 32 clients, 93.7%; 10 KiB file, 1 client, 103.3%; 32 clients, 103.9%. TLS 1.3 with X25519MLKEM768 and AES-256-GCM, against nginx with kernel TLS, both using kernel TLS: 1000 MB file, 1 stream, 100.3%; 32 streams, 99.0%; the mix, 99.9%; 10 KiB file, 1 client, 120.2%; 32 clients, 116.8%" width="800">
 </picture>
 
 The chart compares cachedaddy with nginx doing the same job: a caching reverse proxy in front of
