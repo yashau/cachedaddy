@@ -164,3 +164,64 @@ fn caches_on_one_host_may_differ_where_the_versions_come_out_the_same() {
         &[],
     );
 }
+
+#[test]
+fn a_protocol_s_http_version_applies_unless_the_cache_sets_its_own() {
+    let config = loaded(
+        &with(
+            r#"
+            # A protocol that prefers HTTP/2, and sets nothing.
+            [[cache]]
+            name = "one"
+            type = "dummy-h2"
+            hosts = ["one.example.org"]
+
+            # The same, the cache choosing HTTP/1.1.
+            [[cache]]
+            name = "two"
+            type = "dummy-h2"
+            hosts = ["two.example.org"]
+            http_version = "http1"
+
+            # A protocol that prefers nothing: the listener's.
+            [[cache]]
+            name = "three"
+            type = "dummy"
+            hosts = ["three.example.org"]
+            "#,
+        ),
+        &[],
+    )
+    .config;
+    let versions: Vec<_> = config.cache.iter().map(|c| c.common.http_version).collect();
+    assert_eq!(
+        versions,
+        [Some(HttpVersion::Http2), Some(HttpVersion::Http1), None]
+    );
+    // On a listener on HTTP/1.1, the protocol's counts as the cache's when caches share a host.
+    let found = problems(
+        &with(
+            r#"
+            [[cache]]
+            name = "one"
+            type = "dummy-h2"
+            hosts = ["shared.example.org"]
+            path_prefix = "/one"
+            listeners = ["h1"]
+
+            [[cache]]
+            name = "two"
+            type = "dummy"
+            hosts = ["shared.example.org"]
+            path_prefix = "/two"
+            listeners = ["h1"]
+            "#,
+        ),
+        &[],
+    );
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert!(
+        found[0].contains("http1 here and http2 for cache \"one\""),
+        "{found:#?}"
+    );
+}
