@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="26 28 942 810" width="942" height="810" role="img" aria-labelledby="t d" font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,'Liberation Mono',monospace">
 <title id="t">Warm hits per CPU-second, cachedaddy beside nginx as a caching proxy</title>
 <desc id="d">Warm hits, throughput per CPU-second, each case scaled to nginx as a caching proxy = 100%. Plain HTTP, cachedaddy: 1000 MB file, 1 stream: 101.9%; 1000 MB file, 32 streams: 98.0%; CI-shaped mix of sizes, 32 clients: 93.7%; 10 KiB file, 1 client: 103.3%; 10 KiB file, 32 clients: 103.9%. TLS, against nginx with kernel TLS, both using kernel TLS: 1000 MB file, 1 stream: 100.3% (runs ranged 97–104%); 1000 MB file, 32 streams: 99.0% (runs ranged 98–100%); CI-shaped mix of sizes, 32 clients: 99.9% (runs ranged 98–102%); 10 KiB file, 1 client: 120.2% (runs ranged 114–127%); 10 KiB file, 32 clients: 116.8% (runs ranged 115–120%).</desc>
-<text x="36" y="50" font-size="15" fill="#2b2420" font-weight="800" letter-spacing="1.5">PACKING SLIP · WARM HITS</text>
+<text x="36" y="50" font-size="15" fill="#2b2420" font-weight="800" letter-spacing="1.5">WARM HITS</text>
 <text x="958" y="50" font-size="13" fill="#574a40" font-weight="600" text-anchor="end">throughput per CPU-second</text>
 <path d="M36 64H958" stroke="#2b2420" stroke-width="2" stroke-dasharray="7 5"/>
 <text x="36" y="88" font-size="13" fill="#574a40">Every response a cache HIT and a 200, one JSON access line per request; both servers pinned to the same 4 CPUs.</text>
