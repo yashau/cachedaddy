@@ -32,6 +32,7 @@ mod error;
 mod eviction;
 mod export;
 mod factory;
+mod http_version;
 pub mod links;
 mod metadata;
 mod min_age;
@@ -66,6 +67,7 @@ pub use export::{
     Value,
 };
 pub use factory::Factory;
+pub use http_version::HttpVersion;
 pub use metadata::{
     BUDGET_SLOTS, BlobSummary, BudgetGrant, BudgetTake, Entry, EntryKey, EntrySummary,
     EvictionView, GroupUsage, MetadataCondition, MetadataStore, Orphan, Touch, UsageOrder,

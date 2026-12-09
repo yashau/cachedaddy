@@ -125,7 +125,8 @@ fn certificate(dir: &tempfile::TempDir) -> rustls::RootCertStore {
     roots
 }
 
-/// A TLS listener named `name` serving [`Files`], kernel TLS on or off, key exchange `kx`.
+/// A TLS listener named `name` serving [`Files`], kernel TLS on or off, key exchange `kx`,
+/// offering `h2` and `http/1.1`.
 fn start(name: &str, kernel: bool, kx: KeyExchange) -> (Running, rustls::RootCertStore) {
     start_on(name, kernel, kx, Workers::start_n(2).unwrap())
 }
@@ -140,6 +141,8 @@ fn start_on(
     start_tuned(name, workers, |tls| {
         tls.kernel = kernel;
         tls.key_exchange = kx;
+        // h2 offered too, so a client offering it alone gets HTTP/2, which stays in user space.
+        tls.http_version = settings::HttpVersion::Http2;
     })
 }
 

@@ -10,7 +10,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::net::TcpStream;
 
 use super::{PlanStub, local, route, start_with};
-use crate::settings::{Listener, Tls};
+use crate::settings::{HttpVersion, Listener, Tls};
 
 /// A temporary directory, removed (by exact paths) when dropped.
 struct Scratch(PathBuf, Vec<PathBuf>);
@@ -49,10 +49,13 @@ async fn tls_serves_both_protocols_by_alpn() {
     let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
     let mut scratch = Scratch::new();
     let mut listener = Listener::new(local());
-    listener.tls = Some(Tls::files(
+    let mut tls = Tls::files(
         scratch.write("cert.pem", &certified.cert.pem()),
         scratch.write("key.pem", &certified.signing_key.serialize_pem()),
-    ));
+    );
+    // h2 first (the default prefers http/1.1, which a client offering both would get).
+    tls.http_version = HttpVersion::Http2;
+    listener.tls = Some(tls);
     let server = start_with(
         listener,
         vec![route("local", &["localhost"], "/")],

@@ -48,6 +48,10 @@ impl cachedaddy_api::Factory for Factory {
     type Plugin = dyn cachedaddy_api::Protocol;
     type Config = CratesConfig;
     const TYPE: &'static str = "crates";
+    // cargo allows two connections per host: over HTTP/1.1 a resolution's requests queue
+    // behind them, over HTTP/2 they share one connection (the docs, *crates*).
+    const HTTP_VERSION: Option<cachedaddy_api::HttpVersion> =
+        Some(cachedaddy_api::HttpVersion::Http2);
 
     fn build(&self, config: CratesConfig) -> BoxFuture<'static, Result<Arc<Self::Plugin>>> {
         Box::pin(async move { Ok(Arc::new(Crates::new(config)) as Arc<Self::Plugin>) })

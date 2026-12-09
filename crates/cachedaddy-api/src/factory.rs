@@ -39,6 +39,13 @@ pub trait Factory: Send + Sync + 'static {
     /// The configuration `type` that selects it: `"npm"`, `"fs"`, `"redb"`.
     const TYPE: &'static str;
 
+    /// A protocol's: the HTTP versions its caches offer TLS clients by ALPN when the cache sets
+    /// no `http_version`, over the listener's `tls.http_version`; `None` (the default) leaves
+    /// the listener's. For clients that the other choice serves worse, such as one that caps
+    /// its connections per host and so gains from HTTP/2's multiplexing. Other kinds of plugin
+    /// leave it.
+    const HTTP_VERSION: Option<crate::HttpVersion> = None;
+
     /// Builds one instance; opening files or connections happens here, not in deserialisation.
     ///
     /// # Errors

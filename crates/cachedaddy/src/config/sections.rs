@@ -325,6 +325,9 @@ fn cache(table: Table, label: &str, registry: &Registry, p: &mut Problems) -> Op
     let plugin = plugin(&core, settings, label, &registry.protocol, p);
     let common: Option<CacheCommon> = p.parse(Value::Table(core), label);
     let (settings, builder) = plugin?;
+    let mut common = common?;
+    // A cache without its own takes its protocol's, if it has one, over the listener's.
+    common.http_version = common.http_version.or(builder.http_version());
     let (job_token, validator) = match validator {
         None => (None, None),
         Some(Some((backend, builder))) => (Some(backend), Some(builder)),
@@ -334,7 +337,7 @@ fn cache(table: Table, label: &str, registry: &Registry, p: &mut Problems) -> Op
     Some((
         (
             Cache {
-                common: common?,
+                common,
                 settings,
                 job_token,
             },
