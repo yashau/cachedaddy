@@ -158,14 +158,16 @@ ok
   restart; [Add a cache](/guides/add-a-cache#what-a-reload-applies-and-what-needs-a-restart)
   lists them.
 - **Restart or upgrade:** `sudo systemctl restart cachedaddy`. It drains in-flight requests for up
-  to `[shutdown] grace` first, and new connections wait in the backlog meanwhile. To upgrade
-  without that wait, see [Shutdown, restart and health](/operations/shutdown), which covers socket
-  activation.
+  to `[shutdown] grace` first, and new connections are refused until the new process listens.
+  To have them wait in the backlog instead, let systemd hold the sockets:
+  [Restart without refused connections: socket activation](/guides/socket-activation).
 - **Read the logs:** `journalctl -u cachedaddy`. The lines are JSON; `--output cat` drops the
   journal's prefix so you can pipe them to `jq`.
 
 ## Next
 
+- [Restart without refused connections: socket activation](/guides/socket-activation): restarts
+  and upgrades that make clients wait rather than refuse them.
 - [Secrets managers](/configuration/secrets-managers): give the service its credentials with
   systemd credentials and other tools.
 - [Monitor cachedaddy with Prometheus](/guides/monitoring): scrape its metrics.

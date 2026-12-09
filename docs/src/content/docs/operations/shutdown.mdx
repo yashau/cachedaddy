@@ -74,7 +74,8 @@ sidebar:
     `NotifyAccess=all`, and is wrong for a supervisor that restarts it, since the child's
     `STOPPING=1` then stops the whole unit. OpenBao Agent's exec mode is such a supervisor and
     keeps `Type=exec` (see [*Secrets managers*](/configuration/secrets-managers)).
-- Binary upgrade: under systemd, sockets come from socket activation (`LISTEN_FDS`, with
+- Binary upgrade: under systemd, sockets come from socket activation
+  ([the guide](/guides/socket-activation) has the units and the steps; `LISTEN_FDS`, with
   `LISTEN_PID` checked): each passed TCP socket is matched to the listener (or `[admin]`) whose
   configured address it is bound to; a listener with no passed socket binds its own, and a
   passed socket no listener claims is closed with a warning. The new process takes over the
