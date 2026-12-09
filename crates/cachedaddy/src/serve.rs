@@ -82,6 +82,7 @@ pub fn routes(
                 config.limits.max_size.map(|size| size.0),
                 protocol_names.retention(),
             ),
+            http_version: common.http_version,
             labels: cachedaddy_core::Labels::default(),
         });
     }

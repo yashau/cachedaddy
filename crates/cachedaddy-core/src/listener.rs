@@ -29,21 +29,21 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio::time::{Instant, Sleep};
-use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
 use crate::body::RequestBody;
 use crate::handler::Response;
 use crate::linger::Linger;
 use crate::net::{AddrPrefix, allowed};
-use crate::settings::{self, KeyExchange, TlsSource};
+use crate::route::RouteTable;
+use crate::settings::{self, HttpVersion, KeyExchange, TlsSource};
 use cachedaddy_api::clock::Coarse;
 
 /// A listener's TLS: the acceptor, its handshakes' counters, and kernel TLS's when its
 /// connections may move into the kernel (`tls.kernel`, on Linux).
 #[derive(Clone)]
 pub(crate) struct Tls {
-    acceptor: TlsAcceptor,
+    acceptor: alpn::Acceptor,
     handshakes: Arc<cachedaddy_tls::ServerHandshakes>,
     kernel: Option<Arc<cachedaddy_tls::kernel::Counts>>,
 }
@@ -51,12 +51,14 @@ pub(crate) struct Tls {
 impl Tls {
     /// TLS answering with `resolver`'s certificate and accepting `kx`'s groups, its handshakes
     /// counted as `listener`'s; with `kernel`, its HTTP/1.1 connections move into the kernel's
-    /// TLS where it can take them. The mode in effect is logged.
+    /// TLS where it can take them. It offers `http`'s versions by ALPN, the other's to a client
+    /// whose SNI is one of `hosts`. The mode in effect is logged.
     fn new(
-        resolver: Arc<dyn ResolvesServerCert>,
+        resolver: &Arc<dyn ResolvesServerCert>,
         kx: KeyExchange,
         listener: &str,
         kernel: bool,
+        (http, hosts): (HttpVersion, Vec<String>),
     ) -> Self {
         match kx {
             KeyExchange::PqOnly => info!(
@@ -73,13 +75,16 @@ impl Tls {
         let kernel = (kernel && cfg!(target_os = "linux"))
             .then(|| cachedaddy_tls::kernel::Counts::for_listener(listener));
         Self {
-            acceptor: acceptor(resolver, kx, kernel.is_some()),
+            acceptor: alpn::Acceptor::new(http, hosts, |http| {
+                config(Arc::clone(resolver), kx, kernel.is_some(), http)
+            }),
             handshakes: cachedaddy_tls::ServerHandshakes::for_listener(listener),
             kernel,
         }
     }
 }
 
+mod alpn;
 pub(crate) mod h1;
 mod kernel;
 mod phase;
@@ -135,10 +140,12 @@ impl std::fmt::Debug for Settings {
 
 impl Settings {
     /// A client listener's settings; reads its certificate and key, or takes the certificate
-    /// ACME keeps from `certificates`, if it has TLS.
+    /// ACME keeps from `certificates`, if it has TLS, offering by ALPN the HTTP versions its
+    /// `tls.http_version` and the caches of `routes` on it say.
     pub(crate) fn client(
         listener: &settings::Listener,
         certificates: &Certificates,
+        routes: &RouteTable,
     ) -> Result<Self, String> {
         let tls = match &listener.tls {
             Some(tls) => {
@@ -154,11 +161,13 @@ impl Settings {
                         })?)
                     }
                 };
+                let hosts = routes.http_overrides(listener.address, tls.http_version);
                 Some(Tls::new(
-                    resolver,
+                    &resolver,
                     tls.key_exchange,
                     &listener.name(),
                     tls.kernel,
+                    (tls.http_version, hosts),
                 ))
             }
             None => None,
@@ -176,10 +185,11 @@ impl Settings {
                 let failed = |error: String| format!("[internal] TLS: {error}");
                 let resolver = files(&tls.cert, &tls.key).map_err(failed)?;
                 Some(Tls::new(
-                    resolver,
+                    &resolver,
                     KeyExchange::PqOnly,
                     "internal",
                     tls.kernel,
+                    (HttpVersion::Http2, Vec::new()),
                 ))
             }
             None => None,
@@ -234,16 +244,21 @@ fn files(cert: &Path, key: &Path) -> Result<Arc<dyn ResolvesServerCert>, String>
     Ok(Arc::new(SingleCertAndKey::from(certified)))
 }
 
-/// Builds a TLS acceptor answering with `resolver`'s certificate, accepting `kx`'s key exchange
-/// groups, offering HTTP/2 and HTTP/1.1 by ALPN; its connections' secrets extractable for the
-/// kernel with `kernel`.
-fn acceptor(resolver: Arc<dyn ResolvesServerCert>, kx: KeyExchange, kernel: bool) -> TlsAcceptor {
+/// A TLS server configuration answering with `resolver`'s certificate, accepting `kx`'s key
+/// exchange groups, offering `http`'s versions by ALPN; its connections' secrets extractable for
+/// the kernel with `kernel`.
+fn config(
+    resolver: Arc<dyn ResolvesServerCert>,
+    kx: KeyExchange,
+    kernel: bool,
+    http: HttpVersion,
+) -> rustls::ServerConfig {
     let mut config = cachedaddy_tls::server_builder(kx)
         .with_no_client_auth()
         .with_cert_resolver(resolver);
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    config.alpn_protocols = http.alpn();
     config.enable_secret_extraction = kernel;
-    TlsAcceptor::from(Arc::new(config))
+    config
 }
 
 /// One accepted connection, as services see it.

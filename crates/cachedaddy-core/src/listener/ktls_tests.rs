@@ -137,6 +137,18 @@ fn start_on(
     kx: KeyExchange,
     workers: Arc<Workers>,
 ) -> (Running, rustls::RootCertStore) {
+    start_tuned(name, workers, |tls| {
+        tls.kernel = kernel;
+        tls.key_exchange = kx;
+    })
+}
+
+/// A TLS listener named `name` serving [`Files`] on `workers`, its `tls` as `tune` leaves it.
+fn start_tuned(
+    name: &str,
+    workers: Arc<Workers>,
+    tune: impl FnOnce(&mut settings::Tls),
+) -> (Running, rustls::RootCertStore) {
     let dir = tempfile::tempdir().unwrap();
     let roots = certificate(&dir);
     let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -145,10 +157,14 @@ fn start_on(
     let mut listener = settings::Listener::new(address);
     listener.name = Some(cachedaddy_api::InstanceName::new(name).unwrap());
     let mut tls = settings::Tls::files(dir.path().join("cert.pem"), dir.path().join("key.pem"));
-    tls.kernel = kernel;
-    tls.key_exchange = kx;
+    tune(&mut tls);
     listener.tls = Some(tls);
-    let settings = Settings::client(&listener, &Certificates::new()).unwrap();
+    let settings = Settings::client(
+        &listener,
+        &Certificates::new(),
+        &crate::route::RouteTable::default(),
+    )
+    .unwrap();
     let running = Running::start(
         TcpListener::from_std(socket).unwrap(),
         address,
@@ -595,6 +611,33 @@ async fn http2_and_tls12_stay_in_user_space_counted() {
     assert!(body == content(100 << 10));
     eventually(|| counts.fallbacks(Fallback::Version) == 1).await;
     assert_eq!(counts.connections(), 0);
+}
+
+#[tokio::test]
+async fn under_http1_a_client_offering_h2_gets_kernel_tls() {
+    let name = "ktls-http1";
+    let (server, roots) = start_tuned(name, Workers::start_n(2).unwrap(), |tls| {
+        tls.http_version = settings::HttpVersion::Http1;
+    });
+    let counts = Counts::for_listener(name);
+    let mut stream = connect(&server, client(roots, &[], &[b"h2", b"http/1.1"])).await;
+    let got = get(&mut stream, "/file/2").await;
+    // Counted once: moved into the kernel, or kept in user space, by why.
+    let counted = || {
+        counts.connections()
+            + counts.fallbacks(Fallback::Unavailable)
+            + counts.fallbacks(Fallback::Http2)
+    };
+    eventually(|| counted() == 1).await;
+    assert_eq!(counts.fallbacks(Fallback::Http2), 0, "kept out as HTTP/2");
+    if kernel_here("http1") {
+        assert_eq!(counts.connections(), 1);
+    } else {
+        // Where the kernel cannot take it, it stays in user space for that reason alone.
+        assert_eq!(counts.fallbacks(Fallback::Unavailable), 1);
+    }
+    assert_eq!(stream.get_ref().1.alpn_protocol(), Some(&b"http/1.1"[..]));
+    assert!(got.unwrap().1 == content(100 << 10));
 }
 
 #[tokio::test]

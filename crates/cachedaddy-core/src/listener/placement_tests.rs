@@ -24,8 +24,12 @@ fn start() -> (Running, Arc<Workers>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
-    let settings =
-        Settings::client(&settings::Listener::new(address), &Certificates::new()).unwrap();
+    let settings = Settings::client(
+        &settings::Listener::new(address),
+        &Certificates::new(),
+        &crate::route::RouteTable::default(),
+    )
+    .unwrap();
     let workers = Workers::start_n(2).unwrap();
     let running = Running::start(
         TcpListener::from_std(listener).unwrap(),

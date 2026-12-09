@@ -2,6 +2,7 @@
 
 pub(crate) mod access;
 mod admin;
+mod alpn;
 mod auth;
 mod connections;
 mod docs;
@@ -178,6 +179,7 @@ pub(crate) fn route(name: &str, hosts: &[&str], prefix: &str) -> Route {
         min_age: None,
         deny: None,
         uploads_cap: None,
+        http_version: None,
         labels: crate::route::Labels::default(),
     }
 }

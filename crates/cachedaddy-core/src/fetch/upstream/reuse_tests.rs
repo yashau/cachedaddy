@@ -48,6 +48,7 @@ fn route() -> Route {
         min_age: None,
         deny: None,
         uploads_cap: None,
+        http_version: None,
         labels: crate::route::Labels::default(),
     }
 }

@@ -321,6 +321,13 @@ impl Server {
             certificates,
         } = spec;
         let reuse_port = inherited.reuse_port;
+        let mut prepared = Vec::new();
+        for listener in &listeners {
+            prepared.push((
+                listener,
+                Settings::client(listener, &certificates, &routes).map_err(StartError::Tls)?,
+            ));
+        }
         let health = Arc::new(Health::default());
         let docs = routes.docs();
         let shared: SharedRoutes = Arc::new(RwLock::new(Arc::new(routes)));
@@ -330,13 +337,6 @@ impl Server {
             metrics: Arc::clone(&metrics),
             failures: Arc::default(),
         });
-        let mut prepared = Vec::new();
-        for listener in &listeners {
-            prepared.push((
-                listener,
-                Settings::client(listener, &certificates).map_err(StartError::Tls)?,
-            ));
-        }
         let admin_socket = bind(admin.address, false, &mut inherited)?;
         let admin_service = Arc::new(Admin::new(
             Arc::clone(&health),
@@ -506,7 +506,7 @@ impl Server {
         for listener in &listeners {
             prepared.push((
                 listener,
-                Settings::client(listener, &self.certificates).map_err(StartError::Tls)?,
+                Settings::client(listener, &self.certificates, &routes).map_err(StartError::Tls)?,
             ));
         }
         let mut sockets = Vec::new();

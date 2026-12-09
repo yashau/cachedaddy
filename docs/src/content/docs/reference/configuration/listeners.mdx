@@ -39,11 +39,13 @@ A listener's `tls` takes either `cert` and `key`, or `certificate`, never both.
 | `tls.certificate` | string | none | The name of a `[[certificate]]` ACME keeps, swapped in on every renewal without a restart. See [TLS and networking](/reference/configuration/tls). |
 | `tls.key_exchange` | string | `"pq-only"` | `pq-only`: X25519MLKEM768 over TLS 1.3 alone; a client without it fails the handshake. `pq-first`: X25519MLKEM768 for clients that offer it, else X25519, P-256 or P-384, and TLS 1.2. See [post-quantum key exchange](/network/post-quantum). |
 | `tls.kernel` | boolean | `true` | A TLS 1.3 HTTP/1.1 connection hands its records' encryption to Linux's `tls` module before its first response that is a file of 64 KiB or more, so a hit is sent with `sendfile` as over plain HTTP. A connection the kernel cannot take (no `tls` module, HTTP/2, TLS 1.2, a cipher it lacks, not Linux) stays in user space, counted by reason. `false` keeps every connection in user space. Applies on a reload. See [kernel TLS](/network/kernel-tls). |
+| `tls.http_version` | string | `"http2"` | The HTTP versions offered by ALPN: `http2` (`h2`, then `http/1.1`) or `http1` (`http/1.1` alone, so a client that offers `h2` gets HTTP/1.1, which kernel TLS can carry). A client that offers neither gets HTTP/1.1. A cache's `http_version` overrides it for clients whose SNI names one of its hosts; a client without SNI, or naming another host, gets this. Applies on a reload. See [choosing the HTTP version](/network/tls). |
 
 ## Checks across listeners
 
 - A cache that takes credentials (its `auth`, a `job_token`, or an `actions` cache) on a listener with neither `tls` nor `trusted_proxies` gets a warning: its credentials would cross the network in the clear.
 - Two listeners whose sockets would take the same connections (the same port, and the same address or a wildcard covering it) are refused.
+- On each TLS listener, the caches of one host must come out with the same HTTP version (a cache's `http_version`, else the listener's `tls.http_version`): the version is agreed in the handshake, before a request names a path. Otherwise the configuration is refused.
 - `redirect_to_https` needs a plain-HTTP listener and at least one listener with `tls`; `https_port` needs `redirect_to_https`.
 
 ## Example

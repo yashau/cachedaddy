@@ -91,6 +91,59 @@ pub(super) fn check_listeners(
     warnings
 }
 
+/// Checks that the caches on one host agree on the HTTP version each TLS listener they share
+/// offers there: a TLS connection agrees on it by ALPN in its handshake, knowing only the host
+/// the client names (SNI), before any request names a path. A cache without `http_version`
+/// takes the listener's `tls.http_version`. Run once [`check_listeners`] has filled in the
+/// caches' `listeners`.
+pub(super) fn check_http_versions(
+    listeners: &[Labelled<Listener>],
+    caches: &[Labelled<(Cache, Builder<dyn Protocol>)>],
+    p: &mut Problems,
+) {
+    for (_, listener) in listeners {
+        let Some(tls) = &listener.tls else { continue };
+        let name = listener.name();
+        let on: Vec<_> = caches
+            .iter()
+            .filter(|(_, (cache, _))| {
+                cache
+                    .common
+                    .listeners
+                    .as_ref()
+                    .is_some_and(|chosen| chosen.contains(&name))
+            })
+            .map(|(label, (cache, _))| {
+                let version = cache.common.http_version.unwrap_or(tls.http_version);
+                (label, &cache.common, version)
+            })
+            .collect();
+        for (i, (label, common, version)) in on.iter().enumerate() {
+            let clash = on[..i].iter().find_map(|(_, other, theirs)| {
+                let host = common
+                    .hosts
+                    .iter()
+                    .find(|host| other.hosts.contains(host))?;
+                (theirs != version).then_some((host, other, theirs))
+            });
+            if let Some((host, other, theirs)) = clash {
+                p.push(
+                    &format!("{label}.http_version"),
+                    format!(
+                        "{host} on listener {name:?} would be {version} here and {theirs} for \
+                         cache {:?}: a TLS connection chooses its HTTP version in the handshake, \
+                         from the host alone, before any request names a path; give every cache \
+                         on {host} the same http_version (one left out takes the listener's \
+                         tls.http_version, here {})",
+                        other.name.as_str(),
+                        tls.http_version
+                    ),
+                );
+            }
+        }
+    }
+}
+
 /// A cache whose `github` job tokens any repository could present must name whose it takes.
 /// GitHub signs runtime tokens for every repository on github.com, so a cache reachable from
 /// anywhere sets `repository_owner_ids` or `repository_ids` in `[cache.job_token]`, unless it is

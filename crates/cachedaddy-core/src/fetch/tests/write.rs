@@ -352,6 +352,7 @@ impl Write {
             min_age: None,
             deny: None,
             uploads_cap,
+            http_version: None,
             labels: crate::route::Labels::default(),
         };
         let server = Server::start(
