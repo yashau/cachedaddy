@@ -41,8 +41,9 @@
 #                                  n clients (1 or N), each one connection carrying
 #                                  LOAD_AB_H2_STREAMS (32) streams at once (big: as many copies
 #                                  of the large file), e.g. small-aes256-h2-1, big-aes256-h2-1.
-#                                  Over TLS every answer must be HTTP/2: a build offers h2 only
-#                                  with LOAD_AB_TLS_<label>='http_version = "http2"'
+#                                  Over TLS every answer must be HTTP/2: a build picks h2 for a
+#                                  client offering both only with
+#                                  LOAD_AB_TLS_<label>='http_version = "http2"'
 #   <files>-<transport>-alpn-<n>   ... the client offering h2 and http/1.1 by ALPN, as most do:
 #                                  the server's offer decides (a build's http_version)
 #   <files>-<transport>-mux-<n>    ... the same offer, each client's transfers LOAD_AB_MUX (8) at
@@ -622,8 +623,9 @@ measure() { # <round> <case> <label> <plain> <tls> <unit>
     nginx-cache*) check "$(jq -r 'if .cache_hits == .requests then 0 else 1 end' <<<"$(tail -1 "$LOAD_RUN/results.jsonl")")" \
       "ab: round $round $case $label: every answer a cache HIT" ;;
   esac
-  # An h2 case over TLS measures HTTP/2 only where the server offers it: the nginx contestants
-  # without `http2 on` never do, and a build only with http_version = "http2" in LOAD_AB_TLS_<label>.
+  # An h2 case over TLS measures HTTP/2 only where the server picks it for a client offering both:
+  # the nginx contestants without `http2 on` never do, and a build only with
+  # http_version = "http2" in LOAD_AB_TLS_<label>.
   if [[ $case == *-h2-* ]] && [ "$transport" != plain ] &&
     ! [[ $label =~ ^nginx(-cache(-nolog|-ktls)?)?$ ]]; then
     check "$(jq -r 'if .h2_responses == .requests then 0 else 1 end' <<<"$(tail -1 "$LOAD_RUN/results.jsonl")")" \
@@ -631,8 +633,8 @@ measure() { # <round> <case> <label> <plain> <tls> <unit>
   fi
 }
 
-# Whether build <label>'s TLS listener offers h2: LOAD_AB_TLS_<label> sets http_version = "http2"
-# (a listener offers http/1.1 alone by default).
+# Whether build <label>'s TLS listener prefers h2: LOAD_AB_TLS_<label> sets http_version = "http2"
+# (by default a listener offers http/1.1 first, so a client offering both gets HTTP/1.1).
 build_h2() { # <label>
   local v=LOAD_AB_TLS_${1//[^A-Za-z0-9_]/_}
   [[ ${!v:-} =~ http_version[[:space:]]*=[[:space:]]*\"http2\" ]]

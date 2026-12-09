@@ -295,7 +295,7 @@ listeners*, *Choosing the HTTP version*). The `alpn` cases have the client offer
 one file at a time; `mux` fetches `LOAD_AB_MUX` (8) at once, as container engines do, and `pull`
 is an image pull's files (four blobs, then small requests). To compare the two choices, run one
 binary as two builds, one offering `h2` (`http_version = "http2"`) and one at the default
-(`http/1.1` alone, carried by kernel TLS), beside nginx with HTTP/2 on, with and without kernel
+(`http/1.1` first, so these clients get HTTP/1.1, carried by kernel TLS), beside nginx with HTTP/2 on, with and without kernel
 TLS:
 
 ```sh
@@ -322,7 +322,7 @@ a stall of hundreds of milliseconds in the `mux` p99 that Go's client (one conne
 request in flight once ALPN has said HTTP/1.1) does not have; `muxh1` is that client. A build
 in `LOAD_AB_KTLS` is expected to use kernel TLS only where its answers were HTTP/1.1 (the HTTP/2
 build does under `muxh1`, whose client offers `http/1.1` alone), so both builds are listed; the
-background counts for a build unless it offers `h2` and `LOAD_AB_BG_HTTP=http2`. Each result's
+background counts for a build unless it prefers `h2` and `LOAD_AB_BG_HTTP=http2`. Each result's
 `conns` and `h2_responses` say which protocol was served and over how many connections. The
 `tls` module is loaded in `setup`, before the servers start: a build probes for it at startup
 (and again on a reload), so one loaded after it would leave kernel TLS unused.
