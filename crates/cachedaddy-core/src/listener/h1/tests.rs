@@ -138,6 +138,7 @@ fn start_timed(header: Duration, idle: Option<Duration>) -> (Running, Seen) {
             file: Arc::new(file),
             seen: Arc::clone(&seen),
         }),
+        None,
     )
     .unwrap();
     (running, seen)

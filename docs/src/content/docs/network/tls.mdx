@@ -32,7 +32,10 @@ sidebar:
   field; keep-alive unless either side says `close` or the listener drains; a body that fails
   after its head closes the connection without its last chunk; a client that closes the
   connection while its answer is prepared drops it; `header_timeout` holds for every head and
-  between requests. Everything else (TLS, HTTP/2, requests with a body) is served by hyper 1. The HTTP/1.1 upgrade to HTTP/2
+  between requests. A TLS connection the kernel can take is served there too, in rustls until
+  its first large file, then with its records in the kernel ([*Kernel TLS*](/network/kernel-tls):
+  HTTP/1.1 over TLS 1.3, where Linux's `tls` module is loaded). Everything else (other TLS,
+  HTTP/2, requests with a body) is served by hyper 1. The HTTP/1.1 upgrade to HTTP/2
   (`Upgrade: h2c`, which cargo and other libcurl clients asking for HTTP/2 send over plain HTTP)
   is ignored, and the request is answered over HTTP/1.1, as RFC 7540 allows. Taking it would mean
   answering the upgraded request on HTTP/2 stream 1, which neither hyper nor h2 can do: h2's

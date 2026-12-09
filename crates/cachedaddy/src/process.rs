@@ -252,6 +252,12 @@ async fn run(
                 "X25519MLKEM768 first; a server without it gets a classical group, counted and warned of",
         }
     );
+    // Probed now, once, so the first TLS connection does not wait for it (the docs, *Kernel
+    // TLS*).
+    info!(
+        "kernel TLS: {}",
+        cachedaddy_tls::kernel::summary(cachedaddy_tls::kernel::support())
+    );
     for warning in warnings {
         warn!(key = warning.key, "{}", warning.message);
     }

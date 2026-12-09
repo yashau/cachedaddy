@@ -103,6 +103,10 @@ pub struct InternalTls {
     /// host (a pod IP no certificate names).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_name: Option<String>,
+    /// Whether connections from other replicas go to the kernel's TLS after the handshake, as
+    /// a listener's `tls.kernel`; default on.
+    #[serde(default = "listener::yes")]
+    pub kernel: bool,
 }
 
 const fn default_window() -> HumanDuration {

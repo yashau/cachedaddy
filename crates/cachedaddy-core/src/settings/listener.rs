@@ -146,6 +146,15 @@ pub struct Tls {
     /// whose TLS library has no ML-KEM yet.
     #[serde(default = "pq_only")]
     pub key_exchange: KeyExchange,
+    /// Whether an HTTP/1.1 connection's records go to the kernel after the handshake (Linux's
+    /// `tls` module), so a hit is sent with `sendfile` (the docs, *Kernel TLS*); default on. A
+    /// connection the kernel cannot take stays in user space, counted.
+    #[serde(default = "yes")]
+    pub kernel: bool,
+}
+
+pub(crate) const fn yes() -> bool {
+    true
 }
 
 const fn pq_only() -> KeyExchange {
@@ -196,6 +205,7 @@ impl Tls {
             key: Some(key),
             certificate: None,
             key_exchange: KeyExchange::PqOnly,
+            kernel: true,
         }
     }
 
@@ -207,6 +217,7 @@ impl Tls {
             key: None,
             certificate: Some(name.into()),
             key_exchange: KeyExchange::PqOnly,
+            kernel: true,
         }
     }
 

@@ -22,7 +22,7 @@
 #            s_client) and of the chart's TLS cases (curl, offering TLS_AES_256_GCM_SHA384
 #            alone), the session tickets each sends and whether a ticket resumes; and the kernel's
 #            TLS counters on the host (`/proc/net/tls_stat`, the `tls` module loaded so they
-#            exist), which compare prints again at its end: kernel TLS stays off on both servers
+#            exist), which compare prints again at its end
 #   stop     stop every unit and remove the host's run directory and the client's files
 # Usage: ab.sh setup tls compare stop
 #
@@ -37,6 +37,10 @@
 #                                  one kept-alive connection (small-*-1: one client)
 #   hs-pq-N, hs-x25519-N           the 10 KiB file over a new TLS connection per request, the
 #                                  client offering X25519MLKEM768 alone or X25519 alone
+#   <files>-<transport>-h2-<n>     ... over HTTP/2 (TLS's ALPN, or prior knowledge in plain HTTP):
+#                                  n clients (1 or N), each one connection carrying
+#                                  LOAD_AB_H2_STREAMS (32) streams at once (big: as many copies
+#                                  of the large file), e.g. small-aes256-h2-1, big-aes256-h2-1
 #   mix-tls-N, mix-plain-N         N clients each walking a list of the mix's files in a shuffled
 #                                  order over one kept-alive connection: by count 26 % 2 KiB, 52 %
 #                                  14 KiB, 15 % 300 KiB, 5.5 % 5 MiB, 1.2 % 100 MiB and a rare
@@ -51,7 +55,9 @@
 # LOAD_AB_KX, when set, is every build's listener `key_exchange` (builds that predate the setting
 # refuse it). LOAD_AB_ENV_<label> (the label with any character but letters, digits and `_` as
 # `_`), when set, is space-separated NAME=value pairs in that build's environment, to compare one
-# binary with a setting and without. LOAD_AB_STDOUT, when set, is every build's unit's
+# binary with a setting and without. LOAD_AB_TLS_<label>, when set, is added to that build's TLS
+# listener's inline table (e.g. `kernel = false`, to keep its connections in user space).
+# LOAD_AB_STDOUT, when set, is every build's unit's
 # `StandardOutput=` (`null`, or `append:<file>`): by default the units log to the journal, whose
 # work per access line can cap a fast host's requests/s (the docs, *When stdout's reader falls
 # behind*), so set it when the server rather than the journal is to be measured.
@@ -71,16 +77,22 @@
 # ChaCha20-Poly1305), the client's order choosing on both; the same certificate; session tickets
 # at their defaults on both (each sends two per TLS 1.3 connection, which a client that kept one
 # could resume with: the clients here never do, every measured connection being a new curl
-# process's one connection, so every handshake is a full one); and no kernel TLS (cachedaddy
-# encrypts in user space, and nginx does too without `ssl_conf_command Options KTLS`). The `tls`
-# step shows what is agreed. Without kernel TLS nginx reads a cached file into `output_buffers`
+# process's one connection, so every handshake is a full one); and kernel TLS only where asked for
+# (nginx encrypts in user space without `ssl_conf_command Options KTLS`; a build hands a
+# TLS 1.3 HTTP/1.1 connection to the kernel when the `tls` module is loaded, unless its listener
+# says `kernel = false`, and builds that predate kernel TLS never do). The `tls` step shows what
+# is agreed. Without kernel TLS nginx reads a cached file into `output_buffers`
 # and encrypts from them: 4 x 256k (rather than the default 2 x 32k) and `ssl_buffer_size 64k`
 # (rather than 16k) were its best on the large file over TLS (about a tenth more MB per
 # CPU-second than the defaults). `nginx-cache-ktls` adds `ssl_conf_command Options KTLS` to its
 # TLS listener: OpenSSL hands the records' encryption to the kernel after the handshake, and
-# `sendfile` serves TLS too. It is nginx's best case for TLS, which cachedaddy has no counterpart
-# to. Each run counts the connections the kernel took over (`ktls_conns`, from TlsTxSw in
-# /proc/net/tls_stat), which must be more than 0 for nginx-cache-ktls over TLS and 0 otherwise.
+# `sendfile` serves TLS too: nginx's best case for TLS, as kernel TLS is cachedaddy's. Each run
+# counts the connections the kernel took over (`ktls_conns`, from TlsTxSw in /proc/net/tls_stat),
+# which must be more than 0 over TLS for the servers in LOAD_AB_KTLS (space-separated labels;
+# `nginx-cache-ktls` by default) and 0 for every other server and over plain HTTP. A cachedaddy
+# build moves a connection into the kernel only before a file response of 64 KiB or more, so
+# its 10 KiB and new-connection cases must have none, unless a warm background of TLS
+# downloads runs (a cold fill streams, and moves nothing).
 # compare ends by reporting, per unit, the access lines the journal kept against the requests
 # answered: its rate limit (journald.conf's RateLimitBurst, 10,000 lines per 30 s per unit by
 # default) discards the rest after the unit has written them, the builds' and nginx-cache's alike.
@@ -94,7 +106,14 @@
 # the highest, its p50 the median of theirs and its p99 the highest. LOAD_AB_BG_CLIENT, when set,
 # is an SSH target that during every measured run downloads the large file over TLS from the
 # server measured in LOAD_AB_BG_STREAMS (4) streams again and again: long, CPU-heavy responses
-# beside the case's own, to see how small requests fare next to them. Everything runs as the SSH user; the host needs systemd, passwordless sudo, curl,
+# beside the case's own, to see how small requests fare next to them (its p99 and requests/s; the
+# server's CPU then counts the background's work too). LOAD_AB_BG_COLD, when
+# set, is a file those streams fetch instead, each time with a query no request asked before:
+# cold fills, hashed while streamed and written (LOAD_AB_CACHE_EXTRA keeps the store's size in
+# bounds). Each run's result counts the background's downloads finished while it ran
+# (`bg_done`) and their rate (`bg_per_s`), so that a build's small requests are compared at the
+# background work it got through. LOAD_AB_CACHE_EXTRA, when set, is TOML added to every
+# build's cache (e.g. `max_size = "8GiB"`). Everything runs as the SSH user; the host needs systemd, passwordless sudo, curl,
 # openssl, apt-get and dpkg; the client curl (with OpenSSL 3.5 or later for the hs-pq case) and
 # mise (tests/e2e/lib.sh: the mix's URL list).
 # results.jsonl, one object per run: round, case, server, requests, bytes, seconds, cpu_seconds,
@@ -102,8 +121,8 @@
 # not_200, cs_per_req (the server's context switches per request, voluntary and not, from its
 # unit's threads), log_dropped (the JSON lines a build's stdout writer dropped during the run,
 # `[log] overflow = "drop"`, the default; 0 for nginx), ktls_conns (connections the host handed to
-# kernel TLS during the run), cache_hits (responses whose X-Cache-Status
-# was HIT: every one of nginx-cache's).
+# kernel TLS during the run), cache_hits (responses whose X-Cache-Status was HIT: every one of
+# nginx-cache's), bg_done and bg_per_s (the background's downloads finished, and per second).
 # Remote snippets are single-quoted on purpose: they expand on the hosts.
 # shellcheck disable=SC2016
 
@@ -133,12 +152,15 @@ SMALL_REQUESTS=${LOAD_AB_SMALL_REQUESTS:-500}
 HS_REQUESTS=${LOAD_AB_HS_REQUESTS:-100}
 MIX_REQUESTS=${LOAD_AB_MIX_REQUESTS:-300}
 KX=${LOAD_AB_KX:-}
+KTLS=${LOAD_AB_KTLS-nginx-cache-ktls}
 CASES=${LOAD_AB_CASES:-big-plain-1 big-plain-N big-aes128-1 big-aes128-N big-aes256-1 big-aes256-N big-chacha-N small-plain-N small-tls-N mix-tls-N}
 NAME=${LOAD_AB_NAME:-ab.load.test}
 # Every client host the load runs from at once (each runs LOAD_AB_STREAMS streams).
 CLIENTS=${LOAD_AB_CLIENTS:-$E2E_CLIENT}
 BG_CLIENT=${LOAD_AB_BG_CLIENT:-}
 BG_STREAMS=${LOAD_AB_BG_STREAMS:-4}
+BG_COLD=${LOAD_AB_BG_COLD:-}
+H2_STREAMS=${LOAD_AB_H2_STREAMS:-32}
 CLIENT_DIR=${LOAD_AB_CLIENT_DIR:-load-ab}
 
 # The servers measured, as `label plain-port tls-port unit`.
@@ -308,13 +330,15 @@ EOF
     plain=$((PORT + 2 * i)) tls=$((PORT + 2 * i + 1)) admin=127.0.0.1:$((ADMIN_PORT + i))
     i=$((i + 1))
     on_server "$UNIT-$label" "$DIR" "${entry#*=}" "$NAME" "$plain" "$tls" "$admin" "$ORIGIN_PORT" \
-      "$SERVER_CPUS" "$KX" "$(v=LOAD_AB_ENV_${label//[^A-Za-z0-9_]/_}; echo "${!v:-}")" "${LOAD_AB_STDOUT:-}" <<'EOF' | tee -a "$LOAD_RUN/setup.txt"
+      "$SERVER_CPUS" "$KX" "$(v=LOAD_AB_ENV_${label//[^A-Za-z0-9_]/_}; echo "${!v:-}")" "${LOAD_AB_STDOUT:-}" \
+      "$(v=LOAD_AB_TLS_${label//[^A-Za-z0-9_]/_}; echo "${!v:-}")" "${LOAD_AB_CACHE_EXTRA:-}" <<'EOF' | tee -a "$LOAD_RUN/setup.txt"
 set -eu
-unit=$1 dir=$HOME/$2 binary=$HOME/$3 name=$4 plain=$5 tls=$6 admin=$7 origin=$8 cpus=$9 kx=${10} envs=${11} stdout=${12}
+unit=$1 dir=$HOME/$2 binary=$HOME/$3 name=$4 plain=$5 tls=$6 admin=$7 origin=$8 cpus=$9 kx=${10} envs=${11} stdout=${12} extra=${13} cache_extra=${14}
 setenv=(); for e in $envs; do setenv+=(--setenv="$e"); done
 data=$dir/$unit
 mkdir -p "$data/spool"
 kx_line=""; if [ -n "$kx" ]; then kx_line=", key_exchange = \"$kx\""; fi
+if [ -n "$extra" ]; then kx_line="$kx_line, $extra"; fi
 cat > "$data/config.toml" <<TOML
 [log]
 format = "json"
@@ -345,6 +369,7 @@ path_prefix = "/files"
 upstream = "http://127.0.0.1:$origin/files"
 paths = ["/**"]
 class = "immutable"
+$cache_extra
 
 [blob]
 type = "fs"
@@ -398,19 +423,21 @@ client_run() { # <case> <plain port> <tls port>: every client at once, combined
 }
 client_run1() {
   on_client "$1" "$2" "$3" "$CLIENT_DIR" "$NAME" "$E2E_SERVER_ADDR" "$STREAMS" "$SMALL_REQUESTS" \
-    "$HS_REQUESTS" "$MIX_REQUESTS" <<'EOF'
+    "$HS_REQUESTS" "$MIX_REQUESTS" "$H2_STREAMS" <<'EOF'
 set -eu
-case=$1 plain=$2 tls=$3 dir=$HOME/$4 name=$5 addr=$6 n=$7 small=$8 hs=$9 mixn=${10}
+case=$1 plain=$2 tls=$3 dir=$HOME/$4 name=$5 addr=$6 n=$7 small=$8 hs=$9 mixn=${10} h2n=${11}
 cd "$dir"
 rm -f out.* urls.*
 opts=(--resolve "$name:$plain:$addr" --resolve "$name:$tls:$addr" --cacert ca.pem)
 streams=$n; [ "${case##*-}" = 1 ] && streams=1
 set -- ${case//-/ }
-files=$1 transport=$2
+files=$1 transport=$2 h2=""; [ "$#" = 4 ] && [ "$3" = h2 ] && h2=1
 case $transport in
-  plain) base=http://$name:$plain/files ;;
-  *) base=https://$name:$tls/files; opts+=(--http1.1) ;;
+  plain) base=http://$name:$plain/files; [ -z "$h2" ] || opts+=(--http2-prior-knowledge) ;;
+  *) base=https://$name:$tls/files; if [ -n "$h2" ]; then opts+=(--http2); else opts+=(--http1.1); fi ;;
 esac
+# HTTP/2: each client's transfers at once, as streams of its one connection.
+[ -z "$h2" ] || opts+=(--parallel --parallel-max "$h2n")
 case $transport in
   aes128) opts+=(--tls13-ciphers TLS_AES_128_GCM_SHA256) ;;
   aes256) opts+=(--tls13-ciphers TLS_AES_256_GCM_SHA384) ;;
@@ -420,7 +447,7 @@ case $transport in
 esac
 list() { # <worker>: the URLs one worker fetches, one per line
   case $files in
-    big) for _ in $(seq $([ "$streams" = 1 ] && echo 3 || echo 1)); do echo "$base/big.bin"; done ;;
+    big) for _ in $(seq $([ -n "$h2" ] && echo "$h2n" || { [ "$streams" = 1 ] && echo 3 || echo 1; })); do echo "$base/big.bin"; done ;;
     small | hs) for _ in $(seq "$([ "$files" = hs ] && echo "$hs" || echo "$small")"); do echo "$base/small.bin"; done ;;
     mix) mise -C "$HOME/.cache/cachedaddy-e2e/repo" run --raw -q e2e:py -- -I -c '
 import random, sys
@@ -481,14 +508,22 @@ EOF
 # TLS again and again from the server measured (see the header).
 background() { # start|stop <tls port>
   [ -n "$BG_CLIENT" ] || return 0
-  E2E_CLIENT=$BG_CLIENT on_client "$1" "$2" "$CLIENT_DIR" "$NAME" "$E2E_SERVER_ADDR" "$BG_STREAMS" <<'EOF'
+  E2E_CLIENT=$BG_CLIENT on_client "$1" "$2" "$CLIENT_DIR" "$NAME" "$E2E_SERVER_ADDR" "$BG_STREAMS" "$BG_COLD" <<'EOF'
 set -eu
-what=$1 tls=$2 dir=$HOME/$3 name=$4 addr=$5 n=$6
+what=$1 tls=$2 dir=$HOME/$3 name=$4 addr=$5 n=$6 cold=${7:-}
 cd "$dir"
-if [ "$what" = stop ]; then touch bg.stop; while pgrep -f bg-loop >/dev/null; do sleep 0.1; done; rm -f bg.stop; exit 0; fi
-rm -f bg.stop
+if [ "$what" = stop ]; then
+  touch bg.stop; while pgrep -f bg-loop >/dev/null; do sleep 0.1; done
+  # The downloads finished while it ran, and for how many seconds it ran.
+  echo "$(cat bg.done 2>/dev/null | wc -l) $(echo "$(date +%s.%N) - $(cat bg.t0)" | bc)"
+  rm -f bg.stop bg.done bg.t0; exit 0
+fi
+rm -f bg.stop bg.done; date +%s.%N > bg.t0
 for _ in $(seq "$n"); do
-  nohup bash -c 'while [ ! -e bg.stop ]; do curl -sS --http1.1 --cacert ca.pem --resolve "$1:$2:$3" -o /dev/null "https://$1:$2/files/big.bin"; done' bg-loop "$name" "$tls" "$addr" >/dev/null 2>&1 &
+  nohup bash -c 'while [ ! -e bg.stop ]; do
+    if [ -n "$4" ]; then path="$4?cold=$(date +%s%N)-$$"; else path=big.bin; fi
+    curl -sS --http1.1 --cacert ca.pem --resolve "$1:$2:$3" -o /dev/null "https://$1:$2/files/$path" && echo >> bg.done
+  done' bg-loop "$name" "$tls" "$addr" "$cold" >/dev/null 2>&1 &
 done
 sleep 1
 EOF
@@ -501,19 +536,29 @@ measure() { # <round> <case> <label> <plain> <tls> <unit>
   before=$(server_cpu "$unit")
   line=$(client_run "$case" "$plain" "$tls")
   after=$(server_cpu "$unit")
-  background stop "$tls"
+  local bg
+  bg=$(background stop "$tls")
   echo "$round $case $label $line $before $after" >>"$LOAD_RUN/runs.txt"
   result "$(awk '{
     n = $4; b = $5; s = $6; cpu = ($18 - $12) / 1e6; if (cpu <= 0) cpu = 1e-6
     steal = ($20 - $14) > 0 ? 100 * ($19 - $13) / ($20 - $14) : 0; cs = n > 0 ? ($21 - $15) / n : 0
     printf "{\"round\":%d,\"case\":\"%s\",\"server\":\"%s\",\"requests\":%d,\"bytes\":%d,\"seconds\":%s,\"cpu_seconds\":%.3f,", $1, $2, $3, n, b, s, cpu
     printf "\"mb_per_cpu_s\":%.1f,\"req_per_cpu_s\":%.0f,\"steal_pct\":%.2f,\"client_cpu_pct\":%s,\"p50_ms\":%s,\"p99_ms\":%s,\"not_200\":%d,\"cs_per_req\":%.3f,", b / 1e6 / cpu, n / cpu, steal, $7, $8, $9, $10, cs
-    printf "\"log_dropped\":%d,\"cache_hits\":%d,\"ktls_conns\":%d}", $22 - $16, $11, $23 - $17
-  }' <<<"$round $case $label $line $before $after")"
+    printf "\"log_dropped\":%d,\"cache_hits\":%d,\"ktls_conns\":%d,", $22 - $16, $11, $23 - $17
+    printf "\"bg_done\":%d,\"bg_per_s\":%.2f}", $24, ($25 > 0 ? $24 / $25 : 0)
+  }' <<<"$round $case $label $line $before $after ${bg:-0 0}")"
   log "$(jq -r '"round \(.round) \(.case | . + " " * (14 - length)) \(.server | . + " " * (10 - length)) \(.bytes / 1e6 / .seconds | floor | tostring | " " * (6 - length) + .) MB/s \(.requests / .seconds | floor | tostring | " " * (6 - length) + .) req/s \(.cpu_seconds / .seconds * 100 | floor / 100) cores \(.mb_per_cpu_s | floor | tostring | " " * (6 - length) + .) MB/cpu-s \(.req_per_cpu_s | tostring | " " * (7 - length) + .) req/cpu-s  p99 \(.p99_ms) ms  steal \(.steal_pct) %  client \(.client_cpu_pct) %\(if .not_200 > 0 then "  \(.not_200) not 200" else "" end)\(if .log_dropped > 0 then "  \(.log_dropped) log lines dropped" else "" end)"' <<<"$(tail -1 "$LOAD_RUN/results.jsonl")")"
   check "$(jq -r 'if .not_200 == 0 then 0 else 1 end' <<<"$(tail -1 "$LOAD_RUN/results.jsonl")")" "ab: round $round $case $label: every answer 200"
-  local want_ktls=0
-  if [ "$label" = nginx-cache-ktls ] && [ "$(cut -d- -f2 <<<"$case")" != plain ]; then want_ktls=1; fi
+  local want_ktls=0 files
+  files=$(cut -d- -f1 <<<"$case")
+  # HTTP/2 stays in user space, and cachedaddy keeps a connection there until it sends a large
+  # file (small.bin is not); the background's large downloads are over TLS whatever the case,
+  # but a cold fill streams rather than sending a file, so a cold background moves nothing.
+  if [[ " $KTLS " == *" $label "* ]] && { { [ "$(cut -d- -f2 <<<"$case")" != plain ] && [[ $case != *-h2-* ]] &&
+    { [[ $label == nginx* ]] || [ "$files" = big ] || [ "$files" = mix ]; }; } ||
+    { [ -n "$BG_CLIENT" ] && { [ -z "$BG_COLD" ] || [[ $label == nginx* ]]; }; }; }; then
+    want_ktls=1
+  fi
   check "$(jq -r --argjson w "$want_ktls" 'if (.ktls_conns > 0) == ($w == 1) then 0 else 1 end' <<<"$(tail -1 "$LOAD_RUN/results.jsonl")")" \
     "ab: round $round $case $label: kernel TLS $([ "$want_ktls" = 1 ] && echo used || echo unused)"
   case $label in

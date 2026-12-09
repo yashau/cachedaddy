@@ -83,7 +83,9 @@ sidebar:
   regressions (AGENTS.md, target 4). The bench builds a cache as `serve` does (the configuration
   through the compiled-in registry, the filesystem and redb stores on a scratch directory on disk,
   the fetcher, the server, JSON access lines through the log writer thread, the metrics) with a
-  fake upstream inside the process, on one current-thread runtime, and drives it over one kept-alive
+  fake upstream inside the process, on one current-thread runtime (the server started without
+  connection workers, whose threads would make the count depend on how they interleave with the
+  client's), and drives it over one kept-alive
   plain HTTP/1.1 connection on loopback: a warm hit of a 10 KiB entry (its body read onto its head),
   the same with a typical client's request fields and an entry holding a typical upstream's fields
   (what costs more with each field: parsing, the router's copy, the response's head; the bare one

@@ -38,6 +38,7 @@ A listener's `tls` takes either `cert` and `key`, or `certificate`, never both.
 | `tls.key` | path | none | The private key, PEM. Needs `cert`. |
 | `tls.certificate` | string | none | The name of a `[[certificate]]` ACME keeps, swapped in on every renewal without a restart. See [TLS and networking](/reference/configuration/tls). |
 | `tls.key_exchange` | string | `"pq-only"` | `pq-only`: X25519MLKEM768 over TLS 1.3 alone; a client without it fails the handshake. `pq-first`: X25519MLKEM768 for clients that offer it, else X25519, P-256 or P-384, and TLS 1.2. See [post-quantum key exchange](/network/post-quantum). |
+| `tls.kernel` | boolean | `true` | A TLS 1.3 HTTP/1.1 connection hands its records' encryption to Linux's `tls` module before its first response that is a file of 64 KiB or more, so a hit is sent with `sendfile` as over plain HTTP. A connection the kernel cannot take (no `tls` module, HTTP/2, TLS 1.2, a cipher it lacks, not Linux) stays in user space, counted by reason. `false` keeps every connection in user space. Applies on a reload. See [kernel TLS](/network/kernel-tls). |
 
 ## Checks across listeners
 

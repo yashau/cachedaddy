@@ -13,6 +13,7 @@ use tracing::{info, warn};
 use crate::admin::{Admin, Health};
 use crate::fetch::Endpoint;
 use crate::handler::Handler;
+use crate::listener::workers::Workers;
 use crate::listener::{Certificates, Running, Settings};
 use crate::metrics::Metrics;
 use crate::route::RouteTable;
@@ -111,6 +112,9 @@ pub enum StartError {
     /// A listener's TLS certificate or key could not be loaded.
     #[error("{0}")]
     Tls(String),
+    /// The connection workers' threads could not be started.
+    #[error("cannot start the connection workers: {0}")]
+    Workers(std::io::Error),
 }
 
 /// What a reload did.
@@ -182,6 +186,9 @@ pub struct Server {
     certificates: Certificates,
     /// Whether sockets are bound with `SO_REUSEPORT` ([`Inherited::sharing_ports`]).
     reuse_port: bool,
+    /// What serves the client and internal listeners' connections; with none, the runtime the
+    /// server started on ([`Server::start_without_workers`]).
+    workers: Option<Arc<Workers>>,
 }
 
 /// The backlog of a socket bound here: tokio's own for [`TcpListener::bind`].
@@ -276,7 +283,35 @@ impl Server {
         spec: Spec,
         handler: Arc<dyn Handler>,
         metrics: Arc<Metrics>,
+        inherited: Inherited,
+    ) -> Result<Self, StartError> {
+        let workers = Workers::start().map_err(StartError::Workers)?;
+        Self::start_with(spec, handler, metrics, inherited, Some(workers))
+    }
+
+    /// [`Server::start`] with no connection workers: every connection is served on the runtime
+    /// this is called on. For the instruction-count benchmark (`crates/cachedaddy-bench`), whose
+    /// counts hold only while one current-thread runtime does all the work; a server needs the
+    /// workers to spread its sends over the CPUs (the docs, *Connection workers*).
+    ///
+    /// # Errors
+    ///
+    /// As [`Server::start`].
+    pub fn start_without_workers(
+        spec: Spec,
+        handler: Arc<dyn Handler>,
+        metrics: Arc<Metrics>,
+        inherited: Inherited,
+    ) -> Result<Self, StartError> {
+        Self::start_with(spec, handler, metrics, inherited, None)
+    }
+
+    fn start_with(
+        spec: Spec,
+        handler: Arc<dyn Handler>,
+        metrics: Arc<Metrics>,
         mut inherited: Inherited,
+        workers: Option<Arc<Workers>>,
     ) -> Result<Self, StartError> {
         let Spec {
             listeners,
@@ -316,6 +351,8 @@ impl Server {
             settings::Listener::new(admin.address).max_connections,
             Settings::admin(&admin),
             Arc::clone(&admin_service) as _,
+            // On the shared runtime: probes and metrics answer however busy the workers are.
+            None,
         )
         .map_err(|source| StartError::Bind {
             address: admin.address,
@@ -330,6 +367,7 @@ impl Server {
                 listener.max_connections,
                 settings,
                 Arc::clone(&router) as _,
+                workers.clone(),
             )
             .map_err(|source| StartError::Bind {
                 address: listener.address,
@@ -353,6 +391,7 @@ impl Server {
             health,
             certificates,
             reuse_port,
+            workers,
         })
     }
 
@@ -400,6 +439,7 @@ impl Server {
             settings::Listener::new(address).max_connections,
             settings,
             Arc::new(endpoint),
+            self.workers.clone(),
         )
         .map_err(|source| StartError::Bind { address, source })?;
         let local = running.local;
@@ -532,6 +572,7 @@ impl Server {
                     listener.max_connections,
                     settings,
                     Arc::clone(&self.router) as _,
+                    self.workers.clone(),
                 )
                 .map_err(|source| StartError::Bind {
                     address: listener.address,
@@ -590,6 +631,10 @@ impl Server {
             cut += internal.stop(left.max(Duration::from_secs(1))).await;
         }
         self.admin.stop(Duration::from_secs(1)).await;
+        // Nothing is left that a client waits for: what still runs on a worker is dropped.
+        if let Some(workers) = self.workers.clone() {
+            let _ = tokio::task::spawn_blocking(move || workers.stop()).await;
+        }
         Drained { cut, stopped }
     }
 }

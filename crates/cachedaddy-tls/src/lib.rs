@@ -19,6 +19,7 @@
 //!   that build their connections out of sight (reqwest), by [`observed_provider`], whose groups
 //!   count themselves. A classical group is a fallback, warned of once per client and host.
 //! - [`counts`] is what the metrics read.
+//! - [`kernel`] moves a listener's connections into the kernel's TLS after the handshake.
 
 use std::collections::{HashMap, HashSet};
 use std::error::Error as StdError;
@@ -41,6 +42,8 @@ use rustls::{
     ServerConfig, SupportedProtocolVersion, WantsVerifier,
 };
 use serde::{Deserialize, Serialize};
+
+pub mod kernel;
 
 static TLS13_ONLY: &[&SupportedProtocolVersion] = &[&rustls::version::TLS13];
 

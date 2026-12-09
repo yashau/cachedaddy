@@ -110,6 +110,9 @@ See [replicas](/concepts/replicas).
 | `cachedaddy.tls.refused` | counter | | `listener` | Handshakes a listener refused for want of a shared group: under `pq-only`, clients without X25519MLKEM768. |
 | `cachedaddy.tls.client.handshakes` | counter | | `client` (such as `upstream`, `replica`, `s3`, `acme`, `exporter`, `dns-cloudflare`), `host`, `group` | Outbound handshakes; a classical group is a fallback from X25519MLKEM768. |
 | `cachedaddy.tls.client.refused` | counter | | `client`, `host` | Outbound handshakes refused under `pq-only`: the server offers no X25519MLKEM768. |
+| `cachedaddy.tls.kernel.connections` | counter | | `listener` | TLS connections a listener moved into the kernel's TLS, at their first response that is a file of 64 KiB or more (see [kernel TLS](/network/kernel-tls)). |
+| `cachedaddy.tls.kernel.fallbacks` | counter | | `listener`, `reason` | TLS connections kept in user space, by reason: `unavailable` (no `tls` module: every TLS connection counts here until it is loaded), `cipher` (the kernel lacks the agreed cipher), `version` (TLS 1.2), `http2`; and `failed`, the kernel refusing the keys, which closes the connection. A listener with `tls.kernel = false` counts nothing. |
+| `cachedaddy.tls.kernel.closes` | counter | | `listener`, `reason` | Kernel TLS connections closed because the kernel cannot follow: `key-update` (the client updated its keys; it reconnects) or `limit` (the connection's keys carried 64 GiB: it closes after that response; 256 GiB: cut). |
 | `cachedaddy.acme.orders` | counter | | `certificate`, `result` (`issued`, `failed`) | Certificate orders finished. |
 | `cachedaddy.acme.failures` | gauge | | `certificate` | Failed orders in a row since the certificate's last issuance. |
 | `cachedaddy.certificate.not_after` | gauge | s | `certificate` | When the certificate served expires, in seconds since the Unix epoch. |
