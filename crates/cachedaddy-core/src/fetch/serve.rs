@@ -367,7 +367,8 @@ impl Inner {
         // flight, or leads one.
         let (flight, leader, stale, pin) = loop {
             // A fetch leaves only after its commit: see `join_or_lead`.
-            let was_in_flight = self.in_flight(&key).is_some();
+            let seen = self.flying.now();
+            let was_in_flight = self.in_flight_seen(&key, seen).is_some();
             let found = self.traced_lookup(&route, &key).await?;
             let mut stale = None;
             let mut current = None;
@@ -433,13 +434,17 @@ impl Inner {
             {
                 return Ok(with_served(response.await, &key, None, None));
             }
+            #[cfg(test)]
+            self.held_after_lookup().await;
             // The fetch, if this request leads it, holds this pin for its life: its key, and the
             // stale entry it may renew.
             let (pin, waited) = self.pins.pin(Some(&key), current).await;
             if waited {
                 continue;
             }
-            if let Some((flight, leader)) = self.join_or_lead(&key, stale.as_ref(), was_in_flight) {
+            if let Some((flight, leader)) =
+                self.join_or_lead(&key, stale.as_ref(), was_in_flight, seen)
+            {
                 break (flight, leader, stale, pin);
             }
         };
@@ -470,19 +475,21 @@ impl Inner {
 
     /// The fetch in flight for `key` to join, or a new one this request leads (renewing `stale`,
     /// if any), and whether it leads; `None` if a fetch that `was_in_flight` before the lookup
-    /// has left since: it committed (or failed) after the lookup began, so the request looks
+    /// has left since, or one of the key's stripe that started after the fetches were `seen`
+    /// (`fetch/flying.rs`): it committed (or failed) after the lookup began, so the request looks
     /// again rather than fetch the key a second time.
     fn join_or_lead(
         &self,
         key: &EntryKey,
         stale: Option<&Entry>,
         was_in_flight: bool,
+        seen: super::flying::Seen,
     ) -> Option<(Arc<Flight>, bool)> {
         let mut flights = self.flights.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(flight) = flights.get(key) {
             return Some((Arc::clone(flight), false));
         }
-        if was_in_flight {
+        if was_in_flight || self.flying.left_since(key, seen) {
             return None;
         }
         let flight = Flight::new();
@@ -490,8 +497,10 @@ impl Inner {
             let _ = flight.stale_fetched_at.set(stale.fetched_at);
         }
         flights.insert(key.clone(), Arc::clone(&flight));
-        self.flying
-            .store(flights.len(), std::sync::atomic::Ordering::Release);
+        let number = self.flying.start(flights.len());
+        flight
+            .number
+            .store(number, std::sync::atomic::Ordering::Relaxed);
         Some((flight, true))
     }
 

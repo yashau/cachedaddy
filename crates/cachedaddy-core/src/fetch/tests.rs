@@ -34,6 +34,12 @@ use crate::{Drained, InProcessCoordinator, Metrics, Route, RouteTable, Server, S
 
 use upstream::upstream_answer;
 
+/// A request held after its lookup ([`Fetcher::hold_after_lookup`]).
+pub(crate) struct Hold {
+    pub(crate) reached: tokio::sync::oneshot::Sender<()>,
+    pub(crate) resume: tokio::sync::oneshot::Receiver<()>,
+}
+
 mod answers;
 mod classes;
 mod credentials;

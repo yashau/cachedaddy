@@ -27,6 +27,7 @@ mod coding;
 mod dependent;
 mod fields;
 mod flight;
+mod flying;
 mod heavy;
 mod hold;
 mod hot;
@@ -55,7 +56,6 @@ pub(crate) mod tests;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
 
@@ -262,9 +262,10 @@ struct Inner {
     client: Client,
     memory: Arc<Memory>,
     flights: Mutex<HashMap<EntryKey, Arc<Flight>>>,
-    /// How many fetches `flights` holds, set under its lock whenever it changes: a lookup that
-    /// finds none in flight (a hit, mostly) need not take the lock (see [`Inner::in_flight`]).
-    flying: AtomicUsize,
+    /// How many fetches `flights` holds, and which have left, set under its lock whenever it
+    /// changes: a lookup that finds none in flight (a hit, mostly) need not take the lock (see
+    /// [`Inner::in_flight`]).
+    flying: flying::Flying,
     /// Told each time a fetch leaves `flights`.
     left: watch::Sender<()>,
     /// The documents being read whole for requests planned from them ([`dependent`]).
@@ -295,6 +296,9 @@ struct Inner {
     /// Makes every spool write fail with this error, to test a full disk.
     #[cfg(test)]
     spool_fault: Mutex<Option<std::io::ErrorKind>>,
+    /// Holds the next cold request after its lookup, to test what happens meanwhile.
+    #[cfg(test)]
+    after_lookup: Mutex<Option<tests::Hold>>,
 }
 
 impl Fetcher {
@@ -332,7 +336,7 @@ impl Fetcher {
             client,
             memory,
             flights: Mutex::new(HashMap::new()),
-            flying: AtomicUsize::new(0),
+            flying: flying::Flying::default(),
             left: watch::Sender::new(()),
             dependencies: dependent::Reads::default(),
             resolved: resolved::Resolved::default(),
@@ -351,6 +355,8 @@ impl Fetcher {
             peer: OnceLock::new(),
             #[cfg(test)]
             spool_fault: Mutex::new(None),
+            #[cfg(test)]
+            after_lookup: Mutex::new(None),
         });
         let flusher = tokio::spawn(Arc::clone(&inner).flush_every(options.touch_interval));
         Ok(Self {
@@ -449,6 +455,41 @@ impl Fetcher {
             .spool_fault
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = fault;
+    }
+
+    /// Holds the next cold request after its lookup: says when it got there, and lets it go on
+    /// when the sender is used or dropped.
+    #[cfg(test)]
+    pub(crate) fn hold_after_lookup(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (reached, at) = tokio::sync::oneshot::channel();
+        let (go, resume) = tokio::sync::oneshot::channel();
+        *self
+            .inner
+            .after_lookup
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(tests::Hold { reached, resume });
+        (at, go)
+    }
+}
+
+impl Inner {
+    /// Where [`Fetcher::hold_after_lookup`] holds a request.
+    #[cfg(test)]
+    async fn held_after_lookup(&self) {
+        let hold = self
+            .after_lookup
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(tests::Hold { reached, resume }) = hold {
+            let _ = reached.send(());
+            let _ = resume.await;
+        }
     }
 }
 
