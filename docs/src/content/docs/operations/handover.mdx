@@ -58,7 +58,7 @@ sidebar:
 
   **When to use which.** Under systemd, `Type=notify-reload` stays the way: SIGHUP for a
   configuration change, and for an upgrade a restart (socket activation, a short
-  `shutdown.grace`). A handover changes the main process, which systemd tracks (`MAINPID`,
+  `shutdown.grace`: [the guide](/guides/socket-activation)). A handover changes the main process, which systemd tracks (`MAINPID`,
   `NotifyAccess=main`, the stop on the old one's exit), so it is not supported under a unit;
   use it where nothing supervises the process, or a supervisor that does not track its process
   id. Elsewhere than Linux (`SO_REUSEPORT` without the kernel's load balancing or

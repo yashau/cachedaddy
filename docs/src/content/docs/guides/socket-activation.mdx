@@ -1,0 +1,183 @@
+---
+title: "Restart without refused connections: socket activation"
+description: "Let systemd hold cachedaddy's listening sockets, so a restart or upgrade makes clients wait instead of refusing them."
+sidebar:
+  order: 2.5
+  label: "Socket activation"
+---
+
+You will let systemd hold cachedaddy's listening sockets. A restart or an upgrade then makes new
+connections wait a few seconds in the sockets' backlog, where without it they are refused while
+no process listens.
+
+## When to use it
+
+Use it on a server run by the [systemd unit](/guides/systemd) that you restart while clients
+use it: to upgrade the binary, or for a change a reload does not apply
+([what a reload applies](/guides/add-a-cache#what-a-reload-applies-and-what-needs-a-restart)).
+Without it, a restart closes the listening sockets when the old process starts draining and
+opens them again when the new one has started, and a client that connects in between gets
+"connection refused": a CI job fails, a package manager gives up.
+
+You do not need it if nothing connects during a restart, or if a load balancer in front takes
+the server out of rotation first (several [replicas](/guides/replicas), or Kubernetes'
+rolling updates gated by readiness).
+
+## Before you start
+
+- cachedaddy running under the unit from [Run cachedaddy with systemd](/guides/systemd).
+- The `address` of each of its listeners and of `[admin]`. The example units below are for an
+  HTTPS listener on `[::]:443`, a plain HTTP one on `[::]:80`, and the admin listener on its
+  default, `127.0.0.1:9464`:
+
+  ```toml
+  [[listener]]
+  name = "https"
+  address = "[::]:443"
+
+  [[listener]]
+  name = "http"
+  address = "[::]:80"
+  ```
+
+## Steps
+
+1. Write the socket unit to `/etc/systemd/system/cachedaddy.socket`, with one `ListenStream=`
+   per listener. It is
+   [examples/systemd/cachedaddy.socket](https://github.com/yashau/cachedaddy/blob/main/docs/examples/systemd/cachedaddy.socket):
+
+   ```ini
+   [Unit]
+   Description=cachedaddy listening sockets
+
+   [Socket]
+   ListenStream=[::]:443
+   ListenStream=[::]:80
+   ListenStream=127.0.0.1:9464
+   BindIPv6Only=both
+
+   [Install]
+   WantedBy=sockets.target
+   ```
+
+   What matters:
+
+   - **Each `ListenStream=` is a listener's `address`, written the same way.** cachedaddy
+     matches each socket systemd passes to the listener (or `[admin]`) whose configured address
+     it is bound to. A plain port (`ListenStream=443`) binds `[::]:443`, so it matches only a
+     listener on `[::]:443`. A listener with no socket here binds its own, as it does without
+     socket activation, and is refused during a restart.
+   - **No `ListenStream=` that no listener has.** cachedaddy closes a socket no listener claims,
+     with a warning, but systemd keeps its own copy open: connections to it queue and are never
+     answered. The internal listener between replicas (`[internal]`) always binds its own, so
+     leave its address out too.
+   - **`BindIPv6Only=both`** makes a socket on `[::]` take IPv4 clients too, as a listener that
+     is not `ipv6_only` does ([IPv6](/network/ipv6)). The default follows the system's
+     `net.ipv6.bindv6only`. A `[::]` socket that disagrees with the listener's `ipv6_only` is
+     refused at start, with an error that names the setting to use: `ipv6-only` for a listener
+     with `ipv6_only = true`.
+   - Nothing else is needed. cachedaddy makes each socket non-blocking itself, so `NonBlocking=`
+     can stay off, and it matches by address, so `FileDescriptorName=` is not used. `Accept=`
+     stays at its default, `no`: one service takes every socket. The socket unit starts
+     `cachedaddy.service` because the two share a name.
+
+2. Add a drop-in for the service at
+   `/etc/systemd/system/cachedaddy.service.d/socket.conf`, so it takes its sockets from the
+   socket unit. It is
+   [examples/systemd/cachedaddy.service.d/socket.conf](https://github.com/yashau/cachedaddy/blob/main/docs/examples/systemd/cachedaddy.service.d/socket.conf):
+
+   ```ini
+   [Unit]
+   Requires=cachedaddy.socket
+   After=cachedaddy.socket
+   ```
+
+   The service's own unit stays as it is: `Type=notify-reload`, the hardening and
+   `CAP_NET_BIND_SERVICE` (a listener a reload adds binds its own socket). Its `ExecStart=` runs
+   cachedaddy itself, not a wrapper script: systemd passes the sockets to that process alone
+   (`LISTEN_PID`).
+
+3. Shorten the drain. A restart is a stop, then a start: while the old process drains, nothing
+   accepts, and new connections wait in the backlog for up to `[shutdown] grace` (30 seconds by
+   default) plus the new process's startup. Set it to a few seconds in
+   `/etc/cachedaddy/config.toml`:
+
+   ```toml
+   [shutdown]
+   grace = "5s"
+   ```
+
+   A download still running when the grace runs out is cut; the client retries it, and if its
+   fetch had finished, the retry is a hit. Keep the unit's `TimeoutStopSec=` above the grace.
+
+4. Load the units, then stop the service so its own sockets free the ports, and start both. The
+   socket unit must bind the ports before the service starts, or the service binds them first
+   and the socket unit fails.
+
+   ```sh
+   sudo systemctl daemon-reload
+   sudo systemctl stop cachedaddy.service
+   sudo systemctl enable --now cachedaddy.socket
+   sudo systemctl start cachedaddy.service
+   ```
+
+   The service stays enabled from the systemd guide, so it starts at boot, after the socket,
+   rather than at the first connection.
+
+## Check it works
+
+Each listener says it took the socket systemd passed:
+
+```sh
+journalctl -u cachedaddy --output cat | grep 'using the socket passed by systemd'
+```
+
+There is one such line for each `ListenStream=`, with the `address` it matched. A line
+`systemd passed a socket no listener is configured for; closing it` names a `ListenStream=` to
+remove or a listener address to correct.
+
+Then restart while a client keeps asking. In one terminal, loop requests to `/llms.txt` on one
+of your caches' names (every cache's host serves it):
+
+```sh
+while true; do
+  curl -s -o /dev/null --max-time 30 -w '%{http_code} %{time_total}s\n' \
+    https://cache.example.org/llms.txt || echo "failed: curl exit $?"
+done
+```
+
+In another, restart the service:
+
+```sh
+sudo systemctl restart cachedaddy
+```
+
+Every request answers `200`; those made during the restart take longer, up to the grace plus
+the startup. No `failed: curl exit 7` (connection refused) appears. Without the socket unit,
+the same restart prints refused requests until the new process listens.
+
+## Day to day
+
+- **Reloads** stay `sudo systemctl reload cachedaddy`: SIGHUP to the same process, which keeps
+  its sockets. The socket unit plays no part.
+- **Restarts and upgrades:** `sudo systemctl restart cachedaddy` restarts the service alone; the
+  sockets stay open.
+- **Stopping:** stop both, `sudo systemctl stop cachedaddy.socket cachedaddy.service`. Stopping
+  the service alone leaves the sockets listening, and the next connection starts it again.
+- **Adding or moving a listener:** change the configuration and the socket unit together, then
+  stop both and start both as in step 4. A listener a reload adds binds its own socket, which
+  fails if the socket unit already holds that address; a listener a reload removes closes its
+  socket, but systemd's copy keeps queueing connections to it.
+
+## Socket activation or the handover
+
+The [handover](/operations/handover) also restarts without a refused connection: the new
+process listens beside the old one and serves while the old one drains, so no connection waits
+for the grace. But it changes the main process under systemd's feet, so it is not supported
+under a unit. Under systemd, use socket activation with a short grace; use the handover where
+nothing supervises the process, or where the supervisor does not track its process id.
+
+## Next
+
+- [Shutdown, restart and health](/operations/shutdown): the drain, readiness and upgrades.
+- [IPv6](/network/ipv6): listeners on `[::]` and `ipv6_only`.

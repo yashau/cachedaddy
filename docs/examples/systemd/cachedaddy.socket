@@ -1,0 +1,26 @@
+# systemd socket activation for cachedaddy (the docs, *Restart without refused connections:
+# socket activation*): systemd holds the listening sockets, so they stay open while the service
+# restarts, and new connections wait in their backlog instead of being refused.
+# Install as /etc/systemd/system/cachedaddy.socket, with the drop-in
+# cachedaddy.service.d/socket.conf for the service.
+[Unit]
+Description=cachedaddy listening sockets
+
+[Socket]
+# One line per listener, written exactly as its `address` in the configuration: cachedaddy
+# matches each passed socket to the listener whose address it is bound to. A listener with no
+# line here binds its own socket; a line no listener matches is closed with a warning, and
+# systemd's own copy of that socket then queues connections nobody answers.
+# The HTTPS listener and the plain HTTP one:
+ListenStream=[::]:443
+ListenStream=[::]:80
+# The admin listener ([admin] address, 127.0.0.1:9464 by default), so probes and scrapes wait
+# through a restart too.
+ListenStream=127.0.0.1:9464
+# A listener on [::] takes IPv4 clients too unless it is `ipv6_only`, so its socket must as
+# well: cachedaddy refuses to start on a [::] socket that disagrees. With `ipv6_only = true`,
+# set ipv6-only. It applies to [::] alone.
+BindIPv6Only=both
+
+[Install]
+WantedBy=sockets.target
