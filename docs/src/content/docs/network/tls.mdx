@@ -15,15 +15,17 @@ sidebar:
   (`cachedaddy-dns-route53`), signed with Signature Version 4. An acme-dns server
   (`cachedaddy-dns-acmedns`), for a zone delegated to it by CNAME.
   A renewed certificate is swapped in without a restart.
-  TLS uses rustls's `aws-lc-rs` provider, with ALPN offering `h2` and `http/1.1` by default
-  (*Choosing the HTTP version*, below), and
+  TLS uses rustls's `aws-lc-rs` provider, with ALPN offering `http/1.1` by default and `h2` as
+  well where configured (*Choosing the HTTP version*, below), and
   post-quantum key exchange everywhere (X25519MLKEM768; see [*Post-quantum key exchange*](/network/post-quantum)).
-- **Choosing the HTTP version** a TLS client gets: a listener's `tls.http_version` is `http2`
-  (the default: ALPN offers `h2`, then `http/1.1`, so every client that offers `h2` gets HTTP/2)
-  or `http1` (ALPN offers `http/1.1` alone, so a client that offers `h2` as well gets HTTP/1.1,
-  which [kernel TLS](/network/kernel-tls) can carry with `sendfile`). A client that offers no
-  ALPN, or only `http/1.1`, gets HTTP/1.1 under either. A cache's `http_version` overrides the
-  listener's for the clients that name one of its `hosts`:
+- **Choosing the HTTP version** a TLS client gets: a listener's `tls.http_version` is `http1`
+  (the default: ALPN offers `http/1.1` alone, so a client that offers `h2` as well gets
+  HTTP/1.1, which [kernel TLS](/network/kernel-tls) can carry with `sendfile`) or `http2` (ALPN
+  offers `h2`, then `http/1.1`, so every client that offers `h2` gets HTTP/2). A client that
+  offers no ALPN, or only `http/1.1`, gets HTTP/1.1 under either; one that offers `h2` alone
+  agrees nothing with `http1` and its handshake fails (`no_application_protocol`), so such a
+  client needs `http2`. A cache's `http_version` overrides the listener's for the clients that
+  name one of its `hosts`:
   - The version is agreed in the TLS handshake, before any request, so the only thing a
     connection can be told apart by there is the name its client asks for (SNI). On a listener
     where some cache sets a version other than the listener's, the server reads the client's
@@ -48,10 +50,50 @@ sidebar:
     (the client's choice, seen in its first bytes), and nothing is offered. The `[internal]`
     listener always offers `h2` and `http/1.1`.
 
-  HTTP/1.1 costs HTTP/2's multiplexing: a client that fetches many files at once opens a
-  connection for each request in flight instead of one for all (so more handshakes and more
-  open connections against `max_connections`), and a client limited to a few connections per
-  host queues the rest. The gain is [kernel TLS](/network/kernel-tls), which HTTP/2 never gets.
+  This choice is about clients alone: the fetches cachedaddy makes offer `h2` and `http/1.1` and
+  use HTTP/2 wherever an upstream offers it, whatever the listeners say.
+
+  **The trade-off, measured.** HTTP/1.1 with kernel TLS sends a hit's file from the page cache
+  with `sendfile`, the kernel sealing the records; HTTP/2 frames every body in the process and
+  rustls seals each byte there (*Kernel TLS for clients that offer HTTP/2* on
+  [*Kernel TLS*](/network/kernel-tls)). For clients that offer both, measured with `tests/load/ab.sh`
+  on 4 server CPUs (TLS 1.3, X25519MLKEM768, AES-256-GCM, warm hits; the median of five rounds
+  in each of three runs, averaged), per CPU-second of the server:
+
+  | Warm hits, the client offering `h2` and `http/1.1` | `http2` (HTTP/2) | `http1` (HTTP/1.1, kernel TLS) | `http1` / `http2` |
+  |---|---|---|---|
+  | 1000 MB file, 1 client | 1,088 MB | 2,416 MB | 2.2× |
+  | 1000 MB file, 32 clients | 853 MB | 2,045 MB | 2.4× |
+  | a CI-shaped mix of sizes, 32 clients | 841 MB | 2,017 MB | 2.4× |
+  | 10 KiB file, 1 client | 12,500 requests | 23,225 requests | 1.9× |
+  | 10 KiB file, 32 clients | 11,630 requests | 19,481 requests | 1.7× |
+  | an image pull (four blobs of 10 to 500 MB, then 100 small requests), 8 at once, 1 client | 896 MB, 1 connection | 2,361 MB, 8 connections | 2.6× |
+  | the same pull, 32 clients | 847 MB, 32 connections | 2,058 MB, 256 connections | 2.4× |
+
+  The pull's client fetches eight files at once, as container engines and Go's `net/http` do:
+  one connection's streams under HTTP/2, a connection per request in flight under HTTP/1.1, so
+  eight times the connections and the handshakes. (Its HTTP/1.1 client offered `http/1.1`
+  alone, as Go's client does once ALPN has said HTTP/1.1: curl offering `h2` waits for its first
+  connection's answer before it opens more.) Small requests' p99 (files under 1 MiB) went
+  from 114 to 56 ms in the pull with 32 clients and from 1.37 to 1.14 ms for 10 KiB files with
+  32 clients; it rose from 8.3 to 10.7 ms in the pull with one client and from 26.6 to 36.9 ms
+  in the mix, which served twice the bytes per second. With large downloads running beside
+  them (four clients, offering `h2`), 10 KiB requests' p99 fell from 3.54 to 1.66 ms with one
+  client and from 9.44 to 3.45 ms with 32.
+
+  So `http1` is the default: on large files a server does more than twice the work per
+  CPU-second, and close to twice on small ones. What HTTP/2 keeps is one connection and one
+  handshake per client: under HTTP/1.1 a client fetching many files at once opens a connection
+  for each request in flight (each a TCP and TLS handshake, each counted against
+  `max_connections`), and a client that caps its connections per host queues the rest.
+  Choose `http2`, on a listener or for one cache's hosts, for clients that offer `h2` alone;
+  for clients that cap their connections per host and fetch much at once (cargo allows two, so
+  a cold resolution's requests queue behind them: [*crates*](/ecosystems/crates));
+  for clients far away, where each new connection's handshakes cost round trips that one
+  multiplexed connection pays once; and where many clients each fetching many files at once
+  would take more connections than `max_connections` or the network allows. Without kernel TLS
+  (no `tls` module, `tls.kernel = false`, or not Linux) HTTP/1.1 has no `sendfile` to gain, and
+  the numbers above do not apply.
 - **Listeners** serve HTTP/1.1 and HTTP/2 on every listener: by ALPN over TLS, by HTTP/2's
   connection preface on plain TCP (prior knowledge). A plain HTTP/1 connection is served by the
   core's own HTTP/1 path (`listener/h1.rs`) for as long as its requests are `GET` or `HEAD`

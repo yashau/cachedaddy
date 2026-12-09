@@ -127,7 +127,9 @@ as a sparse registry. Plain `http` works too: cargo 1.100.0 took `sparse+http://
 on the test VMs. Over plain HTTP, though, cargo asks to upgrade to HTTP/2 (`Upgrade: h2c`),
 which the core's listeners do not do (they speak HTTP/2 on plain TCP only from its connection
 preface; see [*TLS and access*](/network/tls) for why there is no upgrade), so it stays on HTTP/1.1, without
-multiplexing. Serve cargo over HTTPS where cold resolutions matter. On the test VMs, a direct
+multiplexing. Where cold resolutions matter, serve cargo over HTTPS and give the crates cache
+`http_version = "http2"`: TLS listeners offer HTTP/1.1 alone by default (*Choosing the HTTP
+version* on [*TLS and listeners*](/network/tls)), which would keep cargo on HTTP/1.1 there too. On the test VMs, a direct
 cold fetch of a 132-crate tree took 2.4 s with HTTP/2 and 7.7 s with
 `CARGO_HTTP_MULTIPLEXING=false`; through the plain-HTTP cache it took 9.2 s cold and 0.9 s warm
 (`tests/e2e/crates.sh`). The protocol is the difference, not the cache: cargo's HTTP client

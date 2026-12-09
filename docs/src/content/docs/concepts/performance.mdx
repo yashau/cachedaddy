@@ -178,6 +178,13 @@ the CPUs' transmit queues by the connection workers. Against the nginx cache enc
 space, cachedaddy does 2.4 to 2.8 times the work per CPU-second on large files and the mix, and
 is on par on 10 KiB files.
 
+These clients offered HTTP/1.1 alone. A client that offers `h2` as well gets HTTP/1.1 too,
+since a listener offers `http/1.1` alone by default (`tls.http_version = "http1"`); offered
+HTTP/2 (`"http2"`), the same client is served in user space, at less than half the work per
+CPU-second on large files and image pulls (2.2 to 2.6 times as much under HTTP/1.1 with kernel
+TLS) and about 55 to 60% on 10 KiB files (1.7 to 1.9 times): the numbers, and what HTTP/2
+keeps in exchange, are on [*TLS and listeners*](/network/tls), *Choosing the HTTP version*.
+
 Against the build before kernel TLS (the same runs, same machines), cachedaddy's own gain per
 CPU-second: 137% on the large file with one stream, 133% with 32 streams (and 127% in wall time,
 7,692 MB/s against 6,049), 133% on the mix, 105% and 107% on 10 KiB files with one client and 32.
