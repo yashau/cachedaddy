@@ -152,47 +152,14 @@ pub struct Tls {
     #[serde(default = "yes")]
     pub kernel: bool,
     /// The HTTP versions offered by ALPN to clients whose SNI names no cache with an
-    /// `http_version` of its own: `http1` (the default: `http/1.1` alone, so a client that
-    /// offers `h2` gets HTTP/1.1, which kernel TLS can carry) or `http2` (`h2`, then
-    /// `http/1.1`). The docs, *TLS and listeners*.
+    /// `http_version` of its own: `http1` (the default: `http/1.1`, then `h2`, so a client that
+    /// offers both gets HTTP/1.1, which kernel TLS can carry, and one that offers `h2` alone
+    /// still gets HTTP/2) or `http2` (`h2`, then `http/1.1`). The docs, *TLS and listeners*.
     #[serde(default)]
     pub http_version: HttpVersion,
 }
 
-/// The HTTP versions a TLS connection is offered by ALPN, chosen in its handshake, before any
-/// request (the docs, *TLS and listeners*). A client that offers no ALPN, or only `http/1.1`,
-/// gets HTTP/1.1 under either.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum HttpVersion {
-    /// `h2` first, then `http/1.1`: HTTP/2 for every client that offers it.
-    Http2,
-    /// `http/1.1` alone: HTTP/1.1 for every client, so a hit can go out with `sendfile` under
-    /// kernel TLS (the docs, *Kernel TLS*), at the cost of HTTP/2's multiplexing. The default:
-    /// clients that offer `h2` cost about half the CPU per byte or request this way.
-    #[default]
-    Http1,
-}
-
-impl HttpVersion {
-    /// The ALPN protocols offered, in the server's order of preference.
-    #[must_use]
-    pub fn alpn(self) -> Vec<Vec<u8>> {
-        match self {
-            Self::Http2 => vec![b"h2".to_vec(), b"http/1.1".to_vec()],
-            Self::Http1 => vec![b"http/1.1".to_vec()],
-        }
-    }
-}
-
-impl std::fmt::Display for HttpVersion {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Http2 => "http2",
-            Self::Http1 => "http1",
-        })
-    }
-}
+pub use cachedaddy_api::HttpVersion;
 
 pub(crate) const fn yes() -> bool {
     true

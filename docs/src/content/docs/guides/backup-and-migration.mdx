@@ -342,6 +342,10 @@ from upstream as clients ask. Starting fresh is simpler when:
 
 The old filesystem blobs are then simply deleted with the old data directory.
 
+To spare clients the first day's misses, warm the new server before they move to it: replay the
+downloads the old server's access log records, as [Warm a new cache by replaying
+traffic](/guides/warm-by-replay) shows.
+
 ## Upgrade across a store version change
 
 A redb store records its schema version (what cachedaddy keeps in it) and its format version (the
@@ -467,3 +471,5 @@ local is kept but the spool.
 - [CLI reference](/reference/cli): `meta export` and `meta import`.
 - [Run several replicas](/guides/replicas): after moving to PostgreSQL and S3.
 - [Purge, reconciliation and a full disk](/concepts/eviction/purge): the reconciliation in detail.
+- [Warm a new cache by replaying traffic](/guides/warm-by-replay): fill a new or fresh server from
+  an existing cache's access log, and compare the two, before clients move.

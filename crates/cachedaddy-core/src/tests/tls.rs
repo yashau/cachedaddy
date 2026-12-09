@@ -53,7 +53,7 @@ async fn tls_serves_both_protocols_by_alpn() {
         scratch.write("cert.pem", &certified.cert.pem()),
         scratch.write("key.pem", &certified.signing_key.serialize_pem()),
     );
-    // Offering h2 as well (the default offers http/1.1 alone).
+    // h2 first (the default prefers http/1.1, which a client offering both would get).
     tls.http_version = HttpVersion::Http2;
     listener.tls = Some(tls);
     let server = start_with(

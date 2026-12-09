@@ -10,7 +10,9 @@ on those traits.
 
 **Registry.** Each plugin crate exports a factory (`cachedaddy_api::Factory`): a type name
 (`TYPE`, the `type` in configuration), a configuration struct (`Config`) it deserialises from its
-section's own keys, and an async constructor (`build`) returning the trait object. The binary's
+section's own keys, and an async constructor (`build`) returning the trait object. A protocol's factory may also
+name the HTTP version its clients do best with (`HTTP_VERSION`, none by default), which its
+caches take when they set no `http_version` of their own ([*TLS and listeners*](/network/tls)). The binary's
 registry has a slot per plugin kind and lists every compiled-in factory, one line each. Loading
 the configuration looks up each section's `type` and deserialises its settings, so validation
 covers every plugin without starting one; `serve` then builds as many instances as are

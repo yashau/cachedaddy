@@ -5,7 +5,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use cachedaddy_api::{
-    AuthScheme, BlobStore, BoxFuture, Coordinator, Dns01Provider, Exporter, Factory,
+    AuthScheme, BlobStore, BoxFuture, Coordinator, Dns01Provider, Exporter, Factory, HttpVersion,
     JobTokenValidator, MetadataStore, Protocol, Result, Secret,
 };
 use toml::{Table, Value};
@@ -251,6 +251,7 @@ pub(crate) enum PrepareError {
 /// Starts one configured plugin instance: what [`Factory::build`] returns, for its configuration.
 pub struct Builder<P: ?Sized> {
     type_name: &'static str,
+    http_version: Option<HttpVersion>,
     build: Box<dyn FnOnce() -> BoxFuture<'static, Result<Arc<P>>> + Send>,
 }
 
@@ -259,6 +260,12 @@ impl<P: ?Sized> Builder<P> {
     #[must_use]
     pub fn type_name(&self) -> &'static str {
         self.type_name
+    }
+
+    /// The HTTP versions the plugin's caches offer by default ([`Factory::HTTP_VERSION`]).
+    #[must_use]
+    pub fn http_version(&self) -> Option<HttpVersion> {
+        self.http_version
     }
 
     /// Builds the instance.
@@ -316,6 +323,7 @@ impl<F: Factory> Prepare<F::Plugin> for Erased<F> {
         let factory = Arc::clone(&self.0);
         let builder = Builder {
             type_name: F::TYPE,
+            http_version: F::HTTP_VERSION,
             build: Box::new(move || factory.build(config)),
         };
         Ok((resolved, builder))
@@ -361,7 +369,7 @@ mod tests {
         assert_eq!(
             error,
             PrepareError::UnknownType(
-                "unknown cache type \"npm\"; this build has: dummy, other".to_owned()
+                "unknown cache type \"npm\"; this build has: dummy, dummy-h2, other".to_owned()
             )
         );
     }
@@ -496,6 +504,28 @@ mod tests {
             .err()
             .unwrap();
         assert!(matches!(error, PrepareError::Settings { .. }), "{error:?}");
+    }
+
+    #[test]
+    #[cfg(feature = "proto-crates")]
+    fn the_crates_protocol_prefers_http2() {
+        let (_, builder) = Registry::compiled_in()
+            .protocol
+            .prepare("crates", Table::new())
+            .unwrap();
+        assert_eq!(
+            builder.http_version(),
+            Some(cachedaddy_api::HttpVersion::Http2)
+        );
+        let (_, builder) = dummy::registry()
+            .protocol
+            .prepare("dummy", Table::new())
+            .unwrap();
+        assert_eq!(
+            builder.http_version(),
+            None,
+            "a protocol that declares none"
+        );
     }
 
     #[test]

@@ -19,6 +19,7 @@ use crate::registry::Registry;
 pub(crate) fn registry() -> Registry {
     let mut registry = Registry::empty();
     registry.protocol.add(Protocol);
+    registry.protocol.add(Http2);
     registry.blob.add(Blob);
     registry.metadata.add(Metadata);
     registry.coordinator.add(cachedaddy_core::InProcessFactory);
@@ -270,6 +271,21 @@ macro_rules! factory {
 
 factory!(Protocol, Protocol, "dummy");
 factory!(Other, Protocol, "other");
+
+/// A protocol that prefers HTTP/2 ([`Factory::HTTP_VERSION`]), as type `dummy-h2`.
+#[derive(Debug)]
+pub(crate) struct Http2;
+
+impl Factory for Http2 {
+    type Plugin = dyn api::Protocol;
+    type Config = Settings;
+    const TYPE: &'static str = "dummy-h2";
+    const HTTP_VERSION: Option<api::HttpVersion> = Some(api::HttpVersion::Http2);
+
+    fn build(&self, config: Settings) -> BoxFuture<'static, Result<Arc<Self::Plugin>>> {
+        Box::pin(async move { Ok(Arc::new(Dummy(config)) as Arc<Self::Plugin>) })
+    }
+}
 factory!(Blob, BlobStore, "dummy");
 factory!(Metadata, MetadataStore, "dummy");
 factory!(Exporter, Exporter, "dummy");
