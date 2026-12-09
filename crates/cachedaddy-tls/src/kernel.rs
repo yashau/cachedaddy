@@ -2,9 +2,10 @@
 //! connection hands its record encryption, both ways, to Linux's `tls` module, so the socket
 //! carries plaintext from then on and a hit's file goes out with `sendfile` as over plain HTTP.
 //!
-//! - [`support`] is what this kernel offers, probed once per process on a loopback connection:
-//!   the `tls` upper layer protocol (the module loaded, or built in), and which of TLS 1.3's
-//!   ciphers it takes both ways. [`summary`] says it in a line for the log.
+//! - [`support`] is what this kernel offers, probed at startup on a loopback connection: the
+//!   `tls` upper layer protocol (the module loaded, or built in), and which of TLS 1.3's
+//!   ciphers it takes both ways. [`summary`] says it in a line for the log. While it says
+//!   unavailable, a reload probes again ([`probe_again`]), so a module loaded since is used.
 //! - [`eligible`] tells, after a handshake, whether that connection can move, or why not
 //!   ([`Fallback`]): it stays in rustls then, as every connection did before.
 //! - [`install`] moves one: the secrets out of rustls, into the socket. If the kernel refuses
@@ -241,10 +242,58 @@ impl Support {
     }
 }
 
-/// What this kernel offers, probed the first time it is asked for.
+/// What the probes found: the first, and a later one that found kernel TLS where the first
+/// found none. Each is set once, so what a connection reads is a reference without a lock, and
+/// once kernel TLS is found nothing probes again.
+struct Probes {
+    first: OnceLock<Support>,
+    later: OnceLock<Support>,
+}
+
+impl Probes {
+    const fn new() -> Self {
+        Self {
+            first: OnceLock::new(),
+            later: OnceLock::new(),
+        }
+    }
+
+    /// What the last probe that counts found, `probe` run the first time it is asked for.
+    fn get(&self, probe: impl FnOnce() -> Support) -> &Support {
+        match self.later.get() {
+            Some(found) => found,
+            None => self.first.get_or_init(probe),
+        }
+    }
+
+    /// Runs `probe` again if what [`Self::get`] says has no kernel TLS; what it found if it
+    /// found kernel TLS, kept from then on.
+    fn again(&self, probe: impl Fn() -> Support) -> Option<&Support> {
+        self.get(&probe).unavailable.as_ref()?;
+        let found = probe();
+        if found.unavailable.is_some() {
+            return None;
+        }
+        // Two at once both found it; the first kept is as good as the other.
+        let _ = self.later.set(found);
+        self.later.get()
+    }
+}
+
+static PROBES: Probes = Probes::new();
+
+/// What this kernel offers, probed the first time it is asked for (or by [`probe_again`]).
 pub fn support() -> &'static Support {
-    static SUPPORT: OnceLock<Support> = OnceLock::new();
-    SUPPORT.get_or_init(probe)
+    PROBES.get(probe)
+}
+
+/// Probes again if the last probe found no kernel TLS, as a reload does: the `tls` module may
+/// have been loaded since. What it found if kernel TLS is there now, which [`support`] says from
+/// then on, so connections accepted after it can move; `None` if nothing changed (kernel TLS
+/// was there already, or still is not). Never on a connection's path, which only reads.
+#[must_use]
+pub fn probe_again() -> Option<&'static Support> {
+    PROBES.again(probe)
 }
 
 /// [`support`] in a line, for the log.

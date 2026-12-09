@@ -5,17 +5,17 @@ use cachedaddy_core::settings::HttpVersion;
 
 use super::{MINIMAL, loaded, problems};
 
-/// Two TLS listeners, one on HTTP/1.1, and a plain one.
+/// Two TLS listeners, one on HTTP/2 and one on the default, HTTP/1.1, and a plain one.
 const LISTENERS: &str = r#"
 [[listener]]
 name = "h2"
 address = "[::]:443"
-tls = { cert = "/etc/cert.pem", key = "/etc/key.pem" }
+tls = { cert = "/etc/cert.pem", key = "/etc/key.pem", http_version = "http2" }
 
 [[listener]]
 name = "h1"
 address = "[::]:8443"
-tls = { cert = "/etc/cert.pem", key = "/etc/key.pem", http_version = "http1" }
+tls = { cert = "/etc/cert.pem", key = "/etc/key.pem" }
 
 [[listener]]
 name = "plain"
@@ -47,12 +47,12 @@ fn http_versions_are_read_with_their_defaults() {
     )
     .config;
     let listener = |i: usize| config.listener[i].tls.as_ref().unwrap().http_version;
+    assert_eq!(listener(0), HttpVersion::Http2);
     assert_eq!(
-        listener(0),
-        HttpVersion::Http2,
-        "listeners default to http2"
+        listener(1),
+        HttpVersion::Http1,
+        "listeners default to http1"
     );
-    assert_eq!(listener(1), HttpVersion::Http1);
     assert_eq!(
         config.cache[0].common.http_version,
         Some(HttpVersion::Http1)
@@ -134,7 +134,7 @@ fn caches_on_one_host_may_differ_where_the_versions_come_out_the_same() {
     loaded(
         &with(
             r#"
-            # On h1 (http1), "one" asks for what the listener offers anyway.
+            # On h1 (http1, the default), "one" asks for what the listener offers anyway.
             [[cache]]
             name = "one"
             type = "dummy"

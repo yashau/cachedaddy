@@ -152,9 +152,9 @@ pub struct Tls {
     #[serde(default = "yes")]
     pub kernel: bool,
     /// The HTTP versions offered by ALPN to clients whose SNI names no cache with an
-    /// `http_version` of its own: `http2` (the default: `h2`, then `http/1.1`) or `http1`
-    /// (`http/1.1` alone, so a client that offers `h2` gets HTTP/1.1, which kernel TLS can
-    /// carry). The docs, *TLS and listeners*.
+    /// `http_version` of its own: `http1` (the default: `http/1.1` alone, so a client that
+    /// offers `h2` gets HTTP/1.1, which kernel TLS can carry) or `http2` (`h2`, then
+    /// `http/1.1`). The docs, *TLS and listeners*.
     #[serde(default)]
     pub http_version: HttpVersion,
 }
@@ -166,10 +166,11 @@ pub struct Tls {
 #[serde(rename_all = "lowercase")]
 pub enum HttpVersion {
     /// `h2` first, then `http/1.1`: HTTP/2 for every client that offers it.
-    #[default]
     Http2,
     /// `http/1.1` alone: HTTP/1.1 for every client, so a hit can go out with `sendfile` under
-    /// kernel TLS (the docs, *Kernel TLS*), at the cost of HTTP/2's multiplexing.
+    /// kernel TLS (the docs, *Kernel TLS*), at the cost of HTTP/2's multiplexing. The default:
+    /// clients that offer `h2` cost about half the CPU per byte or request this way.
+    #[default]
     Http1,
 }
 
@@ -246,7 +247,7 @@ impl Tls {
             certificate: None,
             key_exchange: KeyExchange::PqOnly,
             kernel: true,
-            http_version: HttpVersion::Http2,
+            http_version: HttpVersion::Http1,
         }
     }
 
@@ -259,7 +260,7 @@ impl Tls {
             certificate: Some(name.into()),
             key_exchange: KeyExchange::PqOnly,
             kernel: true,
-            http_version: HttpVersion::Http2,
+            http_version: HttpVersion::Http1,
         }
     }
 

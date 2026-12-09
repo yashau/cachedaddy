@@ -1,5 +1,6 @@
-//! The HTTP versions a TLS listener offers by ALPN: its `tls.http_version`, a cache's
-//! `http_version` for a client whose SNI names one of its hosts, and both after a reload.
+//! The HTTP versions a TLS listener offers by ALPN: its `tls.http_version` (`http1` by
+//! default), a cache's `http_version` for a client whose SNI names one of its hosts, and both
+//! after a reload.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -43,13 +44,19 @@ impl Certificate {
 
     /// A TLS listener on a free local port with this certificate, offering `http`.
     fn listener(&self, http: HttpVersion) -> Listener {
-        let mut tls = Tls::files(
+        let mut listener = self.default_listener();
+        listener.tls.as_mut().unwrap().http_version = http;
+        listener
+    }
+
+    /// A TLS listener on a free local port with this certificate, its `tls` otherwise as a
+    /// configuration that names only the files has it.
+    fn default_listener(&self) -> Listener {
+        let mut listener = Listener::new(local());
+        listener.tls = Some(Tls::files(
             self.dir.path().join("cert.pem"),
             self.dir.path().join("key.pem"),
-        );
-        tls.http_version = http;
-        let mut listener = Listener::new(local());
-        listener.tls = Some(tls);
+        ));
         listener
     }
 
@@ -65,6 +72,16 @@ impl Certificate {
         address: SocketAddr,
         sni: Option<&str>,
     ) -> tokio_rustls::client::TlsStream<TcpStream> {
+        self.try_connect(address, sni, &[H2, H1]).await.unwrap()
+    }
+
+    /// A handshake offering `alpn` by ALPN.
+    async fn try_connect(
+        &self,
+        address: SocketAddr,
+        sni: Option<&str>,
+        alpn: &[&[u8]],
+    ) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
         let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
         ))
@@ -72,7 +89,7 @@ impl Certificate {
         .unwrap()
         .with_root_certificates(self.roots.clone())
         .with_no_client_auth();
-        config.alpn_protocols = vec![H2.to_vec(), H1.to_vec()];
+        config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
         config.enable_sni = sni.is_some();
         let name =
             rustls::pki_types::ServerName::try_from(sni.unwrap_or("localhost").to_owned()).unwrap();
@@ -80,7 +97,6 @@ impl Certificate {
         tokio_rustls::TlsConnector::from(Arc::new(config))
             .connect(name, tcp)
             .await
-            .unwrap()
     }
 }
 
@@ -113,6 +129,47 @@ async fn a_listener_on_http1_answers_an_h2_client_over_http1() {
     assert_eq!(response.version(), http::Version::HTTP_11);
     let body = response.into_body().collect().await.unwrap().to_bytes();
     assert!(String::from_utf8_lossy(&body).contains("cache: local\n"));
+}
+
+#[tokio::test]
+async fn by_default_an_h2_client_gets_http1_unless_its_cache_asks_for_http2() {
+    let certificate = Certificate::new();
+    let server = start_with(
+        certificate.default_listener(),
+        vec![
+            route("one", &["one.localhost"], "/"),
+            with_version(route("two", &["two.localhost"], "/"), HttpVersion::Http2),
+        ],
+        Arc::new(PlanStub),
+    )
+    .await;
+    let address = server.addresses().await[0];
+    // Offering h2 and http/1.1: HTTP/1.1, by name, without one, and on another host.
+    for sni in [Some("one.localhost"), None, Some("localhost")] {
+        assert_eq!(
+            certificate.agreed(address, sni).await.as_deref(),
+            Some(H1),
+            "{sni:?}"
+        );
+    }
+    // A client offering h2 alone agrees nothing with http/1.1 alone, and is refused.
+    let refused = certificate
+        .try_connect(address, Some("one.localhost"), &[H2])
+        .await;
+    assert!(refused.is_err(), "an h2-only client was accepted");
+    // The cache that asks for HTTP/2 gets it on its host, for both clients.
+    assert_eq!(
+        certificate
+            .agreed(address, Some("two.localhost"))
+            .await
+            .as_deref(),
+        Some(H2)
+    );
+    let h2_only = certificate
+        .try_connect(address, Some("two.localhost"), &[H2])
+        .await
+        .unwrap();
+    assert_eq!(h2_only.get_ref().1.alpn_protocol(), Some(H2));
 }
 
 #[tokio::test]

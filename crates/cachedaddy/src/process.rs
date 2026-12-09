@@ -252,8 +252,8 @@ async fn run(
                 "X25519MLKEM768 first; a server without it gets a classical group, counted and warned of",
         }
     );
-    // Probed now, once, so the first TLS connection does not wait for it (the docs, *Kernel
-    // TLS*).
+    // Probed now, so the first TLS connection does not wait for it; while it is unavailable, a
+    // reload probes again (the docs, *Kernel TLS*).
     info!(
         "kernel TLS: {}",
         cachedaddy_tls::kernel::summary(cachedaddy_tls::kernel::support())
@@ -488,6 +488,14 @@ async fn wait(
         running
             .notifier
             .reloading("SIGHUP: reloading the configuration");
+        // A `tls` module loaded since startup is found, and used from the next connection on
+        // (the docs, *Kernel TLS*); with kernel TLS found already, nothing is probed.
+        if let Some(found) = cachedaddy_tls::kernel::probe_again() {
+            info!(
+                "kernel TLS, probed again on reload: {}",
+                cachedaddy_tls::kernel::summary(found)
+            );
+        }
         let applied = match load(path, registry) {
             Ok(loaded) => reload(running, loaded, grace).await,
             Err(error) => {

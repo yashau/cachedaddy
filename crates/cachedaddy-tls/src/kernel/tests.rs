@@ -95,3 +95,50 @@ fn counters_are_per_listener_and_by_reason() {
     );
     assert_eq!(Close::Limit.as_str(), "limit");
 }
+
+#[test]
+fn a_probe_again_finds_kernel_tls_loaded_since_and_keeps_it() {
+    let probes = Probes::new();
+    let runs = std::cell::Cell::new(0);
+    let missing = || {
+        runs.set(runs.get() + 1);
+        Support::unavailable("no module")
+    };
+    let loaded = || {
+        runs.set(runs.get() + 1);
+        Support {
+            unavailable: None,
+            ciphers: [true; 3],
+        }
+    };
+    assert!(probes.get(missing).why_unavailable().is_some());
+    assert_eq!(runs.get(), 1);
+    // Still missing: nothing changes.
+    assert_eq!(probes.again(missing), None);
+    assert!(probes.get(loaded).why_unavailable().is_some());
+    assert_eq!(runs.get(), 2, "probed again, and get kept what it had");
+    // Loaded since: found, and what get says from then on.
+    let found = probes.again(loaded).expect("found once loaded");
+    assert!(found.why_unavailable().is_none());
+    assert!(probes.get(missing).why_unavailable().is_none());
+    assert_eq!(runs.get(), 3);
+    // Found: never probed again.
+    assert_eq!(probes.again(missing), None);
+    assert!(probes.get(missing).why_unavailable().is_none());
+    assert_eq!(runs.get(), 3);
+}
+
+#[test]
+fn a_probe_again_after_kernel_tls_was_found_at_first_does_nothing() {
+    let probes = Probes::new();
+    let available = Support {
+        unavailable: None,
+        ciphers: [true, true, false],
+    };
+    assert_eq!(probes.get(|| available.clone()), &available);
+    assert_eq!(
+        probes.again(|| unreachable!("probed again with kernel TLS found")),
+        None
+    );
+    assert_eq!(probes.get(|| unreachable!("probed again")), &available);
+}
