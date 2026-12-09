@@ -7,7 +7,7 @@
 //! that fails verification reaches every client as an aborted stream, never as a complete one.
 
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
@@ -106,6 +106,8 @@ pub(crate) struct Flight {
     pub(crate) relayed: AtomicBool,
     /// The fetch's task, so a shutdown past its grace period can stop it.
     pub(crate) task: OnceLock<tokio::task::AbortHandle>,
+    /// Its number among the fetches started (`fetch/flying.rs`), set as it joins the map.
+    pub(crate) number: AtomicU64,
 }
 
 impl Flight {
@@ -117,6 +119,7 @@ impl Flight {
             answered: AtomicU16::new(0),
             relayed: AtomicBool::new(false),
             task: OnceLock::new(),
+            number: AtomicU64::new(0),
         })
     }
 

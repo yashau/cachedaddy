@@ -37,6 +37,12 @@ use upstream::upstream_answer;
 /// The requests the server has recorded, each once its response has gone out.
 const REQUESTS: &str = "http_server_request_duration_seconds_count";
 
+/// A request held after its lookup ([`Fetcher::hold_after_lookup`]).
+pub(crate) struct Hold {
+    pub(crate) reached: tokio::sync::oneshot::Sender<()>,
+    pub(crate) resume: tokio::sync::oneshot::Receiver<()>,
+}
+
 mod answers;
 mod classes;
 mod credentials;
