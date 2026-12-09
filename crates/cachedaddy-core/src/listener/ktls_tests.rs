@@ -621,16 +621,23 @@ async fn under_http1_a_client_offering_h2_gets_kernel_tls() {
     });
     let counts = Counts::for_listener(name);
     let mut stream = connect(&server, client(roots, &[], &[b"h2", b"http/1.1"])).await;
-    assert_eq!(stream.get_ref().1.alpn_protocol(), Some(&b"http/1.1"[..]));
-    let (_, body) = get(&mut stream, "/file/2").await.unwrap();
-    assert!(body == content(100 << 10));
+    let got = get(&mut stream, "/file/2").await;
+    // Counted once: moved into the kernel, or kept in user space, by why.
+    let counted = || {
+        counts.connections()
+            + counts.fallbacks(Fallback::Unavailable)
+            + counts.fallbacks(Fallback::Http2)
+    };
+    eventually(|| counted() == 1).await;
+    assert_eq!(counts.fallbacks(Fallback::Http2), 0, "kept out as HTTP/2");
     if kernel_here("http1") {
-        eventually(|| counts.connections() == 1).await;
+        assert_eq!(counts.connections(), 1);
     } else {
         // Where the kernel cannot take it, it stays in user space for that reason alone.
-        eventually(|| counts.fallbacks(Fallback::Unavailable) == 1).await;
+        assert_eq!(counts.fallbacks(Fallback::Unavailable), 1);
     }
-    assert_eq!(counts.fallbacks(Fallback::Http2), 0);
+    assert_eq!(stream.get_ref().1.alpn_protocol(), Some(&b"http/1.1"[..]));
+    assert!(got.unwrap().1 == content(100 << 10));
 }
 
 #[tokio::test]
