@@ -14,7 +14,7 @@ hosts up with [tests/lab](../lab/README.md) first.
 | [s3-fill.sh](s3-fill.sh) (one host, all local: run it on a disposable test or build machine) | cold fills on the S3 store against a local RustFS, plain HTTP or TLS (`S3FILL_TLS=1`): cachedaddy's CPU seconds per GB from the request until the object is in the bucket, and with `S3FILL_PROFILE=1` the hottest functions | 3 | about a minute for 4 x 1 GiB |
 | [profile.sh](profile.sh) | a CPU profile of any running unit under its load: the hottest functions and a flame graph; with `LOAD_PROFILE_EXPECT="h1::serve sendfile"` (a plain-HTTP warm hit) it fails when those frames are missing, so a profile of an older binary or another path is not taken for the hit path; with `LOAD_PROFILE_CPUS` it records every process on the CPUs a server is pinned to, kernel included, and counts cycles, instructions, system calls and context switches over a second load (`.stat`), so cachedaddy and nginx pinned alike compare whole | 5 | the profile's length (15 s) plus a minute |
 | [pinned.sh](pinned.sh) | warm 10 KiB hits against nginx on one host, both pinned to the same CPUs and the clients on others, rounds alternating: requests per CPU-second, and per request the user and kernel instructions and cycles (`perf stat`); the medians and cachedaddy's share of nginx | 1 | about 2 min for three rounds |
-| [ab.sh](ab.sh) | several cachedaddy builds and nginx as a caching proxy (with its access log by default, and optionally without it, or nginx serving the files itself as a ceiling) side by side on one host, each pinned to the same CPUs, rounds alternating with the order rotated, nginx's TLS set to cachedaddy's (protocol, key exchange group, suites; the TLS each agrees recorded from the client's side), with and without nginx's kernel TLS: per case (a large file, 10 KiB files or the mix over plain HTTP or TLS with a chosen cipher suite, one stream or 32; 10 KiB files kept alive; a new TLS connection per request with X25519MLKEM768 or X25519; a mix of sizes shaped like CI traffic) MB and requests per CPU-second, requests/s, the p50 and p99 of responses under 1 MiB, the host's steal, the server's context switches per request, the JSON log lines a build dropped because stdout's reader fell behind; the medians per build. From one client host or several at once, optionally beside a background of large TLS downloads (warm, or cold fills with `LOAD_AB_BG_COLD`), each result recording how many the background finished; HTTP/2 cases, one connection with many streams (`<files>-<transport>-h2-<n>`); a build's own environment (one binary with a setting and without); the units' standard output sent elsewhere than the journal, so the journal's work per access line does not cap a fast host. For an A/B of builds (a regression, a fix) and the comparison with nginx as a caching proxy (the README's chart) | 1, 4 | about 25 min per round with three builds and nginx |
+| [ab.sh](ab.sh) | several cachedaddy builds and nginx as a caching proxy (with its access log by default, and optionally without it, or nginx serving the files itself as a ceiling) side by side on one host, each pinned to the same CPUs, rounds alternating with the order rotated, nginx's TLS set to cachedaddy's (protocol, key exchange group, suites; the TLS each agrees recorded from the client's side), with and without nginx's kernel TLS: per case (a large file, 10 KiB files or the mix over plain HTTP or TLS with a chosen cipher suite, one stream or 32; 10 KiB files kept alive; a new TLS connection per request with X25519MLKEM768 or X25519; a mix of sizes shaped like CI traffic) MB and requests per CPU-second, requests/s, the p50 and p99 of responses under 1 MiB, the host's steal, the server's context switches per request, the JSON log lines a build dropped because stdout's reader fell behind; the medians per build. From one client host or several at once, optionally beside a background of large TLS downloads (warm, or cold fills with `LOAD_AB_BG_COLD`), each result recording how many the background finished; HTTP/2 cases, one connection with many streams (`<files>-<transport>-h2-<n>`); clients that offer `h2` and `http/1.1` and let the server choose (`alpn`), fetching several files at once (`mux`, or `muxh1` offering `http/1.1` alone), and an image pull's files (`pull`), each run recording the connections opened and the answers over HTTP/2; nginx with HTTP/2 on, with and without kernel TLS (`nginx-cache-h2`, `nginx-cache-h2ktls`); a build's own environment (one binary with a setting and without); the units' standard output sent elsewhere than the journal, so the journal's work per access line does not cap a fast host. For an A/B of builds (a regression, a fix) and the comparison with nginx as a caching proxy (the README's chart) | 1, 4 | about 25 min per round with three builds and nginx |
 | [cargo.sh](cargo.sh) | real cargo against a crates cache over TLS offering HTTP/1.1 first (`http1`, kernel TLS) and HTTP/2 first (`http2`), runs alternating: a cold `cargo fetch` of a few hundred crates' lockfile with the cache empty, a warm one into an empty `CARGO_HOME`, and a `cargo update` through the warm index; wall seconds, the server's CPU seconds, its requests and the connections kernel TLS took or HTTP/2 kept, and the medians per version and phase. For the crates protocol's choice of HTTP version | 1, 3 | about 10 min for three runs |
 | [serve.sh](serve.sh) | warm hits against nginx on the same host, file and certificate: plain HTTP, TLS with AES-256-GCM and with ChaCha20-Poly1305, HTTP/2; one stream and 32; a 10 KiB file's requests/s; MB and requests per CPU-second; the suite each negotiates; small requests' latency beside big downloads; profiles | 1 | about 15 min |
 | [npm-bigdocs.sh](npm-bigdocs.sh) | 20 to 40 MB npm documents (a made-up registry on the client, [npm-bigdocs/](npm-bigdocs)) fetched, rewritten and served beside 300 small requests a second: the small ones' p99 against their baseline, cold, warm and with the big documents changing upstream | 1, 2 | about 10 min |
@@ -287,6 +287,45 @@ for run in 1 2 3; do
     ./ab.sh setup tls compare stop
 done
 ```
+
+### HTTP/2 or HTTP/1.1 for clients that offer both
+
+Most clients offer `h2` and `http/1.1`, and the server's ALPN decides (the docs, *TLS and
+listeners*, *Choosing the HTTP version*). The `alpn` cases have the client offer both and fetch
+one file at a time; `mux` fetches `LOAD_AB_MUX` (8) at once, as container engines do, and `pull`
+is an image pull's files (four blobs, then small requests). To compare the two choices, run one
+binary as two builds, one offering `h2` (`http_version = "http2"`) and one at the default
+(`http/1.1` first, so these clients get HTTP/1.1, carried by kernel TLS), beside nginx with HTTP/2 on, with and without kernel
+TLS:
+
+```sh
+for run in 1 2 3; do
+  LOAD_AB_BUILDS="h2=bin/main h1=bin/main" LOAD_AB_TLS_h2='http_version = "http2"' \
+    LOAD_AB_KTLS="h2 h1 nginx-cache-ktls nginx-cache-h2ktls" LOAD_AB_ROUNDS=5 \
+    LOAD_AB_NGINX_CACHE="nginx-cache-h2 nginx-cache-h2ktls nginx-cache-ktls" \
+    LOAD_AB_CASES="big-aes256-alpn-1 big-aes256-alpn-N mix-aes256-alpn-N small-aes256-alpn-1 small-aes256-alpn-N pull-aes256-mux-1 pull-aes256-muxh1-1 pull-aes256-mux-N pull-aes256-muxh1-N" \
+    ./ab.sh setup tls compare stop
+done
+# Small requests beside large downloads that offer h2 too.
+for run in 1 2 3; do
+  LOAD_AB_BUILDS="h2=bin/main h1=bin/main" LOAD_AB_TLS_h2='http_version = "http2"' \
+    LOAD_AB_KTLS="h2 h1 nginx-cache-ktls nginx-cache-h2ktls" LOAD_AB_ROUNDS=5 \
+    LOAD_AB_NGINX_CACHE="nginx-cache-h2 nginx-cache-h2ktls nginx-cache-ktls" \
+    LOAD_AB_BG_CLIENT="$E2E_CLIENT" LOAD_AB_BG_HTTP=http2 \
+    LOAD_AB_CASES="small-aes256-alpn-1 small-aes256-alpn-N" ./ab.sh setup tls compare stop
+done
+```
+
+Compare the HTTP/2 build under `mux` with the HTTP/1.1 build under `muxh1`: curl offering `h2`
+to a server that answers HTTP/1.1 waits for its first connection's answer before it opens more,
+a stall of hundreds of milliseconds in the `mux` p99 that Go's client (one connection per
+request in flight once ALPN has said HTTP/1.1) does not have; `muxh1` is that client. A build
+in `LOAD_AB_KTLS` is expected to use kernel TLS only where its answers were HTTP/1.1 (the HTTP/2
+build does under `muxh1`, whose client offers `http/1.1` alone), so both builds are listed; the
+background counts for a build unless it prefers `h2` and `LOAD_AB_BG_HTTP=http2`. Each result's
+`conns` and `h2_responses` say which protocol was served and over how many connections. The
+`tls` module is loaded in `setup`, before the servers start: a build probes for it at startup
+(and again on a reload), so one loaded after it would leave kernel TLS unused.
 
 ## CPU features
 

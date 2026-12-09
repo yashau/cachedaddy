@@ -7,7 +7,7 @@
 # README.md, *Reference setup for the nginx comparison*), on the same files, certificate and CPUs.
 #   setup    nginx unpacked from the distribution's packages into the host's run directory
 #            (`apt-get download`, `dpkg -x`; nothing installed), a test CA and certificate, the
-#            files (LOAD_AB_BIG_MB of one large file and the mix's sizes), nginx (the origin on
+#            files (LOAD_AB_BIG_MB of one large file, the mix's sizes, the pull's), nginx (the origin on
 #            loopback, and plain and TLS listeners serving the files itself), the nginx caching
 #            proxies (LOAD_AB_NGINX_CACHE) and one transient unit per build, each pinned
 #            to LOAD_AB_SERVER_CPUS with plain and TLS listeners of its own, its own data; every
@@ -40,7 +40,22 @@
 #   <files>-<transport>-h2-<n>     ... over HTTP/2 (TLS's ALPN, or prior knowledge in plain HTTP):
 #                                  n clients (1 or N), each one connection carrying
 #                                  LOAD_AB_H2_STREAMS (32) streams at once (big: as many copies
-#                                  of the large file), e.g. small-aes256-h2-1, big-aes256-h2-1
+#                                  of the large file), e.g. small-aes256-h2-1, big-aes256-h2-1.
+#                                  Over TLS every answer must be HTTP/2: a build picks h2 for a
+#                                  client offering both only with
+#                                  LOAD_AB_TLS_<label>='http_version = "http2"'
+#   <files>-<transport>-alpn-<n>   ... the client offering h2 and http/1.1 by ALPN, as most do:
+#                                  the server's offer decides (a build's http_version)
+#   <files>-<transport>-mux-<n>    ... the same offer, each client's transfers LOAD_AB_MUX (8) at
+#                                  once: one connection's streams under HTTP/2, a connection each
+#                                  under HTTP/1.1 (curl waits for its first connection's answer
+#                                  before opening more there, which shows in its p99)
+#   <files>-<transport>-muxh1-<n>  ... as mux, the client offering http/1.1 alone: a connection
+#                                  per transfer in flight from the start, as Go's net/http does
+#                                  once ALPN has said HTTP/1.1
+#   pull-<transport>-<option>-<n>  an image pull: blobs of 500, 200, 50 and 10 MB, then
+#                                  LOAD_AB_PULL_SMALL (100) small requests (2 and 14 KiB), each
+#                                  client walking them in order; with mux or muxh1, LOAD_AB_MUX at once
 #   mix-tls-N, mix-plain-N         N clients each walking a list of the mix's files in a shuffled
 #                                  order over one kept-alive connection: by count 26 % 2 KiB, 52 %
 #                                  14 KiB, 15 % 300 KiB, 5.5 % 5 MiB, 1.2 % 100 MiB and a rare
@@ -66,7 +81,9 @@
 # CPUs: `nginx-cache` (LOAD_AB_NGINX_PORT + 2 and + 3) logs a JSON line per request to the
 # journal through syslog, as cachedaddy's units log theirs to the journal through stdout;
 # `nginx-cache-nolog` (+ 4 and + 5) is the same with the access log off; `nginx-cache-ktls`
-# (+ 6 and + 7) is nginx-cache with kernel TLS (below). Their cache (proxy_cache_path, sendfile, the lock and revalidation on, 200s fresh
+# (+ 6 and + 7) is nginx-cache with kernel TLS (below); `nginx-cache-h2` (+ 8 and + 9) is
+# nginx-cache with `http2 on` (ALPN offers h2 first) and `nginx-cache-h2ktls` (+ 10 and + 11) the
+# same with kernel TLS, which OpenSSL applies to HTTP/2's connections too. Their cache (proxy_cache_path, sendfile, the lock and revalidation on, 200s fresh
 # for a week, so every warm request is a hit) is on the same disk as the builds' stores, warmed by
 # setup's fetch like theirs, and every measured response must say HIT (X-Cache-Status, counted by
 # the clients; the journal's own rate limit may drop log lines, so the log cannot be counted).
@@ -107,7 +124,8 @@
 # is an SSH target that during every measured run downloads the large file over TLS from the
 # server measured in LOAD_AB_BG_STREAMS (4) streams again and again: long, CPU-heavy responses
 # beside the case's own, to see how small requests fare next to them (its p99 and requests/s; the
-# server's CPU then counts the background's work too). LOAD_AB_BG_COLD, when
+# server's CPU then counts the background's work too), over LOAD_AB_BG_HTTP: `http1.1` (the
+# default) or `http2` (curl offering h2 and http/1.1, the server's offer deciding). LOAD_AB_BG_COLD, when
 # set, is a file those streams fetch instead, each time with a query no request asked before:
 # cold fills, hashed while streamed and written (LOAD_AB_CACHE_EXTRA keeps the store's size in
 # bounds). Each run's result counts the background's downloads finished while it ran
@@ -122,7 +140,8 @@
 # unit's threads), log_dropped (the JSON lines a build's stdout writer dropped during the run,
 # `[log] overflow = "drop"`, the default; 0 for nginx), ktls_conns (connections the host handed to
 # kernel TLS during the run), cache_hits (responses whose X-Cache-Status was HIT: every one of
-# nginx-cache's), bg_done and bg_per_s (the background's downloads finished, and per second).
+# nginx-cache's), bg_done and bg_per_s (the background's downloads finished, and per second),
+# conns (the connections the clients opened) and h2_responses (the answers over HTTP/2).
 # Remote snippets are single-quoted on purpose: they expand on the hosts.
 # shellcheck disable=SC2016
 
@@ -142,7 +161,7 @@ NGINX_PORT=${LOAD_AB_NGINX_PORT:-18290}
 ORIGIN_PORT=${LOAD_AB_ORIGIN_PORT:-18299}
 NGINX_CACHE=${LOAD_AB_NGINX_CACHE-nginx-cache}
 for v in $NGINX_CACHE; do
-  case $v in nginx-cache | nginx-cache-nolog | nginx-cache-ktls) ;; *) echo "LOAD_AB_NGINX_CACHE: unknown $v (nginx-cache, nginx-cache-nolog, nginx-cache-ktls)" >&2; exit 1 ;; esac
+  case $v in nginx-cache | nginx-cache-nolog | nginx-cache-ktls | nginx-cache-h2 | nginx-cache-h2ktls) ;; *) echo "LOAD_AB_NGINX_CACHE: unknown $v (nginx-cache, nginx-cache-nolog, nginx-cache-ktls, nginx-cache-h2, nginx-cache-h2ktls)" >&2; exit 1 ;; esac
 done
 SERVER_CPUS=${LOAD_AB_SERVER_CPUS:-0-3}
 STREAMS=${LOAD_AB_STREAMS:-32}
@@ -161,6 +180,10 @@ BG_CLIENT=${LOAD_AB_BG_CLIENT:-}
 BG_STREAMS=${LOAD_AB_BG_STREAMS:-4}
 BG_COLD=${LOAD_AB_BG_COLD:-}
 H2_STREAMS=${LOAD_AB_H2_STREAMS:-32}
+MUX=${LOAD_AB_MUX:-8}
+PULL_SMALL=${LOAD_AB_PULL_SMALL:-100}
+BG_HTTP=${LOAD_AB_BG_HTTP:-http1.1}
+case $BG_HTTP in http1.1 | http2) ;; *) echo "LOAD_AB_BG_HTTP: http1.1 or http2, not $BG_HTTP" >&2; exit 1 ;; esac
 CLIENT_DIR=${LOAD_AB_CLIENT_DIR:-load-ab}
 
 # The servers measured, as `label plain-port tls-port unit`.
@@ -172,6 +195,8 @@ servers() {
       nginx-cache) echo "nginx-cache $((NGINX_PORT + 2)) $((NGINX_PORT + 3)) $UNIT-nginx-cache" ;;
       nginx-cache-nolog) echo "nginx-cache-nolog $((NGINX_PORT + 4)) $((NGINX_PORT + 5)) $UNIT-nginx-cache-nolog" ;;
       nginx-cache-ktls) echo "nginx-cache-ktls $((NGINX_PORT + 6)) $((NGINX_PORT + 7)) $UNIT-nginx-cache-ktls" ;;
+      nginx-cache-h2) echo "nginx-cache-h2 $((NGINX_PORT + 8)) $((NGINX_PORT + 9)) $UNIT-nginx-cache-h2" ;;
+      nginx-cache-h2ktls) echo "nginx-cache-h2ktls $((NGINX_PORT + 10)) $((NGINX_PORT + 11)) $UNIT-nginx-cache-h2ktls" ;;
     esac
   done
   for entry in $BUILDS; do
@@ -200,6 +225,9 @@ nginx=$dir/nginx/root/usr/sbin/nginx
 echo "nginx: $("$nginx" -v 2>&1)"
 echo "cpu: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ //'), $(nproc) CPUs, servers on $cpus"
 echo "kernel: $(uname -r)"
+# Kernel TLS needs the tls module, which the servers (without CAP_NET_ADMIN) cannot load: load it
+# before they start, since a build probes for it at startup.
+sudo modprobe tls 2>/dev/null || echo "the tls module cannot be loaded: no kernel TLS for anyone"
 cd tls
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 7 -subj /CN=ab-ca \
   -keyout ca.key -out ca.pem 2>/dev/null
@@ -212,6 +240,7 @@ cd ../files
 head -c "${big}000000" /dev/urandom > big.bin
 head -c 10240 /dev/urandom > small.bin
 for size in 2048 14336 307200 5242880 104857600; do head -c "$size" /dev/urandom > "mix-$size.bin"; done
+for mb in 10 50 200 500; do head -c "${mb}000000" /dev/urandom > "pull-$mb.bin"; done
 cd ..
 workers=$(taskset -c "$cpus" nproc)
 cat > nginx/nginx.conf <<NGINX
@@ -254,7 +283,9 @@ set -eu
 unit=$1 dir=$HOME/$2 variant=$3 plain=$4 tls=$5 origin=$6 cpus=$7 kx=$8
 # A server's ssl_conf_command lines replace the http block's (an http-level `Options KTLS` is
 # ignored there), so kernel TLS goes beside the suites.
-ktls=''; if [ "$variant" = nginx-cache-ktls ]; then ktls='ssl_conf_command Options KTLS;'; fi
+ktls=''; case $variant in nginx-cache-ktls | nginx-cache-h2ktls) ktls='ssl_conf_command Options KTLS;' ;; esac
+# nginx-cache-h2*: HTTP/2 on (ALPN h2 first), as many deployments have it.
+h2=''; case $variant in nginx-cache-h2*) h2='http2 on;' ;; esac
 case $kx in
   "" | pq-only) tls_policy='ssl_protocols TLSv1.3;
         ssl_ecdh_curve X25519MLKEM768;' ;;
@@ -303,6 +334,7 @@ http {
         $tls_policy
         ssl_conf_command Ciphersuites TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256;
         $ktls
+        $h2
         ssl_buffer_size 64k;
         ssl_certificate $dir/tls/cert.pem;
         ssl_certificate_key $dir/tls/key.pem;
@@ -397,7 +429,7 @@ EOF
   while read -r label plain tls unit; do
     got=$(on_client "$CLIENT_DIR" "$NAME" "$E2E_SERVER_ADDR" "$plain" <<'EOF'
 cd "$HOME/$1"
-for f in big.bin small.bin mix-2048.bin mix-14336.bin mix-307200.bin mix-5242880.bin mix-104857600.bin; do
+for f in big.bin small.bin mix-2048.bin mix-14336.bin mix-307200.bin mix-5242880.bin mix-104857600.bin pull-10.bin pull-50.bin pull-200.bin pull-500.bin; do
   printf '%s  %s\n' "$(curl -fsS --resolve "$2:$4:$3" "http://$2:$4/files/$f" | sha256sum | cut -d' ' -f1)" "$f"
 done | sort -k2
 EOF
@@ -417,27 +449,36 @@ client_run() { # <case> <plain port> <tls port>: every client at once, combined
   wait "${pids[@]}"
   # requests and bytes summed, seconds the longest, client CPU the busiest, p50 the median and p99
   # the highest of the clients', not-200 and hits summed.
-  cat "$LOAD_RUN"/client.* | sort -k5 -n | awk '{ n += $1; b += $2; if ($3 > s) s = $3; if ($4 > c) c = $4; p50[NR] = $5 + 0; if ($6 > p99) p99 = $6; bad += $7; hits += $8 }
-    END { printf "%d %d %.3f %s %s %s %d %d\n", n, b, s, c + 0, p50[int((NR + 1) / 2)] + 0, p99 + 0, bad, hits }'
+  cat "$LOAD_RUN"/client.* | sort -k5 -n | awk '{ n += $1; b += $2; if ($3 > s) s = $3; if ($4 > c) c = $4; p50[NR] = $5 + 0; if ($6 > p99) p99 = $6; bad += $7; hits += $8; conns += $9; h2 += $10 }
+    END { printf "%d %d %.3f %s %s %s %d %d %d %d\n", n, b, s, c + 0, p50[int((NR + 1) / 2)] + 0, p99 + 0, bad, hits, conns, h2 }'
   rm -f "$LOAD_RUN"/client.*
 }
 client_run1() {
   on_client "$1" "$2" "$3" "$CLIENT_DIR" "$NAME" "$E2E_SERVER_ADDR" "$STREAMS" "$SMALL_REQUESTS" \
-    "$HS_REQUESTS" "$MIX_REQUESTS" "$H2_STREAMS" <<'EOF'
+    "$HS_REQUESTS" "$MIX_REQUESTS" "$H2_STREAMS" "$MUX" "$PULL_SMALL" <<'EOF'
 set -eu
-case=$1 plain=$2 tls=$3 dir=$HOME/$4 name=$5 addr=$6 n=$7 small=$8 hs=$9 mixn=${10} h2n=${11}
+case=$1 plain=$2 tls=$3 dir=$HOME/$4 name=$5 addr=$6 n=$7 small=$8 hs=$9 mixn=${10} h2n=${11} mux=${12} pulln=${13}
 cd "$dir"
 rm -f out.* urls.*
 opts=(--resolve "$name:$plain:$addr" --resolve "$name:$tls:$addr" --cacert ca.pem)
 streams=$n; [ "${case##*-}" = 1 ] && streams=1
 set -- ${case//-/ }
-files=$1 transport=$2 h2=""; [ "$#" = 4 ] && [ "$3" = h2 ] && h2=1
+files=$1 transport=$2 option=""; [ "$#" = 4 ] && option=$3
+h2=""; [ "$option" = h2 ] && h2=1
+case $option in "" | h2 | alpn | mux | muxh1) ;; *) echo "unknown option $option in case $case" >&2; exit 1 ;; esac
+# Over TLS the client offers by ALPN: h2 and alpn, mux h2 and http/1.1 (curl's default; the
+# server's order picks), muxh1 and no option http/1.1 alone.
 case $transport in
   plain) base=http://$name:$plain/files; [ -z "$h2" ] || opts+=(--http2-prior-knowledge) ;;
-  *) base=https://$name:$tls/files; if [ -n "$h2" ]; then opts+=(--http2); else opts+=(--http1.1); fi ;;
+  *) base=https://$name:$tls/files
+    case $option in h2 | alpn | mux) opts+=(--http2) ;; *) opts+=(--http1.1) ;; esac ;;
 esac
-# HTTP/2: each client's transfers at once, as streams of its one connection.
-[ -z "$h2" ] || opts+=(--parallel --parallel-max "$h2n")
+# h2: each client's transfers at once, as streams of its one connection. mux, muxh1: LOAD_AB_MUX
+# at once, as streams of one connection under HTTP/2 or a connection each under HTTP/1.1.
+case $option in
+  h2) opts+=(--parallel --parallel-max "$h2n") ;;
+  mux | muxh1) opts+=(--parallel --parallel-max "$mux") ;;
+esac
 case $transport in
   aes128) opts+=(--tls13-ciphers TLS_AES_128_GCM_SHA256) ;;
   aes256) opts+=(--tls13-ciphers TLS_AES_256_GCM_SHA384) ;;
@@ -448,6 +489,9 @@ esac
 list() { # <worker>: the URLs one worker fetches, one per line
   case $files in
     big) for _ in $(seq $([ -n "$h2" ] && echo "$h2n" || { [ "$streams" = 1 ] && echo 3 || echo 1; })); do echo "$base/big.bin"; done ;;
+    pull) # an image pull: its blobs first, then many small (manifest-sized) requests beside them
+      for mb in 500 200 50 10; do echo "$base/pull-$mb.bin"; done
+      for i in $(seq "$pulln"); do if [ $((i % 3)) = 0 ]; then echo "$base/mix-14336.bin"; else echo "$base/mix-2048.bin"; fi; done ;;
     small | hs) for _ in $(seq "$([ "$files" = hs ] && echo "$hs" || echo "$small")"); do echo "$base/small.bin"; done ;;
     mix) mise -C "$HOME/.cache/cachedaddy-e2e/repo" run --raw -q e2e:py -- -I -c '
 import random, sys
@@ -467,9 +511,9 @@ start=$(date +%s.%N)
 for w in $(seq "$streams"); do
   if [ "$files" = hs ]; then
     # A new connection (and handshake) per request: one curl per URL.
-    (while read -r url; do curl -sS "${opts[@]}" -o /dev/null -w '%{size_download} %{http_code} %{time_total} %header{x-cache-status}\n' "$url"; done < "urls.$w") > "out.$w" &
+    (while read -r url; do curl -sS "${opts[@]}" -o /dev/null -w '%{size_download} %{http_code} %{time_total} %header{x-cache-status} %{num_connects} %{http_version}\n' "$url"; done < "urls.$w") > "out.$w" &
   else
-    curl -sS "${opts[@]}" -w '%{size_download} %{http_code} %{time_total} %header{x-cache-status}\n' -K "urls.$w" > "out.$w" &
+    curl -sS "${opts[@]}" -w '%{size_download} %{http_code} %{time_total} %header{x-cache-status} %{num_connects} %{http_version}\n' -K "urls.$w" > "out.$w" &
   fi
 done
 wait
@@ -480,8 +524,8 @@ cat out.* | awk '$1 < 1048576 { print $3 }' | sort -n > times
 m=$(wc -l < times)
 pct() { if [ "$m" = 0 ]; then echo 0; else sed -n "$(((m * $1 + 99) / 100))p" times | awk '{ printf "%.2f", $1 * 1000 }'; fi; }
 cat out.* | awk -v s="$start" -v e="$end" -v cpu="$cpu" -v p50="$(pct 50)" -v p99="$(pct 99)" '
-  { bytes += $1; n++; if ($2 != 200) bad++; if ($4 == "HIT") hits++ }
-  END { printf "%d %d %.3f %s %s %s %d %d\n", n, bytes, e - s, cpu, p50, p99, bad + 0, hits + 0 }'
+  { bytes += $1; n++; if ($2 != 200) bad++; if ($4 == "HIT") hits++; conns += $(NF - 1); if ($NF == "2") h2++ }
+  END { printf "%d %d %.3f %s %s %s %d %d %d %d\n", n, bytes, e - s, cpu, p50, p99, bad + 0, hits + 0, conns + 0, h2 + 0 }'
 rm -f out.* urls.* times
 EOF
 }
@@ -508,9 +552,9 @@ EOF
 # TLS again and again from the server measured (see the header).
 background() { # start|stop <tls port>
   [ -n "$BG_CLIENT" ] || return 0
-  E2E_CLIENT=$BG_CLIENT on_client "$1" "$2" "$CLIENT_DIR" "$NAME" "$E2E_SERVER_ADDR" "$BG_STREAMS" "$BG_COLD" <<'EOF'
+  E2E_CLIENT=$BG_CLIENT on_client "$1" "$2" "$CLIENT_DIR" "$NAME" "$E2E_SERVER_ADDR" "$BG_STREAMS" "$BG_COLD" "$BG_HTTP" <<'EOF'
 set -eu
-what=$1 tls=$2 dir=$HOME/$3 name=$4 addr=$5 n=$6 cold=${7:-}
+what=$1 tls=$2 dir=$HOME/$3 name=$4 addr=$5 n=$6 cold=${7:-} bghttp=$8
 cd "$dir"
 if [ "$what" = stop ]; then
   touch bg.stop; while pgrep -f bg-loop >/dev/null; do sleep 0.1; done
@@ -522,8 +566,8 @@ rm -f bg.stop bg.done; date +%s.%N > bg.t0
 for _ in $(seq "$n"); do
   nohup bash -c 'while [ ! -e bg.stop ]; do
     if [ -n "$4" ]; then path="$4?cold=$(date +%s%N)-$$"; else path=big.bin; fi
-    curl -sS --http1.1 --cacert ca.pem --resolve "$1:$2:$3" -o /dev/null "https://$1:$2/files/$path" && echo >> bg.done
-  done' bg-loop "$name" "$tls" "$addr" "$cold" >/dev/null 2>&1 &
+    curl -sS "--$5" --cacert ca.pem --resolve "$1:$2:$3" -o /dev/null "https://$1:$2/files/$path" && echo >> bg.done
+  done' bg-loop "$name" "$tls" "$addr" "$cold" "$bghttp" >/dev/null 2>&1 &
 done
 sleep 1
 EOF
@@ -536,6 +580,8 @@ measure() { # <round> <case> <label> <plain> <tls> <unit>
   before=$(server_cpu "$unit")
   line=$(client_run "$case" "$plain" "$tls")
   after=$(server_cpu "$unit")
+  local extra
+  extra=$(cut -d' ' -f9- <<<"$line"); line=$(cut -d' ' -f1-8 <<<"$line")
   local bg
   bg=$(background stop "$tls")
   echo "$round $case $label $line $before $after" >>"$LOAD_RUN/runs.txt"
@@ -545,19 +591,31 @@ measure() { # <round> <case> <label> <plain> <tls> <unit>
     printf "{\"round\":%d,\"case\":\"%s\",\"server\":\"%s\",\"requests\":%d,\"bytes\":%d,\"seconds\":%s,\"cpu_seconds\":%.3f,", $1, $2, $3, n, b, s, cpu
     printf "\"mb_per_cpu_s\":%.1f,\"req_per_cpu_s\":%.0f,\"steal_pct\":%.2f,\"client_cpu_pct\":%s,\"p50_ms\":%s,\"p99_ms\":%s,\"not_200\":%d,\"cs_per_req\":%.3f,", b / 1e6 / cpu, n / cpu, steal, $7, $8, $9, $10, cs
     printf "\"log_dropped\":%d,\"cache_hits\":%d,\"ktls_conns\":%d,", $22 - $16, $11, $23 - $17
-    printf "\"bg_done\":%d,\"bg_per_s\":%.2f}", $24, ($25 > 0 ? $24 / $25 : 0)
-  }' <<<"$round $case $label $line $before $after ${bg:-0 0}")"
+    printf "\"bg_done\":%d,\"bg_per_s\":%.2f,\"conns\":%d,\"h2_responses\":%d}", $24, ($25 > 0 ? $24 / $25 : 0), $26, $27
+  }' <<<"$round $case $label $line $before $after ${bg:-0 0} $extra")"
   log "$(jq -r '"round \(.round) \(.case | . + " " * (14 - length)) \(.server | . + " " * (10 - length)) \(.bytes / 1e6 / .seconds | floor | tostring | " " * (6 - length) + .) MB/s \(.requests / .seconds | floor | tostring | " " * (6 - length) + .) req/s \(.cpu_seconds / .seconds * 100 | floor / 100) cores \(.mb_per_cpu_s | floor | tostring | " " * (6 - length) + .) MB/cpu-s \(.req_per_cpu_s | tostring | " " * (7 - length) + .) req/cpu-s  p99 \(.p99_ms) ms  steal \(.steal_pct) %  client \(.client_cpu_pct) %\(if .not_200 > 0 then "  \(.not_200) not 200" else "" end)\(if .log_dropped > 0 then "  \(.log_dropped) log lines dropped" else "" end)"' <<<"$(tail -1 "$LOAD_RUN/results.jsonl")")"
   check "$(jq -r 'if .not_200 == 0 then 0 else 1 end' <<<"$(tail -1 "$LOAD_RUN/results.jsonl")")" "ab: round $round $case $label: every answer 200"
-  local want_ktls=0 files
+  local want_ktls=0 files transport h2_responses
   files=$(cut -d- -f1 <<<"$case")
-  # HTTP/2 stays in user space, and cachedaddy keeps a connection there until it sends a large
-  # file (small.bin is not); the background's large downloads are over TLS whatever the case,
-  # but a cold fill streams rather than sending a file, so a cold background moves nothing.
-  if [[ " $KTLS " == *" $label "* ]] && { { [ "$(cut -d- -f2 <<<"$case")" != plain ] && [[ $case != *-h2-* ]] &&
-    { [[ $label == nginx* ]] || [ "$files" = big ] || [ "$files" = mix ]; }; } ||
-    { [ -n "$BG_CLIENT" ] && { [ -z "$BG_COLD" ] || [[ $label == nginx* ]]; }; }; }; then
-    want_ktls=1
+  transport=$(cut -d- -f2 <<<"$case")
+  h2_responses=$(jq -r '.h2_responses' <<<"$(tail -1 "$LOAD_RUN/results.jsonl")")
+  if [[ " $KTLS " == *" $label "* ]]; then
+    if [[ $label == nginx* ]]; then
+      # nginx hands every TLS connection to the kernel, HTTP/2's too.
+      if [ "$transport" != plain ] || [ -n "$BG_CLIENT" ]; then want_ktls=1; fi
+    else
+      # A build moves an HTTP/1.1 connection before its first file of 64 KiB or more (small.bin
+      # is not); HTTP/2 stays in user space.
+      if [ "$transport" != plain ] && [ "$h2_responses" = 0 ] &&
+        { [ "$files" = big ] || [ "$files" = mix ] || [ "$files" = pull ]; }; then
+        want_ktls=1
+      fi
+      # The background's large downloads are over TLS whatever the case; a cold fill streams
+      # rather than sending a file, and HTTP/2 stays in user space, so neither moves.
+      if [ -n "$BG_CLIENT" ] && [ -z "$BG_COLD" ] && ! { [ "$BG_HTTP" = http2 ] && build_h2 "$label"; }; then
+        want_ktls=1
+      fi
+    fi
   fi
   check "$(jq -r --argjson w "$want_ktls" 'if (.ktls_conns > 0) == ($w == 1) then 0 else 1 end' <<<"$(tail -1 "$LOAD_RUN/results.jsonl")")" \
     "ab: round $round $case $label: kernel TLS $([ "$want_ktls" = 1 ] && echo used || echo unused)"
@@ -565,6 +623,21 @@ measure() { # <round> <case> <label> <plain> <tls> <unit>
     nginx-cache*) check "$(jq -r 'if .cache_hits == .requests then 0 else 1 end' <<<"$(tail -1 "$LOAD_RUN/results.jsonl")")" \
       "ab: round $round $case $label: every answer a cache HIT" ;;
   esac
+  # An h2 case over TLS measures HTTP/2 only where the server picks it for a client offering both:
+  # the nginx contestants without `http2 on` never do, and a build only with
+  # http_version = "http2" in LOAD_AB_TLS_<label>.
+  if [[ $case == *-h2-* ]] && [ "$transport" != plain ] &&
+    ! [[ $label =~ ^nginx(-cache(-nolog|-ktls)?)?$ ]]; then
+    check "$(jq -r 'if .h2_responses == .requests then 0 else 1 end' <<<"$(tail -1 "$LOAD_RUN/results.jsonl")")" \
+      "ab: round $round $case $label: every answer HTTP/2"
+  fi
+}
+
+# Whether build <label>'s TLS listener prefers h2: LOAD_AB_TLS_<label> sets http_version = "http2"
+# (by default a listener offers http/1.1 first, so a client offering both gets HTTP/1.1).
+build_h2() { # <label>
+  local v=LOAD_AB_TLS_${1//[^A-Za-z0-9_]/_}
+  [[ ${!v:-} =~ http_version[[:space:]]*=[[:space:]]*\"http2\" ]]
 }
 
 # The kernel's TLS counters on the host (TlsCurrTxSw and the like: sockets and totals in kernel
@@ -574,6 +647,7 @@ ktls_stat() {
 }
 
 tls() {
+  # setup loaded it; loaded here too for a host set up before it did.
   on_server <<<'sudo modprobe tls 2>/dev/null || echo "the tls module cannot be loaded: no kernel TLS for anyone"' | tee -a "$LOAD_RUN/tls.txt"
   log "kernel TLS counters before compare: $(ktls_stat)" | tee -a "$LOAD_RUN/tls.txt"
   local label plain tls unit
