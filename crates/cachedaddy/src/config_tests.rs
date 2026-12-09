@@ -11,6 +11,7 @@ use crate::dummy;
 mod acme;
 mod auth;
 mod errors;
+mod http_version;
 #[cfg(all(feature = "coord-pg", feature = "blob-fs", feature = "meta-redb"))]
 mod internal;
 mod key_exchange;

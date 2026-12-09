@@ -10,7 +10,7 @@ use opentelemetry::KeyValue;
 
 use crate::hashing::ConfigMap;
 use crate::net::{AddrPrefix, Host, PathPrefix};
-use crate::settings::{Docs, Fetch};
+use crate::settings::{Docs, Fetch, HttpVersion};
 
 /// One cache as the router sees it: where it answers, who may use it, and its protocol.
 pub struct Route {
@@ -50,6 +50,9 @@ pub struct Route {
     pub deny: Option<Arc<crate::deny::DenyList>>,
     /// The most bytes its uploads in progress may hold (a writing cache's); `None` for no cap.
     pub uploads_cap: Option<UploadsCap>,
+    /// The HTTP versions offered by ALPN on its TLS listeners to clients whose SNI names one of
+    /// its hosts; `None` leaves the listener's `tls.http_version`.
+    pub http_version: Option<HttpVersion>,
     /// Its metrics' attributes, made on first use: `Labels::default()`.
     pub labels: Labels,
 }
@@ -150,6 +153,7 @@ impl fmt::Debug for Route {
             .field("min_age", &self.min_age)
             .field("deny", &self.deny.as_ref().map(|d| d.tag().to_owned()))
             .field("uploads_cap", &self.uploads_cap)
+            .field("http_version", &self.http_version)
             .finish_non_exhaustive()
     }
 }
@@ -291,6 +295,24 @@ impl RouteTable {
             }
             route.path_prefix.strip(path).map(|rest| (route, rest))
         })
+    }
+
+    /// The hosts whose caches on the listener configured at `listener` take another HTTP version
+    /// than `default` (the listener's `tls.http_version`): what its TLS offers by ALPN to a
+    /// client whose SNI names one of them. The caches on one host agree (the configuration's
+    /// check); were they not to, the longest prefix's would decide.
+    #[must_use]
+    pub fn http_overrides(&self, listener: SocketAddr, default: HttpVersion) -> Vec<String> {
+        self.by_host
+            .iter()
+            .filter(|(_, routes)| {
+                routes
+                    .iter()
+                    .find(|route| route.on(listener))
+                    .is_some_and(|route| route.http_version.unwrap_or(default) != default)
+            })
+            .map(|(host, _)| host.clone())
+            .collect()
     }
 
     /// The number of caches.

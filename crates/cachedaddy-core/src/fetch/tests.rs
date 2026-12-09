@@ -511,6 +511,7 @@ impl Harness {
             min_age: setup.min_age,
             deny: setup.deny,
             uploads_cap: None,
+            http_version: None,
             labels: crate::route::Labels::default(),
         };
         let server = Server::start(

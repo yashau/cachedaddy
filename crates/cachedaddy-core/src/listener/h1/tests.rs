@@ -127,7 +127,12 @@ fn start_timed(header: Duration, idle: Option<Duration>) -> (Running, Seen) {
     if let Some(idle) = idle {
         config.idle_timeout = cachedaddy_api::HumanDuration(idle);
     }
-    let settings = Settings::client(&config, &Certificates::new()).unwrap();
+    let settings = Settings::client(
+        &config,
+        &Certificates::new(),
+        &crate::route::RouteTable::default(),
+    )
+    .unwrap();
     let seen = Seen::default();
     let running = Running::start(
         tokio::net::TcpListener::from_std(listener).unwrap(),

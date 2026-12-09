@@ -22,7 +22,9 @@ use fetch::prefix_problem;
 pub use fetch::{
     Fetch, MAX_PARTS, MAX_REDIRECTS, MIN_PART_SIZE, Timeouts, UpstreamSettings, host_matches,
 };
-pub use listener::{AuthFailures, ForwardedHeaders, Listener, Outbound, Tls, TlsSource};
+pub use listener::{
+    AuthFailures, ForwardedHeaders, HttpVersion, Listener, Outbound, Tls, TlsSource,
+};
 pub use upstreams::{BudgetSettings, MAX_BUDGET_WINDOW};
 
 /// `[admin]`: the listener for health checks, `/metrics` and the stats API, never a client

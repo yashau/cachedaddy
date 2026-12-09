@@ -61,7 +61,12 @@ fn start(name: &str, kx: Option<KeyExchange>) -> (Running, rustls::RootCertStore
             tls.key_exchange = kx;
         }
         listener.tls = Some(tls);
-        Settings::client(&listener, &Certificates::new()).unwrap()
+        Settings::client(
+            &listener,
+            &Certificates::new(),
+            &crate::route::RouteTable::default(),
+        )
+        .unwrap()
     });
     (server, roots)
 }

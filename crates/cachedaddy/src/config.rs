@@ -16,8 +16,8 @@ use cachedaddy_api::{
 pub use cachedaddy_core::min_age::{Defaults as MinAgeDefaults, Settings as MinAgeSettings};
 pub use cachedaddy_core::net::{AddrPrefix, Host, PathPrefix};
 pub use cachedaddy_core::settings::{
-    Admin, Docs, Eviction, Export, Fetch, Internal, Listener, Outbound, Shutdown, Spool, Stats,
-    Tls, TlsSource, Touches,
+    Admin, Docs, Eviction, Export, Fetch, HttpVersion, Internal, Listener, Outbound, Shutdown,
+    Spool, Stats, Tls, TlsSource, Touches,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -62,12 +62,13 @@ const SECTIONS: [&str; 23] = [
 ];
 
 /// The keys of a `[[cache]]` table the core reads; every other key is the protocol plugin's.
-const CACHE_KEYS: [&str; 16] = [
+const CACHE_KEYS: [&str; 17] = [
     "name",
     "type",
     "hosts",
     "path_prefix",
     "listeners",
+    "http_version",
     "allow",
     "max_size",
     "max_idle",
@@ -320,6 +321,12 @@ pub struct CacheCommon {
     /// other listener the cache does not exist: its requests get the 404 of an unknown host.
     #[serde(default)]
     pub listeners: Option<Vec<String>>,
+    /// The HTTP versions its TLS listeners offer by ALPN to a client whose SNI names one of its
+    /// hosts, over the listener's `tls.http_version`; meaningless on plain HTTP. Every cache on
+    /// one host and listener must agree, since the version is chosen before any request names a
+    /// path (the docs, *TLS and listeners*).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_version: Option<HttpVersion>,
     /// Client address prefixes allowed, besides the listener's; empty allows all.
     #[serde(default)]
     pub allow: Vec<AddrPrefix>,

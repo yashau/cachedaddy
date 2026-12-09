@@ -10,7 +10,8 @@ use cachedaddy_core::settings::{
 use toml::{Table, Value};
 
 use super::check::{
-    check, check_auth, check_internal, check_job_token_reach, check_listeners, check_tls,
+    check, check_auth, check_http_versions, check_internal, check_job_token_reach, check_listeners,
+    check_tls,
 };
 use super::{
     Backend, CACHE_KEYS, Cache, CacheCommon, Config, EXPORTER_KEYS, FILES, Handover, IN_PROCESS,
@@ -189,6 +190,7 @@ pub(super) fn sections(mut table: Table, registry: &Registry, p: &mut Problems) 
     }
     check(&log, &admin, &listeners, &caches, &exporters, p);
     let warnings = check_listeners(&listeners, &mut caches, p);
+    check_http_versions(&listeners, &caches, p);
     if let Some(internal) = &internal {
         // Unknown when `[coordination]` itself is wrong: that is reported already.
         let replicated = match &coordination {
