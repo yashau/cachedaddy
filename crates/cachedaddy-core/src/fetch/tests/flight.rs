@@ -1,7 +1,8 @@
 //! One fetch per key in flight: its clients share one upstream request and its body, a failure
 //! reaches every waiter, the fetch outlives the clients that leave, a request that missed a
-//! commit in progress is served from it, and a conditional one that joins a body still arriving
-//! is answered from its head.
+//! commit in progress is served from it, a request whose lookup a whole fetch of its key began
+//! and ended in looks again, and a conditional one that joins a body still arriving is answered
+//! from its head.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -208,4 +209,25 @@ async fn a_conditional_request_joining_a_body_still_arriving_gets_304() {
         );
     }
     h.stop().await;
+}
+
+#[tokio::test]
+async fn a_fetch_that_starts_and_commits_during_a_lookup_is_not_made_twice() {
+    let h = Arc::new(Harness::new().await);
+    // The first request finds nothing, then waits after its lookup.
+    let (reached, go) = h.fetcher.hold_after_lookup();
+    let first = {
+        let h = Arc::clone(&h);
+        tokio::spawn(async move { h.get("/i/hello").await })
+    };
+    reached.await.unwrap();
+    // Meanwhile a second request fetches the key and commits it, and the fetch leaves.
+    assert_eq!(h.get("/i/hello").await.text(), "hello world");
+    assert_eq!(h.upstream.count("/hello"), 1);
+    // The first one goes on: it looks again and is served what was committed.
+    go.send(()).unwrap();
+    let reply = first.await.unwrap();
+    assert_eq!((reply.status, reply.text().as_str()), (200, "hello world"));
+    assert_eq!(h.upstream.count("/hello"), 1);
+    Arc::into_inner(h).unwrap().stop().await;
 }

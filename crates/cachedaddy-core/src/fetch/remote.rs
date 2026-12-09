@@ -166,7 +166,16 @@ impl Inner {
     /// The fetch in flight for `key`, if any. With none in flight at all, the answer comes
     /// without the lock: as if it had been taken just before the next fetch joined.
     pub(super) fn in_flight(&self, key: &EntryKey) -> Option<Arc<Flight>> {
-        if self.flying.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        self.in_flight_seen(key, self.flying.now())
+    }
+
+    /// [`Inner::in_flight`], as `seen` found the fetches in flight.
+    pub(super) fn in_flight_seen(
+        &self,
+        key: &EntryKey,
+        seen: super::flying::Seen,
+    ) -> Option<Arc<Flight>> {
+        if !seen.any() {
             return None;
         }
         self.flights
