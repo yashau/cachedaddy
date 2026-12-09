@@ -77,7 +77,20 @@ async fn http1_runs_on_a_worker_until_a_request_hyper_serves() {
     let post = b"POST / HTTP/1.1\r\nhost: test\r\ncontent-length: 2\r\n\r\nhi";
     assert!(!ask(&mut stream, post).await.starts_with("conn-"));
     assert!(!ask(&mut stream, get).await.starts_with("conn-"));
-    assert_eq!(workers.loads().iter().sum::<usize>(), 0);
+    // The worker's task ends, and its count drops, just after it hands the connection over.
+    settled(&workers, 0).await;
+}
+
+/// Waits until the workers' connection counts add up to `want`, as a worker's count drops when its
+/// task ends, which can be after the shared runtime has already answered.
+async fn settled(workers: &Workers, want: usize) {
+    for _ in 0..500 {
+        if workers.loads().iter().sum::<usize>() == want {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(workers.loads().iter().sum::<usize>(), want);
 }
 
 #[tokio::test]
