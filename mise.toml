@@ -79,7 +79,7 @@ rust = [
 # The documentation site in docs/ (Nimbus, on Astro): Node, and pnpm, which installs its
 # dependencies from docs/pnpm-lock.yaml (docs:dev, docs:build, docs:lint). Node 26 is the LTS
 # line; Nimbus needs 22.23.4 or later. pnpm moves with `packageManager` in docs/package.json.
-node = "26.14.0"
+node = "26.15.0"
 pnpm = "12.26.0"
 # uv, which provides the Python for the unit tests of the Python helper servers the end-to-end
 # scripts start (test:e2e-helpers; standard library only, nothing installed). mise owns uv and uv
