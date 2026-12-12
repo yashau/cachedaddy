@@ -168,7 +168,7 @@ for step in "$@"; do
   case $step in
   setup)
     sync_repo "$E2E_SERVER" || check 1 "tls-tail: the repository copy on the server"
-    # shellcheck disable=SC2046 # one argument per size
+    # shellcheck disable=SC2086 # one argument per size
     on_server "$E2E_BINARY" "$E2E_UNIT" "$DOMAIN" "$ORIGIN_DIR" "$ORIGIN_PORT" $SIZES <<'EOF'
 set -eu
 binary=$HOME/$1 unit=$2 domain=$3 origin=$HOME/$4 origin_port=$5; shift 5
@@ -271,7 +271,7 @@ for pass in miss hit; do
 done
 EOF
 )
-    echo "$out" | sed 's/^/  /'
+    while IFS= read -r line; do printf "  %s\n" "$line"; done <<<"$out"
     bad=$(awk '$3 != 200 || $4 == 0' <<<"$out" | wc -l)
     check "$(holds [ "$bad" = 0 ])" "tls-tail: everything fetched twice, 200 with a body ($bad not)"
     ;;
