@@ -19,8 +19,8 @@ use cachedaddy_tls::kernel::{Close, Counts, Fallback, support};
 const SIZES: [u64; 5] = [0, 10 << 10, 100 << 10, (1 << 20) + 7, (4 << 20) + 4093];
 
 /// Answers `/file/<n>` with the `n`th of [`SIZES`] (bytes `i % 251`) from a file, `/stream/<n>`
-/// with the same bytes streamed in 64 KiB chunks, and anything else with `ok`; `/close` with
-/// `connection: close`.
+/// with the same bytes streamed in 64 KiB chunks, `/full/<n>` with them held whole, and anything
+/// else with `ok`; `/close` with `connection: close`.
 struct Files {
     files: Vec<(Arc<std::fs::File>, u64)>,
     _dir: tempfile::TempDir,
@@ -56,8 +56,13 @@ impl Service for Files {
         let streamed = path
             .strip_prefix("/stream/")
             .and_then(|i| SIZES.get(i.parse::<usize>().ok()?).copied());
+        let full = path
+            .strip_prefix("/full/")
+            .and_then(|i| SIZES.get(i.parse::<usize>().ok()?).copied());
         Box::pin(async move {
-            if let Some(len) = streamed {
+            if let Some(len) = full {
+                http::Response::new(Body::full(content(len)))
+            } else if let Some(len) = streamed {
                 let chunks: std::collections::VecDeque<_> = content(len)
                     .chunks(64 << 10)
                     .map(|chunk| Ok(bytes::Bytes::copy_from_slice(chunk)))
@@ -691,4 +696,132 @@ async fn with_kernel_tls_off_nothing_moves_or_is_counted() {
             .all(|counts| counts.listener() != name),
         "a listener with tls.kernel off has no kernel TLS counters"
     );
+}
+
+/// Serves [`Files`] on a listener named `name`, each connection as `setup` serves one the kernel
+/// could take, but never moved: the core's own HTTP/1 path over rustls, whether this kernel has
+/// TLS or not (no response here is a file). Each accepted socket's send buffer is small, so
+/// that writes are cut short as under load.
+fn start_in_rustls(name: &'static str) -> (std::net::SocketAddr, rustls::RootCertStore) {
+    let dir = tempfile::tempdir().unwrap();
+    let roots = certificate(&dir);
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let address = socket.local_addr().unwrap();
+    let mut listener = settings::Listener::new(address);
+    listener.name = Some(cachedaddy_api::InstanceName::new(name).unwrap());
+    listener.tls = Some(settings::Tls::files(
+        dir.path().join("cert.pem"),
+        dir.path().join("key.pem"),
+    ));
+    let settings = Arc::new(
+        Settings::client(
+            &listener,
+            &Certificates::new(),
+            &crate::route::RouteTable::default(),
+        )
+        .unwrap(),
+    );
+    let socket = TcpListener::from_std(socket).unwrap();
+    tokio::spawn(async move {
+        let _dir = dir;
+        let phases = phase::Phases::new();
+        let service: Arc<dyn Service> = Arc::new(Files::new());
+        while let Ok((stream, peer)) = socket.accept().await {
+            socket2::SockRef::from(&stream)
+                .set_send_buffer_size(4096)
+                .unwrap();
+            let (settings, service, phase) =
+                (Arc::clone(&settings), Arc::clone(&service), phases.watch());
+            tokio::spawn(async move {
+                let linger = Linger::new(stream, settings.idle_timeout, phase.clone());
+                let io = IdleIo::new(linger, settings.idle_timeout);
+                let tls = settings.tls.as_ref().unwrap();
+                let stream = tls.acceptor.accept(kernel::Records::new(io)).await.unwrap();
+                let mut lazy = kernel::Lazy::new(stream, Counts::for_listener(name));
+                let conn = Arc::new(Conn {
+                    peer,
+                    tls: true,
+                    settings: Arc::clone(&settings),
+                });
+                let _ = h1::serve(&mut lazy, Vec::new(), None, &conn, &service, &phase).await;
+            });
+        }
+    });
+    (address, roots)
+}
+
+/// GETs `path` on a fresh connection whose receive buffer is small, reading 4 KiB a millisecond:
+/// the response's head, and its body by its length.
+async fn get_slowly(
+    address: std::net::SocketAddr,
+    roots: rustls::RootCertStore,
+    path: &str,
+) -> io::Result<(String, Vec<u8>)> {
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    socket.set_recv_buffer_size(4096)?;
+    let tcp = socket.connect(address).await?;
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let mut stream = tokio_rustls::TlsConnector::from(client(roots, &[], &[b"http/1.1"]))
+        .connect(name, tcp)
+        .await?;
+    stream
+        .write_all(format!("GET {path} HTTP/1.1\r\nhost: localhost\r\n\r\n").as_bytes())
+        .await?;
+    let mut got = Vec::new();
+    let mut chunk = [0u8; 4096];
+    // The head's length and the body's, once the head is in.
+    let mut lengths = None;
+    loop {
+        if lengths.is_none()
+            && let Some(end) = got.windows(4).position(|w| w == b"\r\n\r\n")
+        {
+            let len = String::from_utf8_lossy(&got[..end])
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length: ")?
+                        .trim()
+                        .parse()
+                        .ok()
+                })
+                .unwrap_or(0usize);
+            lengths = Some((end + 4, len));
+        }
+        if let Some((head, len)) = lengths
+            && got.len() >= head + len
+        {
+            let text = String::from_utf8(got[..head].to_vec()).unwrap();
+            return Ok((text, got[head..].to_vec()));
+        }
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        got.extend_from_slice(&chunk[..n]);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_response_rustls_encrypts_reaches_a_slow_reader_whole_before_the_idle_close() {
+    // A body streamed or held whole is sent frame by frame and stays in rustls. Under load its
+    // last write leaves records sealed in rustls that the socket did not take; they must go out
+    // then, not with the close_notify when the idle connection closes (30 s here).
+    let (address, roots) = start_in_rustls("rustls-tail");
+    for (path, len) in [
+        ("/stream/3", SIZES[3]),
+        ("/full/3", SIZES[3]),
+        ("/stream/4", SIZES[4]),
+        ("/full/2", SIZES[2]),
+    ] {
+        let got = tokio::time::timeout(
+            Duration::from_secs(10),
+            get_slowly(address, roots.clone(), path),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{path}: the response's end waited for the idle close"))
+        .unwrap();
+        assert!(got.1 == content(len), "{path}: the body whole");
+    }
 }

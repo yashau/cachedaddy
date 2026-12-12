@@ -27,7 +27,12 @@ connection can move into the kernel when all of these hold:
 - ALPN agreed HTTP/1.1, or nothing and the client's first bytes are not HTTP/2's.
 
 It moves before the first response that is a file of 64 KiB or more; one that never sends such a
-file stays in rustls and is counted nowhere. Otherwise the connection stays in rustls, as every connection did before, and is counted in
+file stays in rustls and is counted nowhere. A compressible document (metadata such as an npm
+packument, served in the coding the client accepts; see
+[*Compression*](/concepts/fetcher/compression)) is streamed from the store rather than sent as a
+file, so a connection that fetches only documents stays in rustls however large they are. The end
+of every response rustls encrypts is pushed onto the socket as soon as it is written, even when
+the socket was full, so its last bytes never wait for the next request or the idle close. Otherwise the connection stays in rustls, as every connection did before, and is counted in
 `cachedaddy.tls.kernel.fallbacks` by `reason`: `unavailable`, `cipher`, `version` (TLS 1.2, under
 `key_exchange = "pq-first"`) or `http2`. HTTP/2 stays in user space by design: hyper frames every
 body in user space, so there is no `sendfile` to gain, and the kernel would only move the cipher.

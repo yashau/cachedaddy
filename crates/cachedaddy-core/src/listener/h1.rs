@@ -551,7 +551,21 @@ async fn respond(
         // request's state, copied as each is started, two fifths larger.
         framing => Box::pin(send_body(io, watch, head, &mut body, framing)).await?,
     }
+    push(io).await?;
     Ok(Sent::Done(keep_alive))
+}
+
+/// Sends what rustls has sealed and not yet written. A write rustls takes counts as written once
+/// it holds the plaintext, even when the socket took none of the records it sealed; they go with
+/// the next write, flush or close. After a response's last write, or before a wait for more of
+/// its body, there may be no next write until the client gives up waiting or the idle connection
+/// closes (the docs, *Kernel TLS*). Plain connections, and those the kernel encrypts, hold
+/// nothing back: for them this is nothing at all.
+async fn push(io: &mut impl Stream) -> io::Result<()> {
+    if io.in_user_space() {
+        io.flush().await?;
+    }
+    Ok(())
 }
 
 /// Writes `head`, then `body`, a file's span `len` long, with [`send_file`].
@@ -660,6 +674,8 @@ async fn send_body(
                 if let Some(head) = head.take() {
                     io.write_all(&head).await?;
                 }
+                // And everything written so far: the client may need it to go on.
+                push(io).await?;
                 let next = poll_fn(|cx| Pin::new(&mut *body).poll_frame(cx));
                 watching(io, watch.buffer, watch.limit, next)
                     .await
