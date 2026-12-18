@@ -591,20 +591,26 @@ tag='--set image.tag=2026.12.0'
 helm lint --strict "$chart" $tag
 for values in "" "$chart"/ci/*-values.yaml; do
   helm lint --strict --quiet "$chart" $tag ${values:+--values "$values"}
+  # Each rendering is read into a variable, its status checked, before anything reads it: in a
+  # pipe (this is sh, with no pipefail) a failing `helm template` went unseen, and its empty
+  # output passed both checks below.
   # A `# config-lacks: <text>` line in a values file: the rendered configuration must not hold it.
   if [ -n "$values" ]; then
+    config=$(helm template cachedaddy "$chart" $tag --values "$values" \\
+      --show-only templates/configmap.yaml) \\
+      || { echo "lint:k8s: helm template failed with $values" >&2; exit 1; }
     sed -n 's/^# config-lacks: //p' "$values" | while IFS= read -r lacks; do
-      if helm template cachedaddy "$chart" $tag --values "$values" --show-only templates/configmap.yaml \\
-          | grep -qF -- "$lacks"; then
+      if printf '%s\\n' "$config" | grep -qF -- "$lacks"; then
         echo "lint:k8s: the configuration rendered from $values holds $lacks" >&2
         exit 1
       fi
     done
   fi
+  rendered=$(helm template cachedaddy "$chart" $tag ${values:+--values "$values"}) \\
+    || { echo "lint:k8s: helm template failed with ${values:-the chart's defaults}" >&2; exit 1; }
   for version in 1.30.0 1.34.0; do
-    helm template cachedaddy "$chart" $tag ${values:+--values "$values"} \
-      | kubeconform -strict -summary -kubernetes-version "$version" \
-          -schema-location default -schema-location "$crds" -
+    printf '%s\\n' "$rendered" | kubeconform -strict -summary -kubernetes-version "$version" \\
+      -schema-location default -schema-location "$crds" -
   done
 done
 for values in "$chart"/ci/fail/*.yaml; do
