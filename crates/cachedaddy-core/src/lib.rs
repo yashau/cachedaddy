@@ -94,10 +94,6 @@ pub mod fuzzing {
 
     /// What the plain HTTP/1 path makes of the request head at the start of `bytes`.
     #[derive(Debug, Clone, PartialEq, Eq)]
-    #[expect(
-        clippy::large_enum_variant,
-        reason = "for the fuzz target alone, one value per input"
-    )]
     pub enum H1 {
         /// A request it serves: its method, target, fields and keep-alive, and the length of
         /// its head.
