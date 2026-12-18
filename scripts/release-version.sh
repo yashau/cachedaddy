@@ -16,7 +16,10 @@
 #                                                <dir>/Cargo.lock (default: the current
 #                                                directory), for a release build; never committed
 #
-# The tags are the remote's (`git ls-remote --tags origin`), which every release is pushed to;
+# The tags are the remote's (`git ls-remote --tags origin`), which every release is pushed to,
+# read once. Three tries, a short pause between them (RELEASE_RETRY_DELAY seconds, doubled each
+# time; default 2): a runner's network can drop out for a moment. If every try fails, `next` and
+# `check` fail with no verdict: an empty list would give a wrong next tag and pass a taken one.
 # RELEASE_TAGS (whitespace-separated, set even if empty) replaces them, and RELEASE_MONTH
 # (`YYYY.M`) the current UTC month, for scripts/release-version.test.sh. Nothing here pushes,
 # tags or commits.
@@ -28,12 +31,26 @@ month() {
   if [ -n "${RELEASE_MONTH:-}" ]; then echo "$RELEASE_MONTH"; else date -u +%Y.%-m; fi
 }
 
-tags() {
+# Sets `tags` to the tags, one per line. Not in a pipe or a process substitution, where
+# `set -e` would not see ls-remote fail.
+read_tags() {
   if [ -n "${RELEASE_TAGS+set}" ]; then
-    printf '%s\n' $RELEASE_TAGS
-  else
-    git ls-remote --tags --refs origin 'v*' | sed 's|.*refs/tags/||'
+    tags=$(printf '%s\n' $RELEASE_TAGS)
+    return
   fi
+  local try refs delay=${RELEASE_RETRY_DELAY:-2}
+  for try in 1 2 3; do
+    if refs=$(git ls-remote --tags --refs origin 'v*'); then
+      tags=$(sed 's|.*refs/tags/||' <<< "$refs")
+      return
+    fi
+    if [ "$try" -lt 3 ]; then
+      echo "release-version: git ls-remote failed (try $try of 3); trying again in ${delay}s" >&2
+      sleep "$delay"
+      delay=$((delay * 2))
+    fi
+  done
+  die "cannot list the tags of origin (git ls-remote failed 3 times): no verdict without them"
 }
 
 # The highest N among the tags of month $1 other than $2, or -1 if there is none.
@@ -46,12 +63,13 @@ highest() {
     case "$n" in '' | *[!0-9]*) continue ;; esac
     n=$((10#$n))
     [ "$n" -gt "$best" ] && best=$n
-  done < <(tags)
+  done <<< "$tags"
   echo "$best"
 }
 
 case "${1:-}" in
   next)
+    read_tags
     m=$(month)
     echo "v$m.$(( $(highest "$m") + 1 ))"
     ;;
@@ -59,7 +77,8 @@ case "${1:-}" in
     new=false
     if [ "${2:-}" = --new ]; then new=true; shift; fi
     tag=${2:-}
-    if [ "$new" = true ] && tags | grep -qxF -- "$tag"; then
+    read_tags
+    if [ "$new" = true ] && grep -qxF -- "$tag" <<< "$tags"; then
       die "$tag exists already"
     fi
     [[ "$tag" =~ ^v([0-9]{4})\.([1-9]|1[0-2])\.(0|[1-9][0-9]*)$ ]] \

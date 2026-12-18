@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Tests of scripts/release-version.sh (`mise run test:release`, part of the gate's ci:lint): the
-# next tag, the tag check and the version stamp, against fixed tags and a fixed month. Needs
-# nothing but bash, awk and a scratch directory.
+# next tag, the tag check and the version stamp, against fixed tags and a fixed month, and the
+# remote's tags read through a stub `git`, also when it cannot be reached. Needs nothing but bash,
+# awk and a scratch directory: no network.
 set -euo pipefail
 
 script="$(cd "$(dirname "$0")" && pwd)/release-version.sh"
@@ -57,9 +58,66 @@ expect fail "" "" 2026.12 check v2026.12.0-rc1
 expect fail "" "" 2026.12 check "v2026.12.0 "
 expect fail "" "" 2026.12 check
 
-# stamp: the workspace version and the workspace crates' lock entries, nothing else.
 scratch=$(mktemp -d "${TMPDIR:-/var/tmp}/release-version-test.XXXXXX")
 trap 'rm -r -- "$scratch"' EXIT
+
+# The remote's tags: RELEASE_TAGS unset, a stub `git` first on PATH stands for the remote. Its
+# first $fail_first calls fail as git does without network; after that it lists $remote_tags.
+# Every call is counted in $scratch/calls. No network is used.
+mkdir "$scratch/bin"
+cat > "$scratch/bin/git" <<'EOF'
+#!/usr/bin/env bash
+[ "$*" = "ls-remote --tags --refs origin v*" ] || { echo "stub git: unexpected: $*" >&2; exit 2; }
+echo x >> "$STUB_DIR/calls"
+if [ "$(wc -l < "$STUB_DIR/calls")" -le "$STUB_FAIL_FIRST" ]; then
+  echo "fatal: unable to access 'https://example.org/repo.git/': Could not connect to server" >&2
+  exit 128
+fi
+for tag in $STUB_TAGS; do printf '%040d\trefs/tags/%s\n' 0 "$tag"; done
+EOF
+chmod +x "$scratch/bin/git"
+
+# remote <ok|fail> <expected stdout or ""> <stderr must hold, or ""> <calls> <fail_first>
+#   <remote tags> <args...>
+remote() {
+  local want=$1 output=$2 needle=$3 calls=$4 fail_first=$5 remote_tags=$6 got err status=0 n
+  shift 6
+  : > "$scratch/calls"
+  got=$(env -u RELEASE_TAGS PATH="$scratch/bin:$PATH" STUB_DIR="$scratch" \
+    STUB_FAIL_FIRST="$fail_first" STUB_TAGS="$remote_tags" RELEASE_MONTH=2026.12 \
+    RELEASE_RETRY_DELAY=0 "$script" "$@" 2> "$scratch/err") || status=$?
+  err=$(cat "$scratch/err")
+  n=$(wc -l < "$scratch/calls")
+  if { [ "$want" = ok ] && [ "$status" -ne 0 ]; } || { [ "$want" = fail ] && [ "$status" -eq 0 ]; } \
+    || [ "$got" != "$output" ] || { [ -n "$needle" ] && [[ $err != *"$needle"* ]]; } \
+    || [ "$n" -ne "$calls" ]; then
+    echo "FAIL: remote $* (remote tags '$remote_tags', first $fail_first calls fail): wanted" \
+      "$want '$output' with '$needle' after $calls calls; got status $status '$got', $n calls," \
+      "stderr: $err"
+    failures=$((failures + 1))
+  fi
+}
+
+taken="v2026.12.0 v2026.12.1 v2026.12.2 v2026.12.3 v2026.12.4 v2026.12.5 v2026.12.6 v2026.12.7 v2026.12.8"
+down="cannot list the tags of origin"
+# The remote read once per run: the next tag, the check of a pushed tag, an existing tag refused.
+remote ok v2026.12.9 "" 1 0 "$taken" next
+remote ok 2026.12.8 "" 1 0 "$taken" check v2026.12.8
+remote fail "" "v2026.12.8 exists already" 1 0 "$taken" check --new v2026.12.8
+remote ok 2026.12.9 "" 1 0 "$taken" check --new v2026.12.9
+# A remote that cannot be reached: no verdict, no output, after three tries. Neither the month's
+# first tag as the next one, nor a refusal that names it, nor a taken tag passed as new.
+remote fail "" "$down" 3 9 "$taken" next
+remote fail "" "$down" 3 9 "$taken" check v2026.12.8
+remote fail "" "$down" 3 9 "$taken" check v2026.12.0
+remote fail "" "$down" 3 9 "$taken" check --new v2026.12.0
+remote fail "" "$down" 3 9 "$taken" check --new v2026.12.9
+# A brief outage: the third try reads the tags and the verdicts are the usual ones.
+remote ok v2026.12.9 "try 2 of 3" 3 2 "$taken" next
+remote ok 2026.12.8 "try 1 of 3" 2 1 "$taken" check v2026.12.8
+remote fail "" "v2026.12.8 exists already" 3 2 "$taken" check --new v2026.12.8
+
+# stamp: the workspace version and the workspace crates' lock entries, nothing else.
 cat > "$scratch/Cargo.toml" <<'EOF'
 [workspace]
 members = ["crates/*"]
