@@ -97,7 +97,7 @@ after the connection), which is one reason the core dials itself (see *Upstream 
 `proxy-authorization`, `cookie`, `forwarded`, `via`, `x-forwarded-*`, `x-real-ip`,
 `true-client-ip`, `x-client-ip`, `cf-connecting-ip`, hop-by-hop and framing fields, and the
 fields it sets itself: `user-agent` (`cachedaddy/<version>`, then `fetch.user_agent_suffix`), `accept-encoding` (`identity`, so
-the stored bytes are upstream's bytes; `zstd, br, gzip` for a compressible document, see [*Compression*](/concepts/fetcher/compression)), `range` (a client's never sent: only the core's own, for a part, with `If-Range`; R20) and the conditionals. The
+the stored bytes are upstream's bytes; `zstd, br, gzip` for a compressible document, see [*Compression*](/concepts/fetcher/compression)), `range` (a client's never sent: only the core's own, for a part, with `If-Range` unless a known digest pins the object; R20) and the conditionals. The
 cache's `fetch.headers` (secrets, printed redacted) and the validators go only to the origin
 (scheme, host, port) of the plan's upstream URL, never to a redirect's other origin; and
 `fetch.headers` only to an upstream the protocol says they belong to

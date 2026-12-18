@@ -64,8 +64,9 @@ no room for at that moment are not used, and with none the object is fetched who
   first request asking a range would, which would cost a second round trip for every object
   that turns out not to be large. Parts 1 onwards are asked from the URL that answered, after
   its redirects (the plan's upstream still decides what credentials go where), with
-  `Range: bytes=a-b` and `If-Range` naming the first answer's validator, as many at once as the
-  connections allow, the next part starting as one finishes.
+  `Range: bytes=a-b` and `If-Range` naming the first answer's validator (not for an object a
+  digest pins, below), as many at once as the connections allow, the next part starting as one
+  finishes.
 - *Consistency.* A part must be a `206` whose `Content-Range` is exactly what was asked, of the
   first answer's length, and whose validator is the first answer's. A `200` means the upstream
   ignored the range or `If-Range` did not match: if its validator and length are the first
@@ -73,7 +74,24 @@ no room for at that moment are not used, and with none the object is fetched who
   the same bytes; otherwise, or for a `206` of another validator or range, a `412` or `416`, the
   object changed upstream mid-fetch and the fetch fails: its clients already have bytes of the
   old object, so their bodies are aborted (the last byte is held back until verification, as
-  always), nothing is stored, and the next request fetches the new object (R17).
+  always), nothing is stored, and the next request fetches the new object (R17). A `200` read
+  as the fetch is hashed as what the spool holds: the prefix already spooled (and served), read
+  back, then its bytes past that prefix, so an answer that differs from what clients already got
+  fails verification even when it is right on its own.
+- *Copies under different validators.* Some upstreams (a CDN's servers, mostly) hold copies of
+  one object under different validators, with the same bytes, and answer a range of either copy
+  whatever `If-Range` says. Without a known digest, a part under another validator cannot be told
+  from a changed object, so it fails the fetch as above. When a digest known before the fetch
+  pins the object (the plan's, as a package index names it, the request's, or the first answer's
+  fields'), the digest decides instead: the parts are asked without `If-Range` (an upstream that
+  honours it would answer the other copy whole), and a `206` of the asked range or a `200` of the
+  object's length under another validator is taken, logged once per fetch. The assembled object
+  is verified against that digest before any client gets its last byte and before anything is
+  stored, so a mix of copies whose bytes differ fails the fetch and stores nothing, as a wrong
+  digest always does. Either way, an object whose fetch in parts met another validator is
+  fetched whole the next time it is fetched (a note per object in the process's memory, for up
+  to 1,024 objects): one connection reads one copy, so a retry succeeds where parts would meet
+  the same mix again.
 - *Retries.* A part that fails before its answer (unreachable, a timeout, a 5xx) or whose body
   breaks or ends short is asked again for what it lacks (`Range` from the first missing byte), up
   to three times in all; then the fetch fails. A resumed part is validated like any other, so a
