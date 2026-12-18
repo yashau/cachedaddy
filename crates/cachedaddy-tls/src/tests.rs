@@ -85,17 +85,25 @@ fn classical_server(
 
 /// Connects with `config` to `port`; the group agreed, or the error.
 async fn connect(config: rustls::ClientConfig, port: u16) -> Result<NamedGroup, std::io::Error> {
+    Ok(connect_kind(config, port).await?.0)
+}
+
+/// Connects with `config` to `port`; the group agreed and the kind of handshake (whether the
+/// server asked for another key share first), or the error.
+async fn connect_kind(
+    config: rustls::ClientConfig,
+    port: u16,
+) -> Result<(NamedGroup, rustls::HandshakeKind), std::io::Error> {
     let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
     let stream = connector
         .connect(ServerName::try_from("localhost").unwrap(), tcp)
         .await?;
-    Ok(stream
-        .get_ref()
-        .1
-        .negotiated_key_exchange_group()
-        .unwrap()
-        .name())
+    let session = stream.get_ref().1;
+    Ok((
+        session.negotiated_key_exchange_group().unwrap().name(),
+        session.handshake_kind().unwrap(),
+    ))
 }
 
 fn classical_client(roots: RootCertStore) -> rustls::ClientConfig {
@@ -215,6 +223,19 @@ async fn an_outbound_connection_to_a_classical_server_falls_back_under_pq_first(
 }
 
 #[tokio::test]
+async fn a_pq_first_client_agrees_x25519_with_a_classical_server_that_accepts_p384() {
+    let (cert, key, roots) = certificate();
+    let (port, _results) = server(classical_server(cert, key), "test-classical-p384").await;
+    // The client's X25519 key share is taken as sent: no HelloRetryRequest for P-384.
+    assert_eq!(
+        connect_kind(client_config(KeyExchange::PqFirst, roots), port)
+            .await
+            .unwrap(),
+        (NamedGroup::X25519, rustls::HandshakeKind::Full)
+    );
+}
+
+#[tokio::test]
 async fn an_outbound_connection_to_a_classical_server_is_refused_under_pq_only() {
     let (cert, key, roots) = certificate();
     let (port, _results) = server(classical_server(cert, key), "test-classical-b").await;
@@ -288,8 +309,7 @@ fn each_mode_names_its_groups_and_versions() {
         [
             NamedGroup::X25519MLKEM768,
             NamedGroup::X25519,
-            NamedGroup::secp256r1,
-            NamedGroup::secp384r1
+            NamedGroup::secp256r1
         ]
     );
     assert_eq!(KeyExchange::PqOnly.versions(), [&rustls::version::TLS13]);

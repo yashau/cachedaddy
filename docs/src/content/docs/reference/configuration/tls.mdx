@@ -103,7 +103,7 @@ See [TLS and listeners](/network/tls), [ACME](/network/acme) and [post-quantum k
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `key_exchange` | string | `"pq-first"` | `pq-first`: X25519MLKEM768 first, classical groups for a server without it, each fallback counted and warned of once per host. `pq-only`: a server without X25519MLKEM768 is refused. |
+| `key_exchange` | string | `"pq-first"` | `pq-first`: X25519MLKEM768 first, then X25519 and P-256 for a server without it (not P-384, which a server may prefer and retry the client into; see [post-quantum key exchange](/network/post-quantum)), each fallback counted and warned of once per host. `pq-only`: a server without X25519MLKEM768 is refused. Either way a refusal is counted. |
 
 ## internal
 
