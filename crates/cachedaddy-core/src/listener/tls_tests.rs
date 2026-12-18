@@ -90,16 +90,24 @@ async fn handshake(
     server: &Running,
     config: rustls::ClientConfig,
 ) -> io::Result<rustls::NamedGroup> {
+    Ok(handshake_kind(server, config).await?.0)
+}
+
+/// A handshake with `config` to `server`: the group the client's session agreed and the kind of
+/// handshake (whether the server asked for another key share first), or the error.
+async fn handshake_kind(
+    server: &Running,
+    config: rustls::ClientConfig,
+) -> io::Result<(rustls::NamedGroup, rustls::HandshakeKind)> {
     let tcp = TcpStream::connect(server.local).await.unwrap();
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
     let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
     let stream = connector.connect(name, tcp).await?;
-    Ok(stream
-        .get_ref()
-        .1
-        .negotiated_key_exchange_group()
-        .unwrap()
-        .name())
+    let session = stream.get_ref().1;
+    Ok((
+        session.negotiated_key_exchange_group().unwrap().name(),
+        session.handshake_kind().unwrap(),
+    ))
 }
 
 /// The value of the series of `name` whose labels include each of `labels`.
@@ -162,8 +170,11 @@ async fn a_default_listener_refuses_and_counts_a_tls12_only_client() {
 #[tokio::test]
 async fn a_pq_first_listener_takes_a_classical_client() {
     let (server, roots) = start("tls-pq-first", Some(KeyExchange::PqFirst));
-    let group = handshake(&server, classical(roots)).await.unwrap();
-    assert_eq!(group, rustls::NamedGroup::X25519);
+    // The client's X25519 key share is taken as sent: no HelloRetryRequest for another group.
+    assert_eq!(
+        handshake_kind(&server, classical(roots)).await.unwrap(),
+        (rustls::NamedGroup::X25519, rustls::HandshakeKind::Full)
+    );
     let counts = cachedaddy_tls::ServerHandshakes::for_listener("tls-pq-first");
     eventually(|| counts.with_group("X25519") == 1).await;
     assert_eq!(counts.refused(), 0);
@@ -177,6 +188,24 @@ async fn a_pq_first_listener_takes_a_classical_client() {
         Some(1),
         "{text}"
     );
+}
+
+#[tokio::test]
+async fn a_pq_first_listener_refuses_and_counts_a_p384_only_client() {
+    let (server, roots) = start("tls-pq-first-p384", Some(KeyExchange::PqFirst));
+    let mut provider = cachedaddy_tls::provider(KeyExchange::PqFirst);
+    provider
+        .kx_groups
+        .retain(|group| group.name() == rustls::NamedGroup::secp384r1);
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let error = handshake(&server, config).await.unwrap_err();
+    assert!(error.to_string().contains("HandshakeFailure"), "{error}");
+    let counts = cachedaddy_tls::ServerHandshakes::for_listener("tls-pq-first-p384");
+    eventually(|| counts.refused() == 1).await;
 }
 
 #[tokio::test]

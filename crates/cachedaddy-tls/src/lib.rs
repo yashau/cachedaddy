@@ -9,7 +9,8 @@
 //!
 //! - [`KeyExchange`] says which groups a configuration offers or accepts: `pq-only`
 //!   (X25519MLKEM768 alone, so TLS 1.3 only) or `pq-first` (X25519MLKEM768, then X25519, P-256
-//!   and P-384). Listeners default to `pq-only`, outbound clients to `pq-first` ([`outbound`]).
+//!   and, for clients alone, P-384: [`KeyExchange::server_groups`] says why). Listeners default
+//!   to `pq-only`, outbound clients to `pq-first` ([`outbound`]).
 //! - [`cipher_suites`] are aws-lc-rs's, AES-GCM from whichever library is faster on the CPU
 //!   ([`AesGcm`]).
 //! - [`ServerHandshakes`] counts a listener's handshakes by group, and those refused for want of
@@ -54,7 +55,8 @@ pub enum KeyExchange {
     /// X25519MLKEM768 alone, over TLS 1.3 (the group exists only there): a peer without it
     /// fails the handshake.
     PqOnly,
-    /// X25519MLKEM768 first, then the classical X25519, P-256 and P-384 for a peer without it.
+    /// X25519MLKEM768 first, then the classical X25519 and P-256 for a peer without it, and
+    /// P-384 too when offering (a client).
     PqFirst,
 }
 
@@ -68,7 +70,7 @@ impl KeyExchange {
         }
     }
 
-    /// The groups, in preference order.
+    /// The groups a client offers, in preference order.
     #[must_use]
     pub fn groups(self) -> Vec<&'static dyn SupportedKxGroup> {
         match self {
@@ -78,6 +80,23 @@ impl KeyExchange {
                 kx_group::X25519,
                 kx_group::SECP256R1,
                 kx_group::SECP384R1,
+            ],
+        }
+    }
+
+    /// The groups a server accepts. `pq-first` leaves out P-384: rustls's server chooses the
+    /// group by a fixed rank of its own, P-384 above X25519 and P-256, whatever the order here
+    /// or the client's. A classical client sends an X25519 key share, so a server that accepted
+    /// P-384 would answer it with a `HelloRetryRequest` (a round trip more) and a slower exchange.
+    /// Without P-384 the client's order decides, and its X25519 share is taken as it is.
+    #[must_use]
+    pub fn server_groups(self) -> Vec<&'static dyn SupportedKxGroup> {
+        match self {
+            Self::PqOnly => vec![kx_group::X25519MLKEM768],
+            Self::PqFirst => vec![
+                kx_group::X25519MLKEM768,
+                kx_group::X25519,
+                kx_group::SECP256R1,
             ],
         }
     }
@@ -112,13 +131,22 @@ impl std::fmt::Display for KeyExchange {
     }
 }
 
-/// aws-lc-rs's provider with `kx`'s groups and [`cipher_suites`]. Its signature algorithms and
-/// randomness are the provider's own. Every configuration, listener or client, starts here.
+/// aws-lc-rs's provider with the groups `kx` offers as a client ([`KeyExchange::groups`]) and
+/// [`cipher_suites`]. Its signature algorithms and randomness are the provider's own. Every
+/// client configuration starts here; a listener's starts at [`server_provider`].
 #[must_use]
 pub fn provider(kx: KeyExchange) -> CryptoProvider {
     let mut provider = aws_lc_rs::default_provider();
     provider.kx_groups = kx.groups();
     provider.cipher_suites = cipher_suites();
+    provider
+}
+
+/// [`provider`]`(kx)` with the groups `kx` accepts as a server ([`KeyExchange::server_groups`]).
+#[must_use]
+pub fn server_provider(kx: KeyExchange) -> CryptoProvider {
+    let mut provider = provider(kx);
+    provider.kx_groups = kx.server_groups();
     provider
 }
 
@@ -218,15 +246,15 @@ pub fn cipher_suites_with(aes: AesGcm) -> Vec<rustls::SupportedCipherSuite> {
         .collect()
 }
 
-/// A server configuration on [`provider`]`(kx)` and `kx`'s protocol versions, to be given its
-/// client verification and certificate.
+/// A server configuration on [`server_provider`]`(kx)` and `kx`'s protocol versions, to be given
+/// its client verification and certificate.
 ///
 /// # Panics
 ///
 /// Never: aws-lc-rs supports every version either mode names.
 #[must_use]
 pub fn server_builder(kx: KeyExchange) -> ConfigBuilder<ServerConfig, WantsVerifier> {
-    ServerConfig::builder_with_provider(Arc::new(provider(kx)))
+    ServerConfig::builder_with_provider(Arc::new(server_provider(kx)))
         .with_protocol_versions(kx.versions())
         .expect("aws-lc-rs supports TLS 1.2 and 1.3")
 }

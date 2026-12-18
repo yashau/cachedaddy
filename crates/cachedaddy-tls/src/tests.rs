@@ -66,7 +66,9 @@ async fn server(
     (port, rx)
 }
 
-/// A classical server: X25519, P-256 and P-384, no ML-KEM.
+/// A classical server: X25519 and P-256, no ML-KEM. Not P-384: rustls's server ranks it above
+/// X25519 whatever the client's order, so it would retry the client into P-384, and the group
+/// agreed would be the server library's choice, not the fallback the client offers first.
 fn classical_server(
     cert: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
@@ -74,7 +76,6 @@ fn classical_server(
     rustls::ServerConfig::builder_with_provider(Arc::new(only(&[
         kx_group::X25519,
         kx_group::SECP256R1,
-        kx_group::SECP384R1,
     ])))
     .with_safe_default_protocol_versions()
     .unwrap()
@@ -290,6 +291,21 @@ fn each_mode_names_its_groups_and_versions() {
             NamedGroup::X25519,
             NamedGroup::secp256r1,
             NamedGroup::secp384r1
+        ]
+    );
+    let names = |kx: KeyExchange| {
+        kx.server_groups()
+            .iter()
+            .map(|g| g.name())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(KeyExchange::PqOnly), [NamedGroup::X25519MLKEM768]);
+    assert_eq!(
+        names(KeyExchange::PqFirst),
+        [
+            NamedGroup::X25519MLKEM768,
+            NamedGroup::X25519,
+            NamedGroup::secp256r1
         ]
     );
     assert_eq!(KeyExchange::PqOnly.versions(), [&rustls::version::TLS13]);

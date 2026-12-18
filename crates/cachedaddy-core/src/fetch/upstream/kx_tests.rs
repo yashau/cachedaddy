@@ -101,8 +101,11 @@ async fn upstream(
     (address, roots)
 }
 
-const CLASSICAL: [&dyn rustls::crypto::SupportedKxGroup; 3] =
-    [kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1];
+/// A classical upstream's groups. Not P-384: rustls's server ranks it above X25519 whatever the
+/// client's order, so an upstream accepting it retries the client into P-384, and the group
+/// counted would be the upstream library's choice, not the fallback the client offers first.
+const CLASSICAL: [&dyn rustls::crypto::SupportedKxGroup; 2] =
+    [kx_group::X25519, kx_group::SECP256R1];
 
 async fn get(client: &Client, fetch: Fetch, url: &str) -> std::result::Result<u16, String> {
     let route = route(fetch);
