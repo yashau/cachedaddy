@@ -34,6 +34,10 @@
 #             `pip install --require-hashes` of `name @ <old url>` lines, cold then warm: the
 #             warm run fetches nothing upstream, and the old URLs are what the clients asked for.
 #             Pins its own python and uv, so it needs no `client`.
+#   large     on an empty store, E2E_PYPI_LARGE_FILE of E2E_PYPI_LARGE_PROJECT, a wheel above
+#             fetch.parts_above (64 MiB by default): fetched in parts (the server's log says so),
+#             its bytes hashing to the index's SHA-256, and a second request a hit. Needs no
+#             `client`.
 #   stop      stops the unit and uninstalls it: data, configuration, binary, user.
 # Needs sudo on the server, mise and pipx on the client. Usage: pypi.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
@@ -68,6 +72,9 @@ PATHS_SET=${E2E_PYPI_PATHS_SET:-requests==2.32.5}
 LEGACY_SET=${E2E_PYPI_LEGACY_SET:-requests==2.32.5}
 LEGACY_FLAT_SET=${E2E_PYPI_LEGACY_FLAT_SET:-filelock==4.2.4 typing-extensions==4.16.0}
 LEGACY_LOCAL=${E2E_PYPI_LEGACY_LOCAL:-torchvision-0.29.1%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl}
+# What `large` fetches: a wheel of about 69 MB, above the default fetch.parts_above.
+LARGE_PROJECT=${E2E_PYPI_LARGE_PROJECT:-pymupdf}
+LARGE_FILE=${E2E_PYPI_LARGE_FILE:-pymupdf-2.3-cp311-abi3-manylinux_2_28_x86_64.whl}
 DATA=/var/lib/$E2E_UNIT
 
 upstream_fetches() { # <cache>: upstream requests so far
@@ -611,6 +618,48 @@ EOF
         done
       done
     done
+    ;;
+
+  large)
+    fresh_store
+    since=$(server_now)
+    on_client "$BASE" "$LARGE_PROJECT" "$LARGE_FILE" <<'EOF'
+set -uo pipefail
+base=$1 project=$2 file=$3
+work=$(mktemp -d -p "$HOME")
+cd "$work" || exit 1
+accept='application/vnd.pypi.simple.v1+json'
+curl -fsS -H "Accept: $accept" "$base/pypi/simple/$project/" -o page.json || exit 1
+url=$(jq -r --arg f "$file" '.files[] | select(.filename == $f) | .url' page.json)
+want=$(jq -r --arg f "$file" '.files[] | select(.filename == $f) | .hashes.sha256' page.json)
+fail=0
+if [ -z "$url" ] || [ -z "$want" ]; then echo "  $file is not on the page"; fail=1; fi
+for try in cold warm; do
+  [ "$fail" = 0 ] || break
+  curl -sS -D head.txt "$url" -o file.whl || { echo "  $try: the download failed"; fail=1; }
+  got=$(sha256sum file.whl | cut -d' ' -f1)
+  echo "  $try: $(stat -c %s file.whl) bytes, sha256 $got;" \
+    "$(grep -i '^cache-status:' head.txt | tr -d '\r')"
+  [ "$got" = "$want" ] || { echo "  $try: not the index's sha256 $want"; fail=1; }
+done
+grep -qi '^cache-status:.*hit' head.txt || { echo "  warm: not a hit"; fail=1; }
+for f in page.json head.txt file.whl; do rm -f -- "$f"; done
+rmdir -- "$work"
+exit "$fail"
+EOF
+    check $? "pypi: $LARGE_FILE served whole, hashing to the index's sha256, then a hit"
+    on_server "$E2E_UNIT" "$since" <<'EOF'
+journalctl -u "$1" --since "$2" -o cat --no-pager | grep '^{' |
+  jq -c 'select(.fields.message? // "" | test("in parts|validator|changed upstream|a part"))
+    | {level, message: .fields.message, key: .fields.key, size: .fields.size,
+       connections: .fields.connections, reason: .fields.reason}' >parts.log
+cat parts.log
+grep -q '"fetching in parts"' parts.log && ! grep -q '"level":"WARN"' parts.log
+status=$?
+rm -- parts.log
+exit "$status"
+EOF
+    check $? "pypi: $LARGE_FILE fetched in parts, with no part failing"
     ;;
 
   stop)

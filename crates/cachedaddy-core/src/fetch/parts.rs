@@ -14,18 +14,28 @@
 //! the first answer's, the bytes so far being the same; anything else that says the object
 //! changed fails the fetch, since clients already have bytes of the old one (R17).
 //!
+//! An object whose digest is known before the fetch (the plan's, the request's, the answer's
+//! fields') is pinned by it instead: its parts are asked without `If-Range`, and a part (or a
+//! whole answer of its length) under another validator is taken, since the assembled object
+//! is checked against that digest before any client gets its last byte or anything is stored.
+//! Some upstreams' servers hold copies of one object under different validators. Either way, an
+//! object whose fetch in parts met another validator is fetched whole the next time
+//! ([`Drifted`]): a whole fetch reads one copy.
+//!
 //! Below the blob store's disk's free-space floor the parts stop: the rest of the object, from
 //! the end of the contiguous prefix, is asked in one range and relayed to the waiting clients
 //! through memory as it arrives ([`super::tail`]), hashed as it passes; nothing is stored.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Poll;
 
 use bytes::Bytes;
-use cachedaddy_api::{Checksum, Method};
+use cachedaddy_api::{Checksum, EntryKey, Method};
 use http::{HeaderMap, StatusCode, Uri, header};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
@@ -40,8 +50,37 @@ use super::{AbortOnDrop, FETCH_BUFFER, Hashes, Inner, Job};
 use crate::reserve::BelowFloor;
 use crate::settings;
 
+mod whole;
+
 /// How many times one part is asked at most, its first try included.
 const PART_ATTEMPTS: u32 = 3;
+
+/// How many objects [`Drifted`] remembers at most; past that it starts again.
+const DRIFTED_MAX: usize = 1024;
+
+/// The objects whose last fetch in parts met a part under another validator, fetched whole the
+/// next time: an upstream whose servers hold copies of an object under different validators
+/// fails every fetch in parts of it that has no known digest, but not a whole one.
+#[derive(Debug, Default)]
+pub(super) struct Drifted(Mutex<HashSet<EntryKey>>);
+
+impl Drifted {
+    fn note(&self, key: &EntryKey) {
+        let mut keys = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if keys.len() >= DRIFTED_MAX {
+            keys.clear();
+        }
+        keys.insert(key.clone());
+    }
+
+    /// Whether `key` was noted, forgetting it: it is fetched whole once.
+    fn take(&self, key: &EntryKey) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(key)
+    }
+}
 
 /// What an upstream's first answer says of an object it can serve in parts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -239,6 +278,11 @@ struct Object<'a> {
     upstream: usize,
     /// Each part's progress: (part, bytes).
     progress: mpsc::UnboundedSender<(usize, u64)>,
+    /// Whether a digest known before the fetch pins the object's bytes: its parts are asked
+    /// without `If-Range`, and taken under another validator.
+    pinned: bool,
+    /// Whether a part came under another validator (and was taken: `pinned`).
+    drifted: AtomicBool,
 }
 
 /// One step of the fetch's loop.
@@ -292,8 +336,8 @@ impl Inner {
 
     /// Reads the body `answer` begins into `spool`: in parts when it is large and its upstream
     /// offers ranges (R20), over as many connections as the memory cap has room for besides
-    /// this one; otherwise whole ([`Inner::fetch_whole`]). Its hashes and length, or why it
-    /// failed (logged).
+    /// this one, unless its last fetch in parts met another validator ([`Drifted`]); otherwise
+    /// whole ([`Inner::fetch_whole`]). Its hashes and length, or why it failed (logged).
     pub(super) async fn fetch_body(
         &self,
         flight: &Arc<Flight>,
@@ -303,7 +347,16 @@ impl Inner {
         expected: (&[Checksum], bool),
         publish: bool,
     ) -> Result<(Hashes, u64), String> {
-        let shape = publish.then(|| eligible(job, &answer)).flatten();
+        let shape = publish
+            .then(|| eligible(job, &answer))
+            .flatten()
+            .filter(|_| {
+                let drifted = self.drifted.take(&job.key);
+                if drifted {
+                    info!(cache = %job.route.name, key = %job.key.key, "its last fetch in parts met another validator; fetching it whole");
+                }
+                !drifted
+            });
         let reserved = shape
             .as_ref()
             .map_or_else(Vec::new, |_| self.reserve_parts(&job.route.fetch));
@@ -341,6 +394,7 @@ impl Inner {
     ) -> Result<(Hashes, u64), String> {
         let route = &job.route;
         let size = shape.size;
+        let pinned = !expected.is_empty();
         let mut progress = Progress::new(size, shape.part);
         info!(
             cache = %route.name,
@@ -365,6 +419,8 @@ impl Inner {
             url: answer.url.clone(),
             upstream: answer.upstream,
             progress: landed,
+            pinned,
+            drifted: AtomicBool::new(false),
         };
         let mut running: Vec<Running<'_>> = vec![Box::pin(object.part(self, 0, Some(answer)))];
         let mut queued = 1;
@@ -423,11 +479,15 @@ impl Inner {
         // The parts still running are stopped; what they wrote is recorded.
         drop(running);
         let (url, upstream) = (object.url.clone(), object.upstream);
+        let drifted = object.drifted.load(Ordering::Relaxed);
         drop(object);
         while let Ok((index, len)) = landing.try_recv() {
             progress.record(index, len);
         }
         publish(progress.prefix());
+        if drifted {
+            self.drifted.note(&job.key);
+        }
         if below_floor {
             // The rest in one range, in order, relayed through memory and hashed as it passes,
             // after the prefix already spooled.
@@ -458,6 +518,8 @@ impl Inner {
                 url,
                 upstream,
                 progress: landed,
+                pinned,
+                drifted: AtomicBool::new(false),
             };
             let mut relayed = at;
             let ended = {
@@ -477,6 +539,9 @@ impl Inner {
                 relayed += len;
             }
             publish(relayed);
+            if rest.drifted.load(Ordering::Relaxed) {
+                self.drifted.note(&job.key);
+            }
             return match ended {
                 Ok(()) => Ok((hashes, size)),
                 Err(PartError::Changed(reason) | PartError::Failed(reason)) => Err(reason),
@@ -487,51 +552,32 @@ impl Inner {
             };
         }
         if let Some(whole) = ended? {
-            // Another answer for the object as it was: carry on with it from byte 0, rewriting
-            // the same bytes, and serve past the prefix as it passes it.
-            if !shape.validator.names(&whole.headers) || length(&whole.headers) != Some(size) {
+            // Another answer for the object as it was: carry on with it from byte 0, and serve
+            // past the prefix as it passes it. A pinned object's may come under another
+            // validator (its digest decides); anything else's must be the first answer's.
+            let same = shape.validator.names(&whole.headers);
+            if !same {
+                self.drifted.note(&job.key);
+            }
+            if !(same || pinned) || length(&whole.headers) != Some(size) {
                 warn!(cache = %route.name, key = %job.key.key, "a part was answered with another object; the fetch fails");
                 return Err("the object changed upstream during the fetch".to_owned());
             }
+            if !same {
+                info!(cache = %route.name, key = %job.key.key, "a part was answered whole under another validator; the object's known digest decides");
+            }
             info!(cache = %route.name, key = %job.key.key, "upstream answered a part whole; fetching the rest whole");
-            // Hashed as it arrives, in order from byte 0: past the floor the spool's tail is in
-            // memory, which the hasher could not read back.
             drop(hashing);
-            let mut hashes = Hashes::new(expected, super::every_algorithm(job, all));
-            let mut body = whole.into_stream(&self.metrics);
-            let mut written = 0u64;
-            while let Some(chunk) = next(&mut body).await {
-                let chunk = chunk.map_err(|error| {
-                    warn!(cache = %route.name, key = %job.key.key, %error, "upstream body failed");
-                    error.to_string()
-                })?;
-                let len = chunk.len() as u64;
-                if written + len > size {
-                    return Err(format!("more than the {size} bytes upstream declared"));
-                }
-                hashes.update(&chunk);
-                // The same bytes as the prefix spooled already: only what lies past it is
-                // written.
-                let have = progress.prefix();
-                if written + len > have {
-                    let skip = have.saturating_sub(written);
-                    let piece = chunk.slice(usize::try_from(skip).unwrap_or(0)..);
-                    self.stream_write(route, spool, written + skip, piece, true)
-                        .await
-                        .map_err(|error| {
-                            self.spool_failed(route, &error, "cannot write the spool");
-                            format!("cannot spool: {error}")
-                        })?;
-                }
-                written += len;
-                publish(written.max(progress.prefix()));
-            }
-            if written != size {
-                return Err(format!(
-                    "{written} bytes arrived, not the {size} upstream declared"
-                ));
-            }
-            return Ok((hashes, size));
+            return self
+                .rest_whole(
+                    job,
+                    *whole,
+                    spool,
+                    (progress.prefix(), size),
+                    (expected, all),
+                    &mut publish,
+                )
+                .await;
         } else if progress.prefix() != size {
             return Err(format!(
                 "{} bytes arrived, not the {size} upstream declared",
@@ -564,7 +610,8 @@ impl Object<'_> {
     }
 
     /// Asks for the bytes `from..end` of the object and checks the answer is that range of it:
-    /// the answer, or why not and whether asking again may help.
+    /// the answer, or why not and whether asking again may help. A pinned object's range is
+    /// asked without `If-Range`, and taken under another validator (noted, and logged once).
     async fn ask(&self, inner: &Inner, from: u64, end: u64) -> Result<Answer, Asked> {
         let request = self.job.plan.upstreams.get(self.upstream).ok_or_else(|| {
             Asked::Stop(PartError::Failed(
@@ -581,7 +628,16 @@ impl Object<'_> {
             accept_encoding: "identity",
             authorization: None,
             at: Some(&self.url),
-            range: Some((&range, self.shape.validator.value())),
+            // An upstream that honours `If-Range` would answer a copy under another validator
+            // whole; a pinned object's digest decides instead.
+            range: Some((
+                &range,
+                if self.pinned {
+                    ""
+                } else {
+                    self.shape.validator.value()
+                },
+            )),
             group: self.job.plan.group.as_deref(),
         };
         match inner.client.held_send(call).await {
@@ -594,9 +650,15 @@ impl Object<'_> {
                     ))));
                 }
                 if !self.shape.validator.names(&answer.headers) {
-                    return Err(Asked::Stop(PartError::Changed(
-                        "a part was answered with another validator".to_owned(),
-                    )));
+                    let first = !self.drifted.swap(true, Ordering::Relaxed);
+                    if !self.pinned {
+                        return Err(Asked::Stop(PartError::Changed(
+                            "a part was answered with another validator".to_owned(),
+                        )));
+                    }
+                    if first {
+                        info!(cache = %self.job.route.name, key = %self.job.key.key, "a part was answered under another validator; the object's known digest decides");
+                    }
                 }
                 Ok(answer)
             }
@@ -778,116 +840,4 @@ enum Asked {
 }
 
 #[cfg(test)]
-mod tests {
-    use cachedaddy_api::ByteSize;
-    use http::{HeaderMap, HeaderValue};
-
-    use super::{Progress, Shape, Validator, content_range, shape};
-    use crate::settings::Fetch;
-
-    fn headers(fields: &[(&'static str, &str)]) -> HeaderMap {
-        let mut map = HeaderMap::new();
-        for (name, value) in fields {
-            map.append(*name, HeaderValue::from_str(value).unwrap());
-        }
-        map
-    }
-
-    fn fetch() -> Fetch {
-        Fetch {
-            parts: 4,
-            part_size: ByteSize(1 << 20),
-            parts_above: ByteSize(4 << 20),
-            ..Fetch::default()
-        }
-    }
-
-    #[test]
-    fn an_object_is_fetched_in_parts_only_when_large_ranged_and_validated() {
-        let big = (8u64 << 20).to_string();
-        let ranged = |extra: &[(&'static str, &str)]| {
-            let mut fields = vec![("content-length", big.as_str()), ("accept-ranges", "bytes")];
-            fields.extend_from_slice(extra);
-            headers(&fields)
-        };
-        assert_eq!(
-            shape(&fetch(), &ranged(&[("etag", "\"v1\"")])),
-            Some(Shape {
-                size: 8 << 20,
-                validator: Validator::ETag("\"v1\"".to_owned()),
-                part: 1 << 20,
-            })
-        );
-        // A weak ETag cannot go in If-Range: Last-Modified instead, or nothing.
-        let date = "Sun, 29 Nov 2026 10:00:00 GMT";
-        assert_eq!(
-            shape(
-                &fetch(),
-                &ranged(&[("etag", "W/\"v1\""), ("last-modified", date)])
-            )
-            .map(|s| s.validator),
-            Some(Validator::LastModified(date.to_owned()))
-        );
-        assert_eq!(shape(&fetch(), &ranged(&[("etag", "W/\"v1\"")])), None);
-        assert_eq!(shape(&fetch(), &ranged(&[])), None, "no validator");
-        // No ranges offered, or another unit.
-        let plain = headers(&[("content-length", &big), ("etag", "\"v1\"")]);
-        assert_eq!(shape(&fetch(), &plain), None);
-        let none = ranged(&[("etag", "\"v1\""), ("accept-ranges", "none")]);
-        assert!(shape(&fetch(), &none).is_some(), "bytes is among them");
-        let only_none = headers(&[
-            ("content-length", &big),
-            ("accept-ranges", "none"),
-            ("etag", "\"v1\""),
-        ]);
-        assert_eq!(shape(&fetch(), &only_none), None);
-        // Coded, or no length.
-        assert_eq!(
-            shape(
-                &fetch(),
-                &ranged(&[("etag", "\"v1\""), ("content-encoding", "gzip")])
-            ),
-            None
-        );
-        let unsized_ = headers(&[("accept-ranges", "bytes"), ("etag", "\"v1\"")]);
-        assert_eq!(shape(&fetch(), &unsized_), None);
-        // Too small, or parts turned off.
-        let small = headers(&[
-            ("content-length", "4194303"),
-            ("accept-ranges", "bytes"),
-            ("etag", "\"v1\""),
-        ]);
-        assert_eq!(shape(&fetch(), &small), None);
-        let whole = Fetch {
-            parts: 1,
-            ..fetch()
-        };
-        assert_eq!(shape(&whole, &ranged(&[("etag", "\"v1\"")])), None);
-    }
-
-    #[test]
-    fn content_ranges_parse() {
-        let parsed = |value| content_range(&headers(&[("content-range", value)]));
-        assert_eq!(parsed("bytes 0-9/100"), Some((0, 9, 100)));
-        assert_eq!(parsed("bytes 10-19/20"), Some((10, 19, 20)));
-        assert_eq!(parsed("bytes 0-9/*"), None, "a length is needed");
-        assert_eq!(parsed("bytes */100"), None);
-        assert_eq!(parsed("items 0-9/100"), None);
-    }
-
-    #[test]
-    fn the_prefix_grows_only_as_parts_join_up() {
-        let mut progress = Progress::new(25, 10);
-        assert_eq!(progress.parts(), 3);
-        assert_eq!(progress.span(2), (20, 25));
-        progress.record(1, 10);
-        progress.record(2, 3);
-        assert_eq!(progress.prefix(), 0, "nothing from byte 0 yet");
-        progress.record(0, 4);
-        assert_eq!(progress.prefix(), 4);
-        progress.record(0, 6);
-        assert_eq!(progress.prefix(), 23, "parts 0 and 1, and part 2's start");
-        progress.record(2, 2);
-        assert_eq!(progress.prefix(), 25);
-    }
-}
+mod tests;

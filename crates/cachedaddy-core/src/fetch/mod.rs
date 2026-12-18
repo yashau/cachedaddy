@@ -281,6 +281,8 @@ struct Inner {
     metrics: CacheMetrics,
     /// Upstream hosts' failures warned of, per cache.
     warned: Warned,
+    /// The objects to fetch whole next time, not in parts ([`parts::Drifted`]).
+    drifted: parts::Drifted,
     stop: tokio::sync::Notify,
     /// How many leases of stopped fetches are being released on tasks of their own.
     releasing: watch::Sender<usize>,
@@ -348,6 +350,7 @@ impl Fetcher {
             spool: options.spool,
             metrics: metrics.cache.clone(),
             warned: Warned::default(),
+            drifted: parts::Drifted::default(),
             stop: tokio::sync::Notify::new(),
             releasing: watch::Sender::new(0),
             derivations: tokio::sync::Semaphore::new(
