@@ -22,7 +22,7 @@
     "astro": "7.4.14",
     "clsx": "2.1.1",
     "openapi-sampler": "1.7.11",
-    "satori": "0.63.2",
+    "satori": "0.64.3",
     "sharp": "0.35.6",
     "tailwind-merge": "3.7.3"
   },
@@ -35,7 +35,7 @@
     "tailwindcss": "4.3.5",
     "typescript": "7.0.2",
     "vite-plus": "1.9.0",
-    "wrangler": "4.170.0"
+    "wrangler": "4.171.0"
   },
   "engines": {
     "node": ">=22.23.4"
