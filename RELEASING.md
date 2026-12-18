@@ -33,7 +33,8 @@ The workflow refuses a tag before building anything unless all of these hold:
    ```
 
 3. Pushing the tag starts **Release** (`release.yml`):
-   - `version` checks the tag;
+   - `version` checks the tag against the remote's tags (`git ls-remote`, three tries). If the
+     runner cannot reach GitHub, it fails with no verdict on the tag: re-run the job;
    - `gate` runs the whole gate (ci.yml) on the tagged commit;
    - `build` builds the binaries for `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`
      with `cargo auditable` on Ubuntu 22.04 (so glibc 2.35 or newer), on each architecture's own

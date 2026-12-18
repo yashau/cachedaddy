@@ -459,8 +459,13 @@ jobs:
           mise run bench:insn "$BASE" || status=$?
           if [ "$status" = 1 ]; then
             # Read now, not from the event, so that labelling the pull request and re-running
-            # this job is enough.
-            if gh api "repos/$REPOSITORY/pulls/$PR" --jq '.labels[].name' | grep -qx insn-regression-accepted; then
+            # this job is enough. Read apart from the grep, so that a failing gh fails the step
+            # as itself, not as a missing label.
+            if ! labels=$(gh api "repos/$REPOSITORY/pulls/$PR" --jq '.labels[].name'); then
+              echo "::error::Could not read the pull request's labels (gh api failed above), so whether the rise is accepted is unknown. Re-run the job."
+              exit 1
+            fi
+            if grep -qx insn-regression-accepted <<< "$labels"; then
               echo "A rise past the threshold, accepted by the insn-regression-accepted label." | tee -a "$GITHUB_STEP_SUMMARY"
               status=0
             else
