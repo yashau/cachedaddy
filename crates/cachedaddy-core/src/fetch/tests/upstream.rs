@@ -14,8 +14,8 @@ use crate::fetch::coding::Coding;
 use crate::fetch::stream::unfold;
 
 use super::{
-    EXPLAINED, Seen, UpstreamState, coded_answer, data_body, encoded, gated_body, hex, min_age,
-    parts, ratelimit, reply, text,
+    EXPLAINED, Seen, UpstreamState, coded_answer, data_body, drift, encoded, gated_body, hex,
+    min_age, parts, ratelimit, reply, text,
 };
 
 #[expect(clippy::too_many_lines, reason = "one arm per fake upstream path")]
@@ -327,6 +327,7 @@ pub(super) async fn upstream_answer(
             reply(200, &[], data_body(len, Some(Arc::clone(&state))))
         }
         ["ranged", mode, len] => parts::ranged(&state, headers, mode, len.parse().unwrap()),
+        ["drift", mode, len] => drift::drift(headers, mode, len.parse().unwrap()),
         ["chunked", len] => {
             let len: u64 = len.parse().unwrap();
             reply(200, &[], data_body(len, None))

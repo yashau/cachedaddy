@@ -44,7 +44,7 @@ fn slice(len: u64, first: u64, last: u64) -> Bytes {
     Bytes::copy_from_slice(&all[usize::try_from(first).unwrap()..=usize::try_from(last).unwrap()])
 }
 
-fn range(headers: &HeaderMap) -> Option<(u64, u64)> {
+pub(crate) fn range(headers: &HeaderMap) -> Option<(u64, u64)> {
     let value = headers
         .get("range")?
         .to_str()
