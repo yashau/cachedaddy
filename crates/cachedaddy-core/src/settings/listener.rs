@@ -142,8 +142,9 @@ pub struct Tls {
     pub certificate: Option<String>,
     /// The key exchange clients must offer: `pq-only` (the default: X25519MLKEM768, over TLS
     /// 1.3; a client without it fails the handshake) or `pq-first` (X25519MLKEM768 for clients
-    /// that offer it, else X25519, P-256 or P-384, and TLS 1.2), the escape hatch for clients
-    /// whose TLS library has no ML-KEM yet.
+    /// that offer it, else X25519 or P-256, and TLS 1.2; not P-384, which rustls's server would
+    /// prefer and retry a classical client into), the escape hatch for clients whose TLS library
+    /// has no ML-KEM yet.
     #[serde(default = "pq_only")]
     pub key_exchange: KeyExchange,
     /// Whether an HTTP/1.1 connection's records go to the kernel after the handshake (Linux's

@@ -30,9 +30,17 @@ modules.
 - `pq-only` (the default): X25519MLKEM768 alone, over TLS 1.3 (the group exists only there). A
   client that offers no X25519MLKEM768, or TLS 1.2 alone, fails the handshake
   (`handshake_failure` or `protocol_version`) and is counted.
-- `pq-first`: X25519MLKEM768 for clients that offer it, else X25519, P-256 or P-384, and TLS 1.2
+- `pq-first`: X25519MLKEM768 for clients that offer it, else X25519 or P-256, and TLS 1.2
   too: the escape hatch for clients whose TLS library has no ML-KEM yet (see the table below).
-  The client's preference decides among groups both offer, as TLS 1.3 says.
+  The client's preference decides between X25519 and P-256, as TLS 1.3 says.
+
+  `pq-first` leaves P-384 out on purpose. rustls's server chooses the group by a fixed rank of
+  its own, P-384 above X25519 and P-256, whatever the client prefers. A classical client sends
+  its key share for X25519, so a listener that accepted P-384 would answer it with a
+  HelloRetryRequest asking for a P-384 share: a round trip more on every new connection, and a
+  slower exchange. Without P-384 the client's X25519 share is taken as sent. Every TLS library
+  that offers P-384 offers X25519 or P-256 too; a client configured to offer P-384 alone is
+  refused and counted.
 
 ```toml
 [[listener]]
@@ -71,8 +79,10 @@ hosts = ["pypi.cache.example.org"]
 fetch.upstreams."https://files.pythonhosted.org" = { key_exchange = "pq-only" }
 ```
 
-A pq-first client sends key shares for X25519MLKEM768 and for X25519 (the hybrid's own X25519
-half, so no second key is made), so a classical server answers without a retry. Each outbound
+A pq-first client offers X25519, P-256 and P-384 after X25519MLKEM768 and sends key shares for
+X25519MLKEM768 and for X25519 (the hybrid's own X25519 half, so no second key is made), so a
+classical server that takes X25519 answers without a retry. A server that ranks P-384 first, as
+rustls's does, asks for a P-384 share in a retry; the fallback is counted under `secp384r1`. Each outbound
 handshake is counted in `cachedaddy.tls.client.handshakes` by `client` (`upstream`, `s3`,
 `acme`, `dns-cloudflare`, `dns-acmedns`, `dns-route53`, `exporter`, `replica`, `jwt`), `host` and
 `group`: a classical `group` is a fallback, and the first per client and host is warned of
