@@ -74,10 +74,9 @@ fn start(name: &str, kx: Option<KeyExchange>) -> (Running, rustls::RootCertStore
 /// A client offering only the classical groups (X25519, P-256, P-384), as a TLS library
 /// without ML-KEM does.
 fn classical(roots: rustls::RootCertStore) -> rustls::ClientConfig {
+    use rustls::crypto::aws_lc_rs::kx_group;
     let mut provider = cachedaddy_tls::provider(KeyExchange::PqFirst);
-    provider
-        .kx_groups
-        .retain(|group| !cachedaddy_tls::is_post_quantum(group.name()));
+    provider.kx_groups = vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1];
     rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -194,9 +193,7 @@ async fn a_pq_first_listener_takes_a_classical_client() {
 async fn a_pq_first_listener_refuses_and_counts_a_p384_only_client() {
     let (server, roots) = start("tls-pq-first-p384", Some(KeyExchange::PqFirst));
     let mut provider = cachedaddy_tls::provider(KeyExchange::PqFirst);
-    provider
-        .kx_groups
-        .retain(|group| group.name() == rustls::NamedGroup::secp384r1);
+    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::SECP384R1];
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .unwrap()

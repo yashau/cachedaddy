@@ -142,9 +142,9 @@ pub struct Tls {
     pub certificate: Option<String>,
     /// The key exchange clients must offer: `pq-only` (the default: X25519MLKEM768, over TLS
     /// 1.3; a client without it fails the handshake) or `pq-first` (X25519MLKEM768 for clients
-    /// that offer it, else X25519 or P-256, and TLS 1.2; not P-384, which rustls's server would
-    /// prefer and retry a classical client into), the escape hatch for clients whose TLS library
-    /// has no ML-KEM yet.
+    /// that offer it, else X25519 or P-256, and TLS 1.2; not P-384, which a server may prefer
+    /// and retry a classical client into, so neither end uses it), the escape hatch for clients
+    /// whose TLS library has no ML-KEM yet.
     #[serde(default = "pq_only")]
     pub key_exchange: KeyExchange,
     /// Whether an HTTP/1.1 connection's records go to the kernel after the handshake (Linux's
@@ -177,9 +177,10 @@ const fn pq_only() -> KeyExchange {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Outbound {
-    /// `pq-first` (the default: X25519MLKEM768 offered first, classical groups for a server
-    /// without it, each such fallback counted and warned of once per host) or `pq-only` (a
-    /// server without X25519MLKEM768 is refused).
+    /// `pq-first` (the default: X25519MLKEM768 offered first, then X25519 and P-256 for a
+    /// server without it, not P-384, which a server may prefer and retry the client into; each
+    /// such fallback counted and warned of once per host) or `pq-only` (a server without
+    /// X25519MLKEM768 is refused).
     pub key_exchange: KeyExchange,
 }
 

@@ -703,7 +703,8 @@ fn tls(meter: &Meter) {
     meter
         .u64_observable_counter("cachedaddy.tls.client.refused")
         .with_description(
-            "Outbound TLS handshakes refused under pq-only: the server offers no X25519MLKEM768.",
+            "Outbound TLS handshakes refused for want of a shared group: the server offers no \
+             X25519MLKEM768 (pq-only), or none of X25519MLKEM768, X25519 and P-256 (pq-first).",
         )
         .with_callback(|observer| {
             for (client, host, n) in cachedaddy_tls::counts().client_refused {

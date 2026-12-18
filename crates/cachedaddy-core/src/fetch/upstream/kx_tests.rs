@@ -1,5 +1,6 @@
-//! Key exchange with upstreams: post-quantum first, a classical upstream's fallback counted, and
-//! an upstream held to `pq-only` refused when it offers no X25519MLKEM768.
+//! Key exchange with upstreams: post-quantum first, a classical upstream's fallback counted, an
+//! upstream held to `pq-only` refused when it offers no X25519MLKEM768, and one with P-384 alone
+//! refused under `pq-first`.
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
@@ -101,11 +102,8 @@ async fn upstream(
     (address, roots)
 }
 
-/// A classical upstream's groups. Not P-384: rustls's server ranks it above X25519 whatever the
-/// client's order, so an upstream accepting it retries the client into P-384, and the group
-/// counted would be the upstream library's choice, not the fallback the client offers first.
-const CLASSICAL: [&dyn rustls::crypto::SupportedKxGroup; 2] =
-    [kx_group::X25519, kx_group::SECP256R1];
+const CLASSICAL: [&dyn rustls::crypto::SupportedKxGroup; 3] =
+    [kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1];
 
 async fn get(client: &Client, fetch: Fetch, url: &str) -> std::result::Result<u16, String> {
     let route = route(fetch);
@@ -195,6 +193,30 @@ async fn an_upstream_held_to_pq_only_is_refused_when_classical() {
             &text,
             "cachedaddy_tls_client_refused_total",
             &[r#"client="upstream""#, r#"host="127.0.0.22""#]
+        ),
+        Some(1),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn a_p384_only_upstream_is_refused_and_counted_under_pq_first() {
+    let (address, roots) = upstream([127, 0, 0, 24], &[kx_group::SECP384R1]).await;
+    let metrics = Metrics::new().unwrap();
+    let client = Client::new(metrics.cache.clone(), Some(roots));
+    let url = format!("https://{address}/x");
+    let error = get(&client, Fetch::default(), &url).await.unwrap_err();
+    assert!(error.contains("HandshakeFailure"), "{error}");
+    assert_eq!(
+        cachedaddy_tls::client_counts("upstream", "127.0.0.24", "secp384r1"),
+        (0, 1)
+    );
+    let text = metrics.render().unwrap();
+    assert_eq!(
+        series(
+            &text,
+            "cachedaddy_tls_client_refused_total",
+            &[r#"client="upstream""#, r#"host="127.0.0.24""#]
         ),
         Some(1),
         "{text}"

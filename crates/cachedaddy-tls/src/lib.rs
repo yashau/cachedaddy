@@ -8,9 +8,9 @@
 //! during the handshake, not after it.
 //!
 //! - [`KeyExchange`] says which groups a configuration offers or accepts: `pq-only`
-//!   (X25519MLKEM768 alone, so TLS 1.3 only) or `pq-first` (X25519MLKEM768, then X25519, P-256
-//!   and, for clients alone, P-384: [`KeyExchange::server_groups`] says why). Listeners default
-//!   to `pq-only`, outbound clients to `pq-first` ([`outbound`]).
+//!   (X25519MLKEM768 alone, so TLS 1.3 only) or `pq-first` (X25519MLKEM768, then X25519 and
+//!   P-256; not P-384, [`KeyExchange::groups`] says why), the same for both ends. Listeners
+//!   default to `pq-only`, outbound clients to `pq-first` ([`outbound`]).
 //! - [`cipher_suites`] are aws-lc-rs's, AES-GCM from whichever library is faster on the CPU
 //!   ([`AesGcm`]).
 //! - [`ServerHandshakes`] counts a listener's handshakes by group, and those refused for want of
@@ -55,8 +55,7 @@ pub enum KeyExchange {
     /// X25519MLKEM768 alone, over TLS 1.3 (the group exists only there): a peer without it
     /// fails the handshake.
     PqOnly,
-    /// X25519MLKEM768 first, then the classical X25519 and P-256 for a peer without it, and
-    /// P-384 too when offering (a client).
+    /// X25519MLKEM768 first, then the classical X25519 and P-256 for a peer without it.
     PqFirst,
 }
 
@@ -70,27 +69,17 @@ impl KeyExchange {
         }
     }
 
-    /// The groups a client offers, in preference order.
+    /// The groups, in preference order: what a client offers and a server accepts.
+    ///
+    /// `pq-first` leaves out P-384 on both ends. rustls's server chooses the group by a fixed
+    /// rank of its own, P-384 above X25519 and P-256, whatever the order here or the client's,
+    /// and other servers may too. A classical client sends an X25519 key share, so a server that
+    /// accepted P-384 would answer it with a `HelloRetryRequest` (a round trip more) and a slower
+    /// exchange; a client that offered P-384 would be retried into it by such a server. Without
+    /// P-384 the client's order decides and its X25519 share is taken as sent. A peer with P-384
+    /// alone is refused.
     #[must_use]
     pub fn groups(self) -> Vec<&'static dyn SupportedKxGroup> {
-        match self {
-            Self::PqOnly => vec![kx_group::X25519MLKEM768],
-            Self::PqFirst => vec![
-                kx_group::X25519MLKEM768,
-                kx_group::X25519,
-                kx_group::SECP256R1,
-                kx_group::SECP384R1,
-            ],
-        }
-    }
-
-    /// The groups a server accepts. `pq-first` leaves out P-384: rustls's server chooses the
-    /// group by a fixed rank of its own, P-384 above X25519 and P-256, whatever the order here
-    /// or the client's. A classical client sends an X25519 key share, so a server that accepted
-    /// P-384 would answer it with a `HelloRetryRequest` (a round trip more) and a slower exchange.
-    /// Without P-384 the client's order decides, and its X25519 share is taken as it is.
-    #[must_use]
-    pub fn server_groups(self) -> Vec<&'static dyn SupportedKxGroup> {
         match self {
             Self::PqOnly => vec![kx_group::X25519MLKEM768],
             Self::PqFirst => vec![
@@ -131,22 +120,13 @@ impl std::fmt::Display for KeyExchange {
     }
 }
 
-/// aws-lc-rs's provider with the groups `kx` offers as a client ([`KeyExchange::groups`]) and
-/// [`cipher_suites`]. Its signature algorithms and randomness are the provider's own. Every
-/// client configuration starts here; a listener's starts at [`server_provider`].
+/// aws-lc-rs's provider with `kx`'s groups and [`cipher_suites`]. Its signature algorithms and
+/// randomness are the provider's own. Every configuration, listener or client, starts here.
 #[must_use]
 pub fn provider(kx: KeyExchange) -> CryptoProvider {
     let mut provider = aws_lc_rs::default_provider();
     provider.kx_groups = kx.groups();
     provider.cipher_suites = cipher_suites();
-    provider
-}
-
-/// [`provider`]`(kx)` with the groups `kx` accepts as a server ([`KeyExchange::server_groups`]).
-#[must_use]
-pub fn server_provider(kx: KeyExchange) -> CryptoProvider {
-    let mut provider = provider(kx);
-    provider.kx_groups = kx.server_groups();
     provider
 }
 
@@ -246,15 +226,15 @@ pub fn cipher_suites_with(aes: AesGcm) -> Vec<rustls::SupportedCipherSuite> {
         .collect()
 }
 
-/// A server configuration on [`server_provider`]`(kx)` and `kx`'s protocol versions, to be given
-/// its client verification and certificate.
+/// A server configuration on [`provider`]`(kx)` and `kx`'s protocol versions, to be given its
+/// client verification and certificate.
 ///
 /// # Panics
 ///
 /// Never: aws-lc-rs supports every version either mode names.
 #[must_use]
 pub fn server_builder(kx: KeyExchange) -> ConfigBuilder<ServerConfig, WantsVerifier> {
-    ServerConfig::builder_with_provider(Arc::new(server_provider(kx)))
+    ServerConfig::builder_with_provider(Arc::new(provider(kx)))
         .with_protocol_versions(kx.versions())
         .expect("aws-lc-rs supports TLS 1.2 and 1.3")
 }
@@ -471,9 +451,11 @@ pub fn client_handshake(client: &'static str, host: &str, group: NamedGroup) {
     }
 }
 
-/// Counts an outbound handshake of `client` with `host` refused under `pq-only`: the far end
-/// would not agree X25519MLKEM768. The first per client and host is warned of.
-pub fn client_refused(client: &'static str, host: &str) {
+/// Counts an outbound handshake of `client` with `host`, offering `kx`'s groups, refused for want
+/// of a shared group: under `pq-only` the far end would not agree X25519MLKEM768, under
+/// `pq-first` none of X25519MLKEM768, X25519 and P-256. The first per client and host is warned
+/// of.
+pub fn client_refused(client: &'static str, host: &str, kx: KeyExchange) {
     let mut clients = clients().lock().unwrap_or_else(PoisonError::into_inner);
     clients
         .counts
@@ -482,20 +464,28 @@ pub fn client_refused(client: &'static str, host: &str) {
         .refused += 1;
     if clients.warned.insert((client, host.to_owned(), true)) {
         drop(clients);
-        tracing::warn!(
-            client,
-            host,
-            "TLS handshake refused under key_exchange = \"pq-only\": the server offers no \
-             X25519MLKEM768; set \"pq-first\" for it to allow classical key exchange"
-        );
+        match kx {
+            KeyExchange::PqOnly => tracing::warn!(
+                client,
+                host,
+                "TLS handshake refused under key_exchange = \"pq-only\": the server offers no \
+                 X25519MLKEM768; set \"pq-first\" for it to allow classical key exchange"
+            ),
+            KeyExchange::PqFirst => tracing::warn!(
+                client,
+                host,
+                "TLS handshake refused under key_exchange = \"pq-first\": the server offers \
+                 none of X25519MLKEM768, X25519 and P-256"
+            ),
+        }
     }
 }
 
-/// Whether `error`, from a handshake that offered `pq-only`, is the far end refusing for want
-/// of the group: its `handshake_failure` alert (what a server without X25519MLKEM768 sends), or
-/// a retry asking for a group never offered.
+/// Whether `error`, from an outbound handshake, is the far end refusing for want of a shared
+/// group: its `handshake_failure` alert (what a server with none of the groups offered sends),
+/// or a retry asking for a group never offered.
 #[must_use]
-pub fn refused_for_pq(error: &(dyn StdError + 'static)) -> bool {
+pub fn refused_for_groups(error: &(dyn StdError + 'static)) -> bool {
     matches!(
         rustls_error(error),
         Some(
@@ -574,8 +564,8 @@ pub fn client_counts(client: &str, host: &str, group: &str) -> (u64, u64) {
 }
 
 /// A connector over hyper-rustls's that counts the group of every TLS connection it makes, by
-/// client and host ([`client_handshake`]), and under `pq-only` the handshakes refused for want
-/// of X25519MLKEM768 ([`client_refused`]).
+/// client and host ([`client_handshake`]), and the handshakes refused for want of a shared
+/// group ([`client_refused`]).
 #[derive(Debug, Clone)]
 pub struct Observed<C> {
     inner: C,
@@ -625,8 +615,8 @@ where
                     Ok(stream)
                 }
                 Err(error) => {
-                    if kx == KeyExchange::PqOnly && refused_for_pq(&*error) {
-                        client_refused(client, &host);
+                    if refused_for_groups(&*error) {
+                        client_refused(client, &host, kx);
                     }
                     Err(error)
                 }
@@ -637,8 +627,8 @@ where
 
 /// [`provider`]`(kx)` with groups that count each key exchange they complete as `client`'s with
 /// `host` ([`client_handshake`]): for clients that make their connections out of sight, such
-/// as reqwest's, given a configuration of their own. A refusal under `pq-only` shows only as
-/// the client's error, uncounted.
+/// as reqwest's, given a configuration of their own. A refusal shows only as the client's error,
+/// uncounted.
 #[must_use]
 pub fn observed_provider(kx: KeyExchange, client: &'static str, host: &str) -> CryptoProvider {
     type Made = HashMap<(KeyExchange, &'static str, String), Vec<&'static dyn SupportedKxGroup>>;
