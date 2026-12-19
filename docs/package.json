@@ -13,13 +13,13 @@
   },
   "dependencies": {
     "@cloudflare/nimbus-docs": "0.20.2",
-    "@fontsource-variable/bricolage-grotesque": "5.3.0",
-    "@fontsource-variable/inter": "5.3.0",
-    "@fontsource-variable/jetbrains-mono": "5.3.0",
+    "@fontsource-variable/bricolage-grotesque": "5.3.2",
+    "@fontsource-variable/inter": "5.3.2",
+    "@fontsource-variable/jetbrains-mono": "5.3.1",
     "@iconify-json/ph": "1.2.2",
     "@resvg/resvg-js": "2.6.2",
-    "@scalar/openapi-parser": "0.29.33",
-    "astro": "7.4.14",
+    "@scalar/openapi-parser": "0.29.35",
+    "astro": "7.5.1",
     "clsx": "2.1.1",
     "openapi-sampler": "1.7.11",
     "satori": "0.64.3",
@@ -28,14 +28,14 @@
   },
   "devDependencies": {
     "@astrojs/check": "0.9.12",
-    "@astrojs/language-server": "2.17.3",
+    "@astrojs/language-server": "2.17.4",
     "@emnapi/runtime": "1.11.3",
     "@tailwindcss/vite": "4.3.5",
     "pagefind": "1.6.0",
     "tailwindcss": "4.3.5",
     "typescript": "7.0.2",
-    "vite-plus": "1.9.0",
-    "wrangler": "4.171.0"
+    "vite-plus": "1.10.0",
+    "wrangler": "4.173.1"
   },
   "engines": {
     "node": ">=22.23.4"
