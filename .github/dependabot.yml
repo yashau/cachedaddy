@@ -70,6 +70,15 @@ updates:
       prefix: Docs
     ignore:
       - dependency-name: pnpm
+      # Held to what the packages that use them accept as a peer, so `pnpm install` stays free of
+      # warnings. `update-types` holds back version updates alone: a security update still comes.
+      # Nimbus takes satori ^0.63.2 (0.21.1, December 2026): drop this when it takes a later one.
+      - dependency-name: satori
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      # @astrojs/check takes TypeScript 5 or 6 and Volar (under @astrojs/language-server) below 7;
+      # `astro check` refuses to run on 7. Drop this when both take 7.
+      - dependency-name: typescript
+        update-types: ["version-update:semver-major"]
     groups:
       docs-minor-and-patch:
         update-types: [minor, patch]

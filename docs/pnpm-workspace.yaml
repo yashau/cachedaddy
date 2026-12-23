@@ -14,31 +14,26 @@ ignoredBuiltDependencies: # pnpm 10
   - esbuild
   - sharp
   - workerd
-# pnpm holds back releases younger than a day. These are the newest @scalar/openapi-parser's own
-# releases of the same day, taken on purpose: the site uses the newest Nimbus supports.
-minimumReleaseAgeExclude:
-  - "@scalar/helpers@0.21.2"
-  - "@scalar/json-magic@0.24.2"
-  - "@scalar/json-schema-validator@0.1.30"
-  - "@scalar/openapi-parser@0.29.33"
-  - "@scalar/openapi-upgrader@0.5.6"
-  - "@scalar/openapi-validator@0.1.31"
-  - "@scalar/types@0.35.0"
 # Security fixes for transitive dependencies whose parents pin a vulnerable version and have no
 # fixed release the site can take. Each is scoped to the one parent version that pins it, so it
 # stops applying (and has to be looked at again) when that parent moves.
 overrides:
-  # Nimbus 0.20.2 (the newest) pins cross-spawn 7.0.6, vulnerable before 7.1.1
-  # (GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f).
+  # Nimbus 0.20.2 pins cross-spawn 7.0.6, vulnerable before 7.1.1 (GHSA-ghv9-86vm-4v8m,
+  # GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f). Nimbus 0.21.1 pins 8.0.0: drop this with that upgrade.
   "@cloudflare/nimbus-docs@0.20.2>cross-spawn": 7.1.2
-  # satori 0.63.2 (the newest Nimbus allows; 0.64 moved to fflate 0.7.5) and the opentype.js it
-  # pins resolve fflate 0.7.3, vulnerable before 0.7.5 (GHSA-px8p-9vwx-vf98).
+  # satori 0.63.2, the newest in Nimbus's peer range (^0.26.0 || ^0.63.2, in 0.21.1 too; hence the
+  # rule for satori in .github/dependabot.yml), pins fflate 0.7.3, and the opentype.js it pins
+  # resolves the same: vulnerable before 0.7.5 (GHSA-px8p-9vwx-vf98). satori 0.64 pins 0.7.5, so
+  # its line goes when Nimbus takes that; check then whether opentype.js still needs its own.
   "satori@0.63.2>fflate": 0.7.5
   "@shuding/opentype.js@1.4.0-beta.0>fflate": 0.7.5
-  # svgo 4.1.0 (the newest; Astro and Nimbus's @iconify/tools take it) and the css-select 6.0.0 it
-  # pins want css-what ^7, vulnerable before 8.1.0 (GHSA-2xp8-p559-r942,
-  # GHSA-4x64-245j-54h4, GHSA-9j36-46c5-8qff).
-  # css-what 8 is ESM-only with the same exports; css-select's CommonJS build loads it through
-  # Node's require of ES modules.
+  # svgo 4.1.0 (the newest; Astro and Nimbus's @iconify/tools take it) wants css-what ^7, vulnerable
+  # before 8.1.0 (GHSA-2xp8-p559-r942, GHSA-4x64-245j-54h4, GHSA-9j36-46c5-8qff), and css-select ^6,
+  # which wants css-what ^7 too and domutils ^3, vulnerable before 4.1.0 (GHSA-42h4-gpjh-8xhf,
+  # GHSA-67qx-9g9r-35qr, GHSA-qx47-vpjg-465w, GHSA-f3vc-4w2g-4762, GHSA-5pwf-qwq7-cwxj,
+  # GHSA-pvqx-4ghw-x6gp). css-select 7 is the release made for css-what 8 and domutils 4; putting
+  # domutils 4 under css-select 6 would break its default adapter (domutils 4 has no isTag).
+  # All of them are ESM-only with the exports svgo uses; svgo's CommonJS build loads them through
+  # Node's require of ES modules. Drop both when a svgo that takes css-select 7 is in.
   "svgo@4.1.0>css-what": 8.1.0
-  "css-select@6.0.0>css-what": 8.1.0
+  "svgo@4.1.0>css-select": 7.0.0
