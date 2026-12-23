@@ -1,14 +1,14 @@
 name: Docs deploy
 
 # The documentation site (docs/, Nimbus on Astro) on Cloudflare at https://docs.cachedaddy.dev: a
-# Worker serving the static build (docs/wrangler.jsonc). RELEASING.md, *Documentation site*.
+# Worker serving the static build (docs/cloudflare.config.ts). RELEASING.md, *Documentation site*.
 #
 #   resolve  which commit's site to build: the tag's when a dispatch names one (checked: the
 #            CalVer form, and that the tag exists), else this commit's; and whether to deploy
 #   build    builds that site, with the release's version in its header, checks the deploy with
-#            `wrangler deploy --dry-run` (no credentials), and keeps the build as the run's
+#            `cf deploy --dry-run` (no credentials), and keeps the build as the run's
 #            `docs-site` artifact
-#   deploy   only for a dispatch on main that names a tag: `wrangler deploy` of that build, in
+#   deploy   only for a dispatch on main that names a tag: `cf deploy` of that build, in
 #            the `docs` environment
 #
 # Two ways in:
@@ -21,8 +21,9 @@ name: Docs deploy
 # - By hand (`mise run docs:publish [tag]` on main, `mise run docs:publish:check [ref]` anywhere):
 #   with `tag` set and run on main, the tag's site is built and deployed, with no new release;
 #   on any other branch, or with no tag, it is a dry run that deploys nothing and reads no
-#   secret. The workflow, its actions and mise.toml are always the dispatched ref's; only the
-#   site's sources are the tag's (.github/actions/docs-setup).
+#   secret. The workflow, its actions, mise.toml, the deploy's configuration
+#   (docs/cloudflare.config.ts) and cf are always the dispatched ref's; only the site's sources are
+#   the tag's (.github/actions/docs-setup), so a tag from before cf deploys like any other.
 #
 # The build and deploy steps are in .github/actions/docs-setup and docs-deploy, shared with
 # release.yml.
@@ -113,12 +114,21 @@ jobs:
         with:
           ref: ${{ needs.resolve.outputs.ref }}
           mise-version: ${{ env.PINNED_MISE_VERSION }}
-      # docs:build (a warning fails it), then `wrangler deploy --dry-run`, which reads the
-      # configuration and the assets and stops before any request to Cloudflare.
-      - name: Build and check the deploy
+      # A warning fails it.
+      - name: Build
         env:
           PUBLIC_CACHEDADDY_VERSION: ${{ needs.resolve.outputs.version }}
-        run: mise run docs:deploy:check
+        run: mise run docs:build
+      # The deploy takes its configuration and cf from this workflow's commit, not from the tag's,
+      # and so does its check. docs/dist is not tracked, so the build stays as it is.
+      - name: Take back this commit's docs
+        if: needs.resolve.outputs.ref != github.sha
+        run: |
+          git restore --source=HEAD --staged --worktree -- \
+            docs crates/cachedaddy/tests/golden/admin-openapi.json
+      # `cf deploy --dry-run` reads the configuration and the build and makes no request.
+      - name: Check the deploy
+        run: mise run docs:deploy --dry-run
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: docs-site
@@ -148,10 +158,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 0
       - uses: ./.github/actions/docs-deploy # zizmor: ignore[self-repository]
         with:
-          ref: ${{ needs.resolve.outputs.ref }}
           mise-version: ${{ env.PINNED_MISE_VERSION }}
           cloudflare-api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           cloudflare-account-id: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}

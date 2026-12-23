@@ -8,7 +8,8 @@ description: >-
 # so that this action, mise.toml and its docs tasks are that commit's, and only the site's sources
 # are the given commit's: docs/ and the admin API's OpenAPI golden file, which the site's build
 # reads (docs/astro.config.ts). `git restore --source` makes both exactly the commit's, removing
-# any page the commit does not have.
+# any page the commit does not have. A deploy job gives the workflow's own commit, which changes
+# nothing: the site it deploys is already built.
 inputs:
   ref:
     description: The full commit SHA whose docs to use (the checked-out commit leaves them as they are)

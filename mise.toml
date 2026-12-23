@@ -172,23 +172,38 @@ depends = ["docs:build"]
 dir = "docs"
 run = ["mise exec node pnpm -- pnpm exec nimbus-docs lint", "mise exec node pnpm -- pnpm exec vp check"]
 
-# The site on Cloudflare (docs/wrangler.jsonc: a Worker serving docs/dist at its custom domain), by
-# the wrangler docs/package.json pins. docs-deploy.yml runs the check; release.yml's docs-deploy
-# job, for a tag alone, deploys (RELEASING.md, *Documentation site*). WRANGLER_SEND_METRICS=false:
-# no usage reports.
+# The site on Cloudflare (docs/cloudflare.config.ts: a Worker serving docs/dist at its custom domain),
+# by the cf docs/package.json pins. docs-deploy.yml runs the dry run; the workflows' deploy jobs
+# deploy (RELEASING.md, *Documentation site*). `cf deploy ./dist` uploads the build as it is and runs
+# none of the project's tools. Without a cloudflare.config.ts it would still deploy, with settings of
+# its own (workers.dev on, no custom domain), so the task checks for the file first. With no terminal
+# on stdin cf never asks a question. CF_SEND_TELEMETRY=false: no usage reports.
 [tasks."docs:deploy:check"]
-description = "Build the docs site and check its Cloudflare deploy without deploying, on this machine (wrangler deploy --dry-run; no credentials). docs:publish:check does it on GitHub"
+description = "Build the docs site and check its Cloudflare deploy without deploying, on this machine (cf deploy --dry-run; no credentials). docs:publish:check does it on GitHub"
 depends = ["docs:build"]
-dir = "docs"
-env = { WRANGLER_SEND_METRICS = "false" }
-run = "mise exec node pnpm -- pnpm exec wrangler deploy --dry-run"
+run = "mise run docs:deploy --dry-run"
 
 [tasks."docs:deploy"]
 description = "Deploy docs/dist, as built, to Cloudflare from this machine (needs CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID; what the workflows' deploy jobs run). To publish the site, use docs:publish"
 depends = ["docs:install"]
 dir = "docs"
-env = { WRANGLER_SEND_METRICS = "false" }
-run = "mise exec node pnpm -- pnpm exec wrangler deploy"
+env = { CF_SEND_TELEMETRY = "false" }
+usage = 'flag "--dry-run" help="Check docs/dist and the configuration without credentials or any request; deploy nothing"'
+run = '''
+set -eu
+[ -f cloudflare.config.ts ] || { echo "docs:deploy: docs/cloudflare.config.ts is missing" >&2; exit 1; }
+if [ "${usage_dry_run:-false}" = true ]; then
+  set -- --dry-run
+else
+  set --
+  # An empty value fails here, by name, before cf could fall back on a stored login.
+  for name in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID; do
+    eval "value=\${$name:-}"
+    [ -n "$value" ] || { echo "docs:deploy: $name is empty or not set" >&2; exit 1; }
+  done
+fi
+mise exec node pnpm -- pnpm exec cf deploy ./dist "$@" < /dev/null
+'''
 
 # The workflows, started by hand (scripts/workflow-dispatch.sh; RELEASING.md): these run nothing
 # locally but gh, which starts the run on GitHub and prints its URL. Arguments reach the script

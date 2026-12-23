@@ -38,7 +38,7 @@ src/
 └── styles/                  # globals.css, prose.css
 ```
 
-Cloudflare deploys also have `wrangler.jsonc` at the project root.
+The site deploys to Cloudflare with `cf`, configured by `cloudflare.config.ts` at the project root (`mise run docs:deploy:check` checks it).
 
 ## Writing docs
 
@@ -148,7 +148,7 @@ End with `Summary: N errors, N warnings.`
 - **Registry hygiene** — every `src/components/ui/<slug>/` is either MDX-registered or imported in `src/`; transitive deps (`lib/cn.ts`, etc.) exist.
 - **AI surface** — `<AgentDirective />` renders in `BaseLayout.astro`; doc `<head>` has `<link rel="alternate" type="text/markdown" ...>`.
 - **Search** — `data-pagefind-body` is on the docs main wrapper; after a production build, `dist/pagefind/` exists with ≥1 indexed page.
-- **Cloudflare** (if applicable) — `wrangler.jsonc` has `name` and `compatibility_date`. Static output: `assets.directory = "./dist"` and `assets.not_found_handling = "404-page"`. Server output (`@astrojs/cloudflare`): no `assets.directory` or `main`; the adapter writes the deploy config to `dist/server/wrangler.json` at build time, so check that file after a build.
+- **Cloudflare** — `cloudflare.config.ts` has the Worker's `name`, `compatibilityDate`, `assets.notFoundHandling: "404-page"` and `domains`, with `workersDev` and `previewUrls` off. The assets are `dist/`, the argument of `cf deploy` in the `docs:deploy` task.
 
 ## Don't
 
