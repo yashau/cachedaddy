@@ -72,7 +72,7 @@ It starts `release.yml` on the branch with `dry_run=true` and prints the run's U
 always a dry run. It checks the version as a new tag (the next one if you give none), runs the
 gate, builds and checks the binaries and both platforms' images, and packages the files. The
 files are kept as the run's `release-files` artifact. It also builds the docs site and checks its
-deploy with `wrangler deploy --dry-run`. Nothing is pushed, attested, released or deployed.
+deploy with `cf deploy --dry-run`. Nothing is pushed, attested, released or deployed.
 
 The docs site alone, quicker:
 
@@ -81,7 +81,7 @@ mise run docs:publish:check [<branch>] [<tag>]   # default: the current branch's
 ```
 
 It starts `docs-deploy.yml` on the branch, which builds the branch's site, or the tag's, runs
-`wrangler deploy --dry-run` with no credentials, and keeps the build as the run's `docs-site`
+`cf deploy --dry-run` with no credentials, and keeps the build as the run's `docs-site`
 artifact. It deploys nothing and reads no secret. `mise run docs:deploy:check` does the same
 locally.
 
@@ -93,7 +93,7 @@ has it.
 
 The site in `docs/` is served at <https://docs.cachedaddy.dev> by Cloudflare: a Worker with
 static assets and no code of its own, serving the build in `docs/dist`, with the site's own 404
-page, at the Workers custom domain `docs.cachedaddy.dev` (`docs/wrangler.jsonc`). Cloudflare
+page, at the Workers custom domain `docs.cachedaddy.dev` (`docs/cloudflare.config.ts`). Cloudflare
 creates the hostname's DNS record and certificate. It is deployed in two ways, and only these:
 
 - **A release tag**, automatically: release.yml's `docs` job builds the tag's site
@@ -109,13 +109,21 @@ creates the hostname's DNS record and certificate. It is deployed in two ways, a
   follows it). The run checks the tag (the CalVer form, and that it exists), takes that tag's
   `docs/` (and the admin API's OpenAPI golden file, which the site reads) over `main`'s checkout,
   builds the site with the tag's version in its header, and deploys it. The workflow, its
-  actions and the mise tasks are `main`'s; only the site's sources are the tag's. The site always
-  describes a release, so a change to the pages themselves reaches it with the next tag.
+  actions, the mise tasks, the deploy's configuration (`docs/cloudflare.config.ts`) and `cf` are
+  `main`'s; only the site's sources are the tag's, so any released tag can be deployed, whatever
+  its own `docs/` used to deploy with. The site always describes a release, so a change to the
+  pages themselves reaches it with the next tag.
 
-Both run `mise run docs:deploy` (the `wrangler` that `docs/package.json` pins) in the same steps,
-`.github/actions/docs-setup` and `.github/actions/docs-deploy`. `docs-deploy.yml` deploys only
-when it is dispatched on `main` with a tag; on any other branch, or with no tag, it is the dry
-run above. A failed deploy is re-run from that run's page.
+Both run `mise run docs:deploy` in the same steps, `.github/actions/docs-setup` and
+`.github/actions/docs-deploy`. It is `cf deploy ./dist`, with the `cf`
+([Cloudflare's CLI](https://developers.cloudflare.com/cf/)) that `docs/package.json` pins: it
+uploads the run's `docs-site` artifact as built, with the settings of `docs/cloudflare.config.ts`,
+and builds nothing. The task fails when that file, the token or the account is missing. `cf` also
+stops, rather than overwrite them, when the Worker was last changed through the API, or in the
+dashboard to settings that differ: undo the change, or put it in `docs/cloudflare.config.ts`.
+
+`docs-deploy.yml` deploys only when it is dispatched on `main` with a tag; on any other branch, or
+with no tag, it is the dry run above. A failed deploy is re-run from that run's page.
 
 **Once, in the repository's settings:** an environment named `docs`, under *Deployment
 branches and tags* limited to *Selected branches and tags* with two rules: tags matching `v*`
@@ -138,9 +146,8 @@ so when release.yml calls docs-deploy.yml, that workflow only builds. A job of t
 workflow that names the environment reads its secrets directly, so nothing passes the token from
 one workflow to another. Each job hands it to `.github/actions/docs-deploy`, where only the
 *Deploy* step's environment holds it; the build, which any branch can run, never sees it.
-Wrangler reads both from the environment
-([Wrangler authorization](https://developers.cloudflare.com/workers/authorization/),
-[GitHub Actions](https://developers.cloudflare.com/workers/ci-cd/external-cicd/github-actions/)).
+`cf` reads both from the environment
+([Use cf in CI](https://developers.cloudflare.com/cf/ci/#provide-credentials)).
 
 **The API token:** an account-owned token (*Manage Account*, *Account API Tokens*), or a user
 token, limited to the one account and the one zone, with only:
@@ -155,8 +162,7 @@ token, limited to the one account and the one zone, with only:
 [assets upload session](https://developers.cloudflare.com/api/resources/workers/subresources/scripts/subresources/assets/subresources/upload/methods/create/))
 and attaches its custom domain
 ([Attach to domain](https://developers.cloudflare.com/api/resources/workers/subresources/domains/methods/update/)).
-*Workers Routes Edit* on the zone is what adding or changing a custom domain or route in
-`wrangler deploy` needs
+*Workers Routes Edit* on the zone is what adding or changing a custom domain or route needs
 ([Workers permissions, Routes and Custom Domains](https://developers.cloudflare.com/workers/authorization/workers/#routes-and-custom-domains)).
 The names are those of the [API token permissions](https://developers.cloudflare.com/fundamentals/api/reference/permissions/).
 Give it no other account, zone or permission, and an expiry date to renew it by.

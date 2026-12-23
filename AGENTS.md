@@ -82,7 +82,7 @@ next number; `mise run test:release` tests it, in `ci:lint`), runs the gate (ci.
 builds the x86_64 and aarch64 binaries and the image with the version stamped from the tag
 (never committed; other builds say `0.0.0-dev`), deploys the docs site built from the tag to
 https://docs.cachedaddy.dev (built by `docs-deploy.yml`, called; deployed by release.yml's own
-`docs-deploy` job; Cloudflare, `docs/wrangler.jsonc`, with credentials only in the `docs`
+`docs-deploy` job; Cloudflare, `docs/cloudflare.config.ts`, with credentials only in the `docs`
 environment, which admits tags `v*` and `main`), and drafts a GitHub Release with checksums, an
 SBOM and attestations for a person to publish. Try it with `mise run release:dry-run [<branch>]`,
 which publishes nothing. A release's docs site is deployed again without a new release by

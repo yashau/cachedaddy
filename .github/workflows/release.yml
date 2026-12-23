@@ -20,7 +20,7 @@ name: Release
 # runs everything but the pushes: the version (the next one if none is given) is checked as if
 # it were a new tag, the gate runs, the binaries and both images are built and checked, the files
 # are packaged and kept as the run's `release-files` artifact, the docs site is built and its
-# deploy checked (`wrangler deploy --dry-run`), and nothing is published: no tag, no image, no
+# deploy checked (`cf deploy --dry-run`), and nothing is published: no tag, no image, no
 # attestation, no release, no docs (`docs-deploy` is skipped). A dispatch is always a dry run;
 # only a tag publishes.
 on:
@@ -255,7 +255,7 @@ jobs:
           retention-days: 7
 
   # The documentation site of this commit, with the version in its header, built and its deploy
-  # checked (`wrangler deploy --dry-run`) once the release's binaries, image and files are built,
+  # checked (`cf deploy --dry-run`) once the release's binaries, image and files are built,
   # so the site never describes a release whose build failed. No secret is passed: the build needs
   # none.
   docs:
@@ -269,7 +269,7 @@ jobs:
     with:
       version: ${{ needs.version.outputs.version }}
 
-  # Only for a tag: `wrangler deploy` of the very build the `docs` job made (its `docs-site`
+  # Only for a tag: `cf deploy` of the very build the `docs` job made (its `docs-site`
   # artifact); it does not wait for the draft to be published. A job of this workflow, not of
   # docs-deploy.yml, because a reusable workflow gets no secret its caller does not pass, even in
   # a job that sets `environment` (GitHub's *Reuse workflows*, *Using inputs and secrets in a
@@ -299,7 +299,6 @@ jobs:
       # The steps shared with docs-deploy.yml's own deploy; the site is this commit's.
       - uses: ./.github/actions/docs-deploy # zizmor: ignore[self-repository]
         with:
-          ref: ${{ github.sha }}
           mise-version: ${{ env.PINNED_MISE_VERSION }}
           cloudflare-api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           cloudflare-account-id: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}

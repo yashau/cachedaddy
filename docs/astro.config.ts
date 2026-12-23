@@ -4,8 +4,8 @@ import nimbus, { defineConfig as defineNimbusConfig } from "@cloudflare/nimbus-d
 import { tableScroll } from "@cloudflare/nimbus-docs/markdown";
 
 // The site's canonical origin (no trailing slash): canonical URLs, share cards, robots.txt, the
-// sitemap and the links in /llms.txt. Where release.yml deploys it (wrangler.jsonc's custom
-// domain; RELEASING.md, *Documentation site*).
+// sitemap and the links in /llms.txt. Where release.yml deploys it (cloudflare.config.ts's
+// custom domain; RELEASING.md, *Documentation site*).
 const SITE = "https://docs.cachedaddy.dev";
 
 const REPOSITORY = "https://github.com/yashau/cachedaddy";

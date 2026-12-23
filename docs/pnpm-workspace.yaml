@@ -1,19 +1,22 @@
-# Declines install scripts for sharp (it ships prebuilds), and for esbuild and workerd (wrangler's;
-# their binaries come as optional dependencies, and their scripts only check or fetch them),
-# clearing pnpm's build-scripts gate. Adding a package here lets it run scripts.
+# Declines install scripts for sharp (it ships prebuilds) and workerd (cf's; its binary comes as an
+# optional dependency, and its script only checks or fetches it), clearing pnpm's build-scripts
+# gate. Adding a package here lets it run scripts.
 packages: []
 supportedArchitectures:
   cpu:
     - current
     - wasm32
 allowBuilds: # pnpm 11
-  esbuild: false
   sharp: false
   workerd: false
 ignoredBuiltDependencies: # pnpm 10
-  - esbuild
   - sharp
   - workerd
+# cf 1.4.0 was published on 2026-12-23 and is taken at once, inside pnpm's default wait of one day
+# (minimumReleaseAge, which stays as it is). Exact versions only. Drop this once 1.4.0 is over a day
+# old: the lockfile then installs without it.
+minimumReleaseAgeExclude:
+  - cf@1.4.0
 # Security fixes for transitive dependencies whose parents pin a vulnerable version and have no
 # fixed release the site can take. Each is scoped to the one parent version that pins it, so it
 # stops applying (and has to be looked at again) when that parent moves.
