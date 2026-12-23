@@ -14,25 +14,17 @@ ignoredBuiltDependencies: # pnpm 10
   - esbuild
   - sharp
   - workerd
-# pnpm holds back releases younger than a day. These are the newest @scalar/openapi-parser's own
-# releases of the same day, taken on purpose: the site uses the newest Nimbus supports.
-minimumReleaseAgeExclude:
-  - "@scalar/helpers@0.21.2"
-  - "@scalar/json-magic@0.24.2"
-  - "@scalar/json-schema-validator@0.1.30"
-  - "@scalar/openapi-parser@0.29.33"
-  - "@scalar/openapi-upgrader@0.5.6"
-  - "@scalar/openapi-validator@0.1.31"
-  - "@scalar/types@0.35.0"
 # Security fixes for transitive dependencies whose parents pin a vulnerable version and have no
 # fixed release the site can take. Each is scoped to the one parent version that pins it, so it
 # stops applying (and has to be looked at again) when that parent moves.
 overrides:
-  # Nimbus 0.20.2 (the newest) pins cross-spawn 7.0.6, vulnerable before 7.1.1
-  # (GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f).
+  # Nimbus 0.20.2 pins cross-spawn 7.0.6, vulnerable before 7.1.1 (GHSA-ghv9-86vm-4v8m,
+  # GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f). Nimbus 0.21.1 pins 8.0.0: drop this with that upgrade.
   "@cloudflare/nimbus-docs@0.20.2>cross-spawn": 7.1.2
-  # satori 0.63.2 (the newest Nimbus allows; 0.64 moved to fflate 0.7.5) and the opentype.js it
-  # pins resolve fflate 0.7.3, vulnerable before 0.7.5 (GHSA-px8p-9vwx-vf98).
+  # satori 0.63.2, the newest in Nimbus's peer range (^0.26.0 || ^0.63.2, in 0.21.1 too; hence the
+  # rule for satori in .github/dependabot.yml), pins fflate 0.7.3, and the opentype.js it pins
+  # resolves the same: vulnerable before 0.7.5 (GHSA-px8p-9vwx-vf98). satori 0.64 pins 0.7.5, so
+  # its line goes when Nimbus takes that; check then whether opentype.js still needs its own.
   "satori@0.63.2>fflate": 0.7.5
   "@shuding/opentype.js@1.4.0-beta.0>fflate": 0.7.5
   # svgo 4.1.0 (the newest; Astro and Nimbus's @iconify/tools take it) wants css-what ^7, vulnerable
