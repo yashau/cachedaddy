@@ -18,7 +18,7 @@ The field holds one member, this cache's, identified as `cachedaddy`, with these
 | `hit` | Served from storage without asking upstream. |
 | `fwd` | Why the request went upstream: `uri-miss` (nothing stored for it), `stale` (a stored copy past its freshness, revalidated or fetched again) or `bypass` (a path the cache never stores). |
 | `fwd-status` | What upstream (or the replica fetching it) last answered, when it answered. It can differ from the response's status: a `304` that renewed an entry served as `200`, a `200` of which the client asked a range (`206`), a `401` the protocol answers as `404`. |
-| `stored` | The answer is stored: committed, or being streamed to its commit. |
+| `stored` | The answer was committed to storage before its head was sent. A miss streamed while it is fetched never says so, since its fetch can still fail. |
 | `collapsed` | Served from another request's fetch: one in flight that this request joined, here or on another replica. |
 | `detail` | `stale`: a stored copy served past its freshness. |
 
@@ -29,11 +29,12 @@ The field holds one member, this cache's, identified as `cachedaddy`, with these
 | A fresh entry served (GET, HEAD or a range) | `hit` | `cachedaddy; hit` |
 | A remembered 404 or 410 | `negative` | `cachedaddy; hit` |
 | A stale copy served: upstream failed, was held, sent an older document, or a revalidation outlasted `revalidate_timeout` (`Warning` says which) | `stale` | `cachedaddy; hit; detail=stale` |
-| A miss fetched and stored (a HEAD that misses too: it starts the fetch) | `miss` | `cachedaddy; fwd=uri-miss; fwd-status=200; stored` |
-| The same, for a request that joined that fetch in flight | `coalesced` | `cachedaddy; fwd=uri-miss; fwd-status=200; stored; collapsed` |
+| A miss streamed while it is fetched (a HEAD that misses too: it starts the fetch) | `miss` | `cachedaddy; fwd=uri-miss; fwd-status=200` |
+| The same, for a request that joined that fetch in flight | `coalesced` | `cachedaddy; fwd=uri-miss; fwd-status=200; collapsed` |
+| A miss for a document the cache rewrites, committed before it is served | `miss` | `cachedaddy; fwd=uri-miss; fwd-status=200; stored` |
 | A stale entry revalidated and renewed by a `304` | `revalidated` | `cachedaddy; fwd=stale; fwd-status=304; stored` |
-| A stale entry fetched again, its new body stored | `miss` | `cachedaddy; fwd=stale; fwd-status=200; stored` |
-| A miss whose fetch another replica leads, streamed from that replica | `miss` | `cachedaddy; fwd=uri-miss; fwd-status=200; stored; collapsed` |
+| A stale entry fetched again, its new body streamed (with `stored` for a document the cache rewrites) | `miss` | `cachedaddy; fwd=stale; fwd-status=200` |
+| A miss whose fetch another replica leads, streamed from that replica | `miss` | `cachedaddy; fwd=uri-miss; fwd-status=200; collapsed` |
 | A miss that waited for another replica's fetch and commit | `coalesced` | `cachedaddy; fwd=uri-miss; stored; collapsed` |
 | Upstream's 404 or 410 (or a final refusal the protocol words) passed on and remembered | `miss` | `cachedaddy; fwd=uri-miss; fwd-status=404` |
 | A pass-through path, forwarded every time | `pass` | `cachedaddy; fwd=bypass; fwd-status=200` |
@@ -41,6 +42,10 @@ The field holds one member, this cache's, identified as `cachedaddy`, with these
 | Upstream answered an error the cache answers as `502` | `miss` | `cachedaddy; fwd=uri-miss; fwd-status=503` (upstream's status) |
 
 A request that waited on a revalidation or a fetch another request led gets the leader's value with `collapsed` added. `fwd-status` is left out only where this process asked nothing itself (it waited for another replica's commit).
+
+**When `stored` appears.** Only where the commit is known when the head is written: a renewal by a `304`, a document the cache rewrites, an append-only index brought up to date by its new bytes alone, and a request that waited for another replica's commit. A renewal the metadata store could not record, and a rewritten document there was no room to store, go without it.
+
+A miss streamed to its client while it is fetched has its head sent before the body has arrived, been verified or been committed, so the head makes no claim, whether or not the object is stored in the end. To see that it was, ask again: the next request's `cachedaddy; hit` says the object is in storage. The [access line](/operations/observability) of a streamed GET does not record the commit: its `complete` is `false` when the body was cut (a failed fetch or verification, or a client that left), and `true` when the whole, verified body was sent, which comes before the commit. The commit can still fail after that, for want of disk space say.
 
 **No field** on an answer the cache made without a lookup or an answer from upstream (RFC 9211 leaves those without one): a refusal (`forbidden`, `unauthorized`, `limited`, `rejected`, `not_allowed`, `denied`, `withheld`), a synthesised document, a listing the [minimum release age](/concepts/min-age) filtered, a write and its answer, a `502` or `504` when upstream could not be reached, a `503` while upstreams are held, and every answer outside a cache: an unknown host or path, a redirect to HTTPS, the documents a host serves about itself (`/llms.txt`, `/openapi.json`), and the admin listener's endpoints.
 

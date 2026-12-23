@@ -158,8 +158,9 @@ digest on a hit.</sub>
   stdout's reader: a line it has no room for is dropped and counted (`cachedaddy.log.dropped`),
   unless `[log] overflow = "wait"`.
 - **Every response** says what the cache did in a `Cache-Status` field (RFC 9211):
-  `cachedaddy; hit`, or `cachedaddy; fwd=uri-miss; fwd-status=200; stored` and the like, so
-  `curl -I` or a test sees a hit without reading counters ([response
+  `cachedaddy; hit`, or `cachedaddy; fwd=uri-miss; fwd-status=200` and the like (`stored` only
+  where the commit came before the head), so `curl -I` or a test sees a hit without reading
+  counters ([response
   headers](docs/src/content/docs/reference/response-headers.mdx); `cache_status = false` turns
   it off).
 - **Stats rows** count requests, hits, misses, revalidations, refetches of stale copies, stale,

@@ -647,9 +647,14 @@ impl Inner {
                     return Ok(served(response, None));
                 };
                 let response = with_outcome(response, result("miss"), upstream);
-                return Ok(served(with_forward(response, forward.stored()), None));
+                // Not `stored`: the head goes out before the body is verified and committed.
+                return Ok(served(with_forward(response, forward), None));
             }
-            State::Settled(Settled::Entry { entry, result: own }) => {
+            State::Settled(Settled::Entry {
+                entry,
+                result: own,
+                stored,
+            }) => {
                 let (pin, _) = self.pins.pin(Some(key), Some(entry.digest)).await;
                 match self
                     .serve_entry(route, request, plan, key, (&entry, None), None, pin)
@@ -658,7 +663,7 @@ impl Inner {
                     Some(response) => {
                         let response = with_outcome(response, result(own), upstream);
                         // Committed by another replica's fetch this one waited for.
-                        let forward = forward.stored().collapsed(own == "coalesced");
+                        let forward = forward.stored(stored).collapsed(own == "coalesced");
                         let response = with_forward(response, forward);
                         return Ok(served(response, Some(entry.fetched_at)));
                     }
@@ -709,13 +714,11 @@ impl Inner {
         };
         // Upstream's answer, worded by the cache, or the cache's own when upstream gave none.
         let response = with_outcome(response, result("miss"), upstream);
-        Ok(served(
-            match forward.status {
-                Some(_) => with_forward(response, forward),
-                None => response,
-            },
-            None,
-        ))
+        let response = match forward.status {
+            Some(_) => with_forward(response, forward),
+            None => response,
+        };
+        Ok(served(response, None))
     }
 
     /// A response streamed from a fetch's spool, for the whole body or one range of it; `None`

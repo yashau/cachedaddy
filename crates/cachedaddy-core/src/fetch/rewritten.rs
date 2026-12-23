@@ -154,6 +154,7 @@ impl Inner {
         flight.settle(Settled::Entry {
             entry,
             result: "miss",
+            stored: true,
         });
     }
 }

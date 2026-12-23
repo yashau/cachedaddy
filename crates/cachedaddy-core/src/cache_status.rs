@@ -144,6 +144,10 @@ mod tests {
                 "cachedaddy; fwd=uri-miss; fwd-status=200; stored",
             ),
             (
+                note("miss", Some(forward(Fwd::UriMiss, ok, false, false))),
+                "cachedaddy; fwd=uri-miss; fwd-status=200",
+            ),
+            (
                 note(
                     "revalidated",
                     Some(forward(

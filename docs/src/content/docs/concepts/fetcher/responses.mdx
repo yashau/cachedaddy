@@ -32,7 +32,9 @@ the full fetch and answers at its head, so it fills the cache.
 **Cache-Status.** Every answer a cache decides says what the cache did, in one `Cache-Status`
 member (RFC 9211): `cachedaddy; hit` from storage, `cachedaddy; hit; detail=stale` for a stale
 copy, and for an answer that went upstream why (`fwd=uri-miss`, `stale` or `bypass`), what
-upstream last answered (`fwd-status`), and whether it was `stored` or `collapsed` into a fetch
+upstream last answered (`fwd-status`), whether it was `stored` before its head was sent (a
+renewal, a rewritten document, a commit the request waited for; never a body streamed while it is
+fetched, which may yet fail), and whether it was `collapsed` into a fetch
 another request led (here or on another replica). Refusals, errors the cache made without an
 answer from upstream and synthesised documents carry none, nor does anything outside a cache.
 The router sets it on the response head once, from the note the fetcher leaves for the access

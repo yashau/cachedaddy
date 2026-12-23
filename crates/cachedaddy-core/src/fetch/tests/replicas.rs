@@ -200,6 +200,10 @@ async fn the_second_replica_streams_while_the_first_still_fetches() {
         Some(LEN.to_string().as_str()),
         "upstream's length reaches B's client"
     );
+    assert_eq!(
+        on_b.headers()["cache-status"],
+        "cachedaddy; fwd=uri-miss; fwd-status=200; collapsed"
+    );
     let mut on_b = on_b.into_body();
     let b_first = tokio::time::timeout(Duration::from_secs(5), first(&mut on_b))
         .await
