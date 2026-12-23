@@ -73,6 +73,38 @@ async fn a_fetch_the_metadata_store_has_no_room_for_is_served_not_stored_and_evi
     h.stop().await;
 }
 
+/// A `304` whose renewal the store could not record is served, and not called `stored`.
+#[tokio::test]
+async fn a_renewal_the_metadata_store_has_no_room_for_is_not_called_stored() {
+    let gate = Arc::new(Gate::new());
+    let shared = Arc::clone(&gate);
+    let h = Harness::with(Setup {
+        wrap: Some(Box::new(move |blob, metadata| {
+            let gated: Arc<dyn MetadataStore> = Arc::new(Gated {
+                inner: metadata,
+                gate: shared,
+            });
+            (blob, gated)
+        })),
+        ..Setup::default()
+    })
+    .await;
+    h.get("/m/refreshed").await;
+    gate.metadata_full.store(true, Ordering::SeqCst);
+    let unrecorded = h.get("/m/refreshed").await;
+    assert_eq!(unrecorded.text(), "the same every time");
+    assert_eq!(
+        unrecorded.header("cache-status"),
+        "cachedaddy; fwd=stale; fwd-status=304"
+    );
+    gate.metadata_full.store(false, Ordering::SeqCst);
+    assert_eq!(
+        h.get("/m/refreshed").await.header("cache-status"),
+        "cachedaddy; fwd=stale; fwd-status=304; stored"
+    );
+    h.stop().await;
+}
+
 #[tokio::test]
 async fn a_pass_that_cannot_write_its_touches_keeps_them_for_the_next() {
     let gate = Arc::new(Gate::new());

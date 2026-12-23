@@ -13,7 +13,7 @@ A top-level key: written before the first section header, as TOML reads every ke
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `cache_status` | boolean | `true` | Add the `Cache-Status` field (RFC 9211) to every answer a cache decides: `cachedaddy; hit`, `cachedaddy; fwd=uri-miss; fwd-status=200; stored` and the rest (see [response headers](/reference/response-headers)). `false` leaves it out, for a cache whose clients should not learn whether an object was fetched before them. |
+| `cache_status` | boolean | `true` | Add the `Cache-Status` field (RFC 9211) to every answer a cache decides: `cachedaddy; hit`, `cachedaddy; fwd=uri-miss; fwd-status=200` and the rest (see [response headers](/reference/response-headers)). `false` leaves it out, for a cache whose clients should not learn whether an object was fetched before them. |
 
 ## limits
 

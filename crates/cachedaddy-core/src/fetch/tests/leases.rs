@@ -229,6 +229,11 @@ async fn a_key_another_replica_is_fetching_is_served_from_its_commit() {
     );
     for reply in [replies.0, replies.1, replies.2] {
         assert_eq!(reply.status, 200);
+        // It waited for the commit, so its head knows of it.
+        assert_eq!(
+            reply.header("cache-status"),
+            "cachedaddy; fwd=uri-miss; stored; collapsed"
+        );
         assert_eq!(reply.body.unwrap(), data(len));
     }
     assert_eq!(h.upstream.count(&format!("/data/{len}")), 0, "fetched here");

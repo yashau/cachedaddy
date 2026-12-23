@@ -130,6 +130,7 @@ impl Inner {
             flight.settle(Settled::Entry {
                 entry,
                 result: "appended",
+                stored: true,
             });
         } else {
             // Not stored: the copy still is, and serves until the next revalidation.

@@ -155,6 +155,7 @@ impl Inner {
                         flight.settle(Settled::Entry {
                             entry,
                             result: "coalesced",
+                            stored: true,
                         });
                         break;
                     }
@@ -573,8 +574,8 @@ impl Inner {
             Ok::<_, Error>(true)
         }
         .await;
-        match recorded {
-            Ok(true) => {}
+        let stored = match recorded {
+            Ok(true) => true,
             Ok(false) => {
                 info!(cache = %job.route.name, key = %job.key.key, "the copy upstream confirmed is gone from the blob store; fetching it whole");
                 self.memory.remove(&HashedKey::new(job.key.clone()));
@@ -582,8 +583,9 @@ impl Inner {
             }
             Err(error) => {
                 error!(cache = %job.route.name, key = %job.key.key, %error, "cannot renew an entry");
+                false
             }
-        }
+        };
         self.memory.insert(
             HashedKey::new(job.key.clone()),
             Cached::Entry(Hot::new(entry.clone())),
@@ -591,6 +593,7 @@ impl Inner {
         flight.settle(Settled::Entry {
             entry,
             result: "revalidated",
+            stored,
         });
         Renewal::Settled
     }

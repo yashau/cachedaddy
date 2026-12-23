@@ -120,7 +120,8 @@ pub(crate) struct Forward {
     /// What the next hop (upstream, or the replica fetching it) last answered (`fwd-status`);
     /// `None` when this process did not ask (it waited for another replica's commit).
     pub(crate) status: Option<http::StatusCode>,
-    /// The answer is stored (`stored`): committed, or being streamed to its commit.
+    /// The answer is stored (`stored`): committed before its head was written. Never for one
+    /// streamed while it is fetched, whose body may still fail to verify or to be stored.
     pub(crate) stored: bool,
     /// It was served from another request's fetch (`collapsed`): a fetch in flight it joined,
     /// here or on another replica.
@@ -138,13 +139,10 @@ impl Forward {
         }
     }
 
-    /// The same, stored.
+    /// The same, stored if `stored`.
     #[must_use]
-    pub(crate) const fn stored(self) -> Self {
-        Self {
-            stored: true,
-            ..self
-        }
+    pub(crate) const fn stored(self, stored: bool) -> Self {
+        Self { stored, ..self }
     }
 
     /// The same, collapsed too if `collapsed`.

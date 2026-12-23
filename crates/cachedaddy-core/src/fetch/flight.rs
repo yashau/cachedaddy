@@ -71,8 +71,13 @@ pub(crate) struct Head {
 #[derive(Debug, Clone)]
 pub(crate) enum Settled {
     /// Serve this entry from the blob store: renewed by a 304 (`revalidated`) or committed
-    /// before it was served (a rewritten document).
-    Entry { entry: Entry, result: &'static str },
+    /// before it was served (a rewritten document). `stored` is false for a renewal the
+    /// metadata store did not record.
+    Entry {
+        entry: Entry,
+        result: &'static str,
+        stored: bool,
+    },
     /// Upstream failed; serve this stale copy, marked so (R19).
     Stale(Entry),
     /// Answer with this status and message: a remembered 404 or 410, or a failure.

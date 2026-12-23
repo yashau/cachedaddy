@@ -394,8 +394,9 @@ impl Reply {
     }
 }
 
-/// The `Cache-Status` of a miss the cache stored.
-const STORED: &str = "cachedaddy; fwd=uri-miss; fwd-status=200; stored";
+/// The `Cache-Status` of a miss streamed while it is fetched: its head goes out before the
+/// commit, so it does not say `stored`.
+const STREAMED: &str = "cachedaddy; fwd=uri-miss; fwd-status=200";
 /// The `Cache-Status` of a hit.
 const HIT: &str = "cachedaddy; hit";
 
@@ -408,7 +409,7 @@ async fn a_miss_then_a_hit() {
     let first = cache.get("/files/v1/tool.tar.gz").await;
     assert_eq!((first.status, first.text().as_str()), (200, "tool v1"));
     assert_eq!(first.header("content-type"), "application/gzip");
-    assert_eq!(first.cache_status(), STORED);
+    assert_eq!(first.cache_status(), STREAMED);
     cache.committed("/files/v1/tool.tar.gz").await;
     let second = cache.get("/files/v1/tool.tar.gz").await;
     assert_eq!((second.status, second.text().as_str()), (200, "tool v1"));
@@ -512,7 +513,7 @@ async fn ranges_and_head_are_served() {
     assert_eq!(miss.status, 206);
     assert_eq!(miss.body, all[10..20]);
     // Upstream answered the whole file (200), the client a range of it.
-    assert_eq!(miss.cache_status(), STORED);
+    assert_eq!(miss.cache_status(), STREAMED);
     cache.committed("/files/v1/data.bin").await;
     let hit = cache
         .send("GET", "/files/v1/data.bin", &[("range", "bytes=990-")])
@@ -531,7 +532,7 @@ async fn ranges_and_head_are_served() {
     // A HEAD that misses is fetched with GET and fills the cache.
     let head = cache.send("HEAD", "/files/v1/head.bin", &[]).await;
     assert_eq!((head.status, head.header("content-length")), (200, "7"));
-    assert_eq!(head.cache_status(), STORED);
+    assert_eq!(head.cache_status(), STREAMED);
     cache.committed("/files/v1/head.bin").await;
     assert_eq!(cache.get("/files/v1/head.bin").await.text(), "tool v1");
     let requests = cache.upstream.requests("/files/v1/head.bin");
@@ -611,7 +612,10 @@ async fn thirty_two_cold_clients_make_one_upstream_fetch() {
     // One led the fetch; the rest joined it while upstream took its time.
     assert_eq!(
         statuses,
-        HashMap::from([(STORED.to_owned(), 1), (format!("{STORED}; collapsed"), 31)])
+        HashMap::from([
+            (STREAMED.to_owned(), 1),
+            (format!("{STREAMED}; collapsed"), 31)
+        ])
     );
     assert_eq!(bodies.len(), 1, "every client got the same body");
     assert_eq!(bodies.keys().next().unwrap(), &vec![7u8; 256 * 1024]);

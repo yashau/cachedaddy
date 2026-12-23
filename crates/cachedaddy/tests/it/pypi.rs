@@ -661,6 +661,36 @@ async fn a_file_that_does_not_match_its_published_digest_is_never_stored() {
     cache.stop().await;
 }
 
+/// A file's head goes out before its body is verified, so it never says `stored`: this one fails,
+/// and nothing is stored. The page that names it is committed before its head, which says so.
+#[tokio::test]
+async fn a_streamed_fill_that_fails_never_said_it_was_stored() {
+    let cache = Cache::start().await;
+    let page = cache.get("/pypi/simple/bad/", HTML).await;
+    assert_eq!(
+        page.header("cache-status"),
+        "cachedaddy; fwd=uri-miss; fwd-status=200; stored"
+    );
+    let text = page.text();
+    let link = path_of(text.split('"').nth(1).unwrap());
+    let key = EntryKey {
+        cache: CacheName::new("pypi").unwrap(),
+        key: CacheKey::new(link.strip_prefix("/pypi").unwrap()),
+    };
+    for _ in 0..2 {
+        let reply = cache.get(link, "*/*").await;
+        assert_eq!((reply.status, reply.complete), (200, false), "{reply:?}");
+        assert_eq!(
+            reply.header("cache-status"),
+            "cachedaddy; fwd=uri-miss; fwd-status=200"
+        );
+        cache.fetcher.idle().await;
+        let entry = cache.instances.metadata.get_entry(key.clone()).await;
+        assert!(entry.unwrap().is_none(), "nothing was stored");
+    }
+    cache.stop().await;
+}
+
 #[tokio::test]
 async fn only_the_index_origin_and_valid_paths_are_fetched() {
     let cache = Cache::start().await;

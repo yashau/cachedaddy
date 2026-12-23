@@ -647,7 +647,7 @@ async fn a_replica_streams_another_replicas_fetch_in_flight() {
     let on_a = a.send(path).await;
     assert_eq!(
         on_a.headers()["cache-status"],
-        "cachedaddy; fwd=uri-miss; fwd-status=200; stored"
+        "cachedaddy; fwd=uri-miss; fwd-status=200"
     );
     let mut on_a = on_a.into_body();
     let mut got_a = first_chunk(&mut on_a).await;
@@ -658,7 +658,7 @@ async fn a_replica_streams_another_replicas_fetch_in_flight() {
     // Collapsed into A's fetch: A answered B's request for it.
     assert_eq!(
         on_b.headers()["cache-status"],
-        "cachedaddy; fwd=uri-miss; fwd-status=200; stored; collapsed"
+        "cachedaddy; fwd=uri-miss; fwd-status=200; collapsed"
     );
     let mut on_b = on_b.into_body();
     let mut got_b = tokio::time::timeout(Duration::from_secs(10), first_chunk(&mut on_b))
