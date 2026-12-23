@@ -134,6 +134,8 @@ jobs:
           name: docs-site
           path: docs/dist
           if-no-files-found: error
+          # dist/.well-known, which the site's pages and _headers point to.
+          include-hidden-files: true
           retention-days: 7
 
   # The credentials are the `docs` environment's (RELEASING.md lists them), which admits only
