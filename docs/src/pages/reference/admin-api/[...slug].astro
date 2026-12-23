@@ -7,7 +7,9 @@ import { API_HOME_CHUNK_SIZE, ApiLayout } from "@/components/ui/api-layout";
 import { VersionSwitcher } from "@/components/ui/version-switcher";
 import BaseLayout from "@/layouts/BaseLayout.astro";
 
-export const getStaticPaths = getApiStaticPaths("admin-api", { homeChunkSize: API_HOME_CHUNK_SIZE });
+export const getStaticPaths = getApiStaticPaths("admin-api", {
+  homeChunkSize: API_HOME_CHUNK_SIZE,
+});
 
 const result = await getApiRoute(Astro, "admin-api", { homeChunkSize: API_HOME_CHUNK_SIZE });
 if (result instanceof Response) return result;
@@ -23,11 +25,13 @@ const socialImage = new URL(page.href, Astro.url).search
 ---
 
 <BaseLayout
-  title={part
-    ? `${page.title}: endpoints ${part.start}–${part.end} · Admin API`
-    : page.kind === "api"
-      ? page.title
-      : `${page.title} · Admin API`}
+  title={
+    part
+      ? `${page.title}: endpoints ${part.start}–${part.end} · Admin API`
+      : page.kind === "api"
+        ? page.title
+        : `${page.title} · Admin API`
+  }
   description={page.description}
   markdownUrl={page.markdownHref}
   socialImage={socialImage}

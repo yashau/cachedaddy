@@ -8,10 +8,13 @@
 import "@fontsource-variable/bricolage-grotesque";
 import { withBase } from "@cloudflare/nimbus-docs/runtime";
 
-interface Props { class?: string }
+interface Props {
+  class?: string;
+}
 const { class: cls } = Astro.props;
 const mark = withBase("/favicon.svg", import.meta.env.BASE_URL);
 ---
+
 <span class:list={["lockup", cls]}>
   <img src={mark} alt="" width="34" height="34" class="mark" />
   {/* One line: a break inside the word would put spaces in the link's text. */}
@@ -33,7 +36,8 @@ const mark = withBase("/favicon.svg", import.meta.env.BASE_URL);
     border-radius: 0.5rem;
   }
   .word {
-    font-family: "Bricolage Grotesque Variable", "Inter Variable", ui-sans-serif, system-ui, sans-serif;
+    font-family:
+      "Bricolage Grotesque Variable", "Inter Variable", ui-sans-serif, system-ui, sans-serif;
     font-weight: 800;
     font-variation-settings: "opsz" 96;
     font-size: 1.35rem;
