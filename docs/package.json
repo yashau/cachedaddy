@@ -18,10 +18,10 @@
     "@fontsource-variable/jetbrains-mono": "5.3.1",
     "@iconify-json/ph": "1.2.2",
     "@resvg/resvg-js": "2.6.2",
-    "@scalar/openapi-parser": "0.29.35",
-    "astro": "7.5.1",
+    "@scalar/openapi-parser": "0.29.37",
+    "astro": "7.5.2",
     "clsx": "2.1.1",
-    "openapi-sampler": "1.7.11",
+    "openapi-sampler": "1.7.12",
     "satori": "0.63.2",
     "sharp": "0.35.6",
     "tailwind-merge": "3.7.3"
@@ -34,8 +34,8 @@
     "pagefind": "1.6.0",
     "tailwindcss": "4.3.5",
     "typescript": "6.0.3",
-    "vite-plus": "1.10.0",
-    "wrangler": "4.173.1"
+    "vite-plus": "1.11.0",
+    "wrangler": "4.174.0"
   },
   "engines": {
     "node": ">=22.23.4"
